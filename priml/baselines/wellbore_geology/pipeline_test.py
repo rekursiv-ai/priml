@@ -11,7 +11,9 @@ import argparse
 import gc
 import json
 import os
+import pickle
 import platform
+import subprocess
 import sys
 import traceback
 
@@ -27,6 +29,7 @@ from priml.baselines.wellbore_geology.data import (
     FoldObservations,
     PredictionRows,
     RawWell,
+    WellLoader,
     load_split,
 )
 from priml.baselines.wellbore_geology.inference import (
@@ -73,11 +76,13 @@ from priml.baselines.wellbore_geology.testing import (
     write_training_wells,
 )
 from priml.baselines.wellbore_geology.train_loop import WellboreFoldLoop
+from priml.baselines.wellbore_geology.train_step import WellboreTrainStep
 from priml.model.conv import Conv2d
 from priml.model.sequential import Sequential
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import SingleProcess, runtime_initialized
 from priml.train.budget import WallBudget
+from priml.train.ema import EMA
 from priml.train.epoch_loop import EarlyStopping, first_periodic_and_last
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.profiler import PhaseTimer
@@ -124,6 +129,8 @@ def test_complete_repeat_major_checkpoint_identities() -> None:
     assert [fold_identity(family, index=index) for index in range(15)] == [
         f"repeat{repeat}_fold{fold}" for repeat in range(3) for fold in range(5)
     ]
+    family.cv.repeats = 2
+    assert fold_identity(family, index=5) == "repeat1_fold0"
     family.cv.repeats = 1
     assert fold_identity(family, index=2) == "fold2"
 
@@ -673,6 +680,243 @@ def test_inference_rejects_empty_checkpoints_before_creating_outputs(
     assert not output.exists()
 
 
+def test_fresh_inference_runs_from_the_checkout_that_holds_this_module(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directories: list[Path] = []
+
+    def run(command: list[str], *, cwd: Path, check: bool) -> None:
+        del command, check
+        directories.append(cwd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    FreshInference.Config().make().predict(
+        configuration=tmp_path / "family.json",
+        directory=tmp_path / "trained",
+    )
+    (root,) = directories
+    module = Path(*pipeline.__name__.split(".")).with_suffix(".py")
+    assert (root / module).samefile(pipeline.__file__)
+
+
+@pytest.mark.parametrize(
+    ("device", "declared", "batch_size"),
+    [("cpu", -1, 2), ("cuda", 3, 3)],
+)
+def test_inference_loads_every_test_well_in_order_without_simulation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    declared: int,
+    batch_size: int,
+) -> None:
+    write_study_inputs(tmp_path / "data", rows=13, test_wells=2)
+    family = tiny_family(particle=False)
+    family.dataset_directory = tmp_path / "data"
+    family.inference.batch_size = declared
+    assert isinstance(family.training.runtime, SingleProcess.Config)
+    family.training.runtime.device = device
+    config = _first_built(
+        WellLoader,
+        family=family,
+        directory=_trained(tmp_path, {"fold0.pt": {}}),
+        monkeypatch=monkeypatch,
+    )
+    assert isinstance(config, WellLoader.Config)
+    assert config.pin_memory is (device == "cuda")
+    assert config.batch_size == batch_size
+    assert config.shuffle is config.drop_last is config.dataset.training is False
+    assert config.dataset.streams.seed == family.seed
+    assert config.dataset.transform.paths is None
+    assert config.dataset.transform.images is None
+    observations = config.dataset.observations
+    assert isinstance(observations, FoldObservations.Config)
+    assert observations.well_ids == ("well0", "well1")
+    assert observations.leave_one_out is False
+
+
+def test_inference_reads_the_prepared_test_cache_of_its_family(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_study_inputs(tmp_path / "data", rows=13, test_wells=2)
+    family = tiny_family(particle=True)
+    assert family.particle is not None
+    family.particle = StillParticles.Config().update(family.particle)
+    family.dataset_directory = tmp_path / "data"
+    family.pf_directory = tmp_path / "pf"
+    finalized = family.finalized()
+    assert finalized.particle is not None
+    particles.prepare_particles(
+        load_split(tmp_path / "data/test"),
+        config=finalized.particle,
+        directory=tmp_path / "pf/test",
+        has_target=False,
+    )
+    config = _first_built(
+        WellLoader,
+        family=family,
+        directory=_trained(tmp_path, {"fold0.pt": {}}),
+        monkeypatch=monkeypatch,
+    )
+    assert isinstance(config, WellLoader.Config)
+    observations = config.dataset.observations
+    assert isinstance(observations, FoldObservations.Config)
+    assert observations.particle == particles.ParticleCache.Config(
+        directory=tmp_path / "pf/test",
+    )
+
+
+def test_inference_steps_run_at_the_declared_precision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    family = _smoke_family(tmp_path / "data")
+    family.training.step.dtype_autocast = torch.float16
+    family.inference.dtype_autocast = torch.bfloat16
+    config = _first_built(
+        WellboreTrainStep,
+        family=family,
+        directory=_trained(tmp_path, {"fold0.pt": {}}),
+        monkeypatch=monkeypatch,
+    )
+    assert isinstance(config, WellboreTrainStep.Config)
+    assert config.dtype_autocast is torch.bfloat16
+
+
+def _first_built(
+    kind: type,
+    *,
+    family: Family.Config,
+    directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> object:
+    """Return the config inference hands the first ``kind`` it builds."""
+    seen: list[object] = []
+
+    def construct(self: object, config: object) -> None:
+        del self
+        seen.append(config)
+        raise InterruptedError
+
+    monkeypatch.setattr(kind, "__init__", construct)
+    with pytest.raises(InterruptedError):
+        predict_family(family, directory=directory, output=directory / "inference")
+    return seen[0]
+
+
+def _trained(tmp_path: Path, states: Mapping[str, object]) -> Path:
+    """Write a family run directory holding ``states`` as its checkpoints."""
+    directory = tmp_path / "trained"
+    directory.mkdir(exist_ok=True)
+    for filename, state in states.items():
+        torch.save(state, directory / filename)
+    (directory / "checkpoints.json").write_text(json.dumps(list(states)))
+    return directory
+
+
+def _smoke_family(dataset: Path) -> Family.Config:
+    """Return a plain family of posterior heads alone, reading two test wells."""
+    write_study_inputs(dataset, rows=13, test_wells=2)
+    family = tiny_family(particle=False)
+    features = family.training.dataset.loader.dataset.transform.features
+    features.target_rows = 9
+    features.reference_columns = 6
+    family.training.step.model = SmokeModel.Config()
+    family.dataset_directory = dataset
+    return family
+
+
+def _smoke_state(family: Family.Config, *, seed: int) -> dict[str, torch.Tensor]:
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        return dict(family.finalized().training.step.model.make().state_dict())
+
+
+def _smoke_prediction(
+    family: Family.Config,
+    states: Mapping[str, object],
+    *,
+    tmp_path: Path,
+    name: str,
+) -> NDArray[np.float32]:
+    """Return the normalized rows inferred from ``states``."""
+    path = predict_family(
+        family,
+        directory=_trained(tmp_path, states),
+        output=tmp_path / "inference" / name,
+    )
+    return read_table(path).diagnostics["pred"].astype(np.float32)
+
+
+def test_inference_averages_the_selected_states(tmp_path: Path) -> None:
+    family = _smoke_family(tmp_path / "data")
+    states = {name: _smoke_state(family, seed=seed) for seed, name in enumerate("ab")}
+    first, second = (
+        _smoke_prediction(family, {name: state}, tmp_path=tmp_path, name=name)
+        for name, state in states.items()
+    )
+    both = _smoke_prediction(family, states, tmp_path=tmp_path, name="both")
+    assert not np.allclose(first, second, atol=1e-3)
+    np.testing.assert_allclose(both, (first + second) / 2, atol=1e-5)
+
+
+def test_inference_reads_the_selected_state_under_any_averaging_policy(
+    tmp_path: Path,
+) -> None:
+    family = _smoke_family(tmp_path / "data")
+    states = {"fold0.pt": _smoke_state(family, seed=0)}
+    selected = _smoke_prediction(family, states, tmp_path=tmp_path, name="selected")
+    family.inference.ema = EMA.Config()
+    averaged = _smoke_prediction(family, states, tmp_path=tmp_path, name="averaged")
+    np.testing.assert_array_equal(averaged, selected)
+
+
+def test_inference_refuses_an_incomplete_checkpoint(tmp_path: Path) -> None:
+    family = _smoke_family(tmp_path / "data")
+    state = _smoke_state(family, seed=0)
+    state.popitem()
+    with pytest.raises(RuntimeError, match="Missing key"):
+        _smoke_prediction(family, {"fold0.pt": state}, tmp_path=tmp_path, name="run")
+
+
+def test_inference_refuses_a_checkpoint_that_unpickles_a_class(tmp_path: Path) -> None:
+    family = _smoke_family(tmp_path / "data")
+    states = {"fold0.pt": {"weight": tmp_path}}
+    with pytest.raises(pickle.UnpicklingError):
+        _smoke_prediction(family, states, tmp_path=tmp_path, name="run")
+
+
+@pytest.mark.parametrize(
+    "output",
+    ["data", "pf", "trained/checkpoints.json", "trained/fold0.pt"],
+)
+def test_inference_never_writes_over_its_inputs(tmp_path: Path, output: str) -> None:
+    family = tiny_family(particle=False)
+    family.dataset_directory = tmp_path / "data"
+    family.pf_directory = tmp_path / "pf"
+    with pytest.raises(ValueError, match="protected input"):
+        predict_family(
+            family,
+            directory=_trained(tmp_path, {"fold0.pt": {}}),
+            output=tmp_path / output,
+        )
+
+
+def test_inference_refuses_an_existing_output(tmp_path: Path) -> None:
+    family = tiny_family(particle=False)
+    family.dataset_directory = tmp_path / "data"
+    output = tmp_path / "inference"
+    output.mkdir()
+    with pytest.raises(FileExistsError):
+        predict_family(
+            family,
+            directory=_trained(tmp_path, {"fold0.pt": {}}),
+            output=output,
+        )
+
+
 def test_inference_never_reads_the_pretrained_backbone_again(tmp_path: Path) -> None:
     """The selected states hold every weight; the pretrained file may be gone."""
     dataset = tmp_path / "data"
@@ -1073,7 +1317,9 @@ def _counting_copies(
         visited: dict[int, object] | None = None,
     ) -> WellboreFoldLoop.Config:
         frames = traceback.extract_stack()[:-1]
-        own = [frame for frame in frames if "wellbore_geology" in frame.filename]
+        own = [
+            frame for frame in frames if Path(frame.filename).resolve().parent == _CWD
+        ]
         copies.append(f"{_source_name(own[-1].name)}:{own[-1].line}")
         return copy_tree(self, visited)
 

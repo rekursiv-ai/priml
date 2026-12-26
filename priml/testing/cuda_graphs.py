@@ -472,7 +472,6 @@ def _tensors(out: object) -> list[Tensor]:
 
 def _masks(args: tuple[object, ...]) -> bool:
     """Whether an indexing op selects by a boolean mask, sizing its output by it."""
-    indices = args[1] if len(args) > 1 else None
     return any(
-        isinstance(t, Tensor) and t.dtype == torch.bool for t in tree_leaves(indices)
+        isinstance(t, Tensor) and t.dtype == torch.bool for t in tree_leaves(args[1])
     )

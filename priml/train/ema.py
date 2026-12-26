@@ -323,19 +323,9 @@ class EMA:
         self.update_fn = config.update_fn
         self.buffer_update_fn = config.buffer_update_fn
 
-        self.shadow_model: nn.Module | None = None
-        self.shadow_params: dict[str, Tensor] = {}
-        self._module_params: dict[str, nn.Parameter] = {}
-        self._shadow_buffers: dict[str, Tensor] = {}
         self.global_step = 0
         self.local_step = 0
-        self._pending_state: _StateDict | None = None
-        self._tracked_names: set[str] = set()
-        self._backup: dict[str, Tensor] = {}
-        self._initialized = False
-        # True once a param_dict shadow has been adopted from load_state_dict
-        # before lazy init, so lazy init must not re-clone over it.
-        self._loaded_shadow = False
+        self._clear_shadow()
 
     def effective_decay(self, step: int) -> float:
         """Return the decay applied at post-warmup step ``step`` (0-based).
@@ -482,10 +472,10 @@ class EMA:
     class StateDict(TypedDict):
         """Checkpointed EMA state.
 
-        Exactly one shadow kind is present once initialized: ``shadow_model``
-        (a module ``state_dict`` carrying torch's ``_metadata``) or the
-        ``shadow_params``/``shadow_buffers`` pair. Neither is present before
-        the first update.
+        Exactly one shadow kind is present once a shadow is built or loaded:
+        ``shadow_model`` (a module ``state_dict`` carrying torch's
+        ``_metadata``) or the ``shadow_params``/``shadow_buffers`` pair.
+        Neither is present before.
         """
 
         global_step: int
@@ -504,36 +494,44 @@ class EMA:
             ``state_dict`` for versioned load.
 
         """
-        if not self._initialized:
-            return {"global_step": self.global_step, "local_step": self.local_step}
-        if self.shadow_model is not None:
-            return {
-                "shadow_model": _clone_module_state(self.shadow_model.state_dict()),
-                "global_step": self.global_step,
-                "local_step": self.local_step,
-            }
-        return {
-            "shadow_params": {
-                name: t.detach().clone() for name, t in self.shadow_params.items()
-            },
-            "shadow_buffers": {
-                name: t.detach().clone() for name, t in self._shadow_buffers.items()
-            },
+        state: EMA.StateDict = {
             "global_step": self.global_step,
             "local_step": self.local_step,
         }
+        if self.shadow_model is not None:
+            state["shadow_model"] = _clone_module_state(self.shadow_model.state_dict())
+        elif self._pending_state is not None:
+            state["shadow_model"] = _clone_module_state(self._pending_state)
+        elif self._initialized or self._loaded_shadow:
+            state["shadow_params"] = {
+                name: t.detach().clone() for name, t in self.shadow_params.items()
+            }
+            state["shadow_buffers"] = {
+                name: t.detach().clone() for name, t in self._shadow_buffers.items()
+            }
+        return state
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
         """Load EMA state from checkpoint.
 
         Clones tensors on load so two EMAs loaded from the same source
-        dict have independent storage.
+        dict have independent storage. A checkpoint without a shadow drops
+        any held here.
 
         Args:
           state_dict: State as returned by :meth:`state_dict`.
 
+        Raises:
+          ValueError: The checkpoint holds the other ``shadow_kind``.
+
         """
         state = cast(EMA.StateDict, state_dict)
+        for key, kind in (("shadow_model", "module"), ("shadow_params", "param_dict")):
+            if key in state and self.shadow_kind != kind:
+                raise ValueError(
+                    f"A checkpoint holding {key!r} needs shadow_kind={kind!r}, got "
+                    f"{self.shadow_kind!r}.",
+                )
         self.global_step = state["global_step"]
         # A step-dependent schedule reads local_step, so resetting it would
         # restart the ramp on resume. Absent in older checkpoints.
@@ -560,15 +558,32 @@ class EMA:
                 # only fills in tracked-name bookkeeping without re-cloning.
                 self.shadow_params = params
                 self._shadow_buffers = buffers
-                self._tracked_names = set(params)
                 self._loaded_shadow = True
             else:
                 for name, t in params.items():
                     self.shadow_params[name].copy_(t)
                 for name, t in buffers.items():
                     self._shadow_buffers[name].copy_(t)
+        else:
+            # The checkpoint holds no average, so one held here is of other
+            # weights: the next update seeds a new one from the live model.
+            self._clear_shadow()
 
     # -- Helpers --------------------------------------------------------------
+
+    def _clear_shadow(self) -> None:
+        """Hold no shadow, and nothing that refers to one."""
+        self.shadow_model: nn.Module | None = None
+        self.shadow_params: dict[str, Tensor] = {}
+        self._module_params: dict[str, nn.Parameter] = {}
+        self._shadow_buffers: dict[str, Tensor] = {}
+        self._pending_state: _StateDict | None = None
+        self._tracked_names: set[str] = set()
+        self._backup: dict[str, Tensor] = {}
+        self._initialized = False
+        # True once a param_dict shadow has been adopted from load_state_dict
+        # before lazy init, so lazy init must not re-clone over it.
+        self._loaded_shadow = False
 
     def _shadow_param(self, name: str) -> Tensor:
         """Return the shadow tensor for ``name`` regardless of shadow kind."""
@@ -581,10 +596,14 @@ class EMA:
             name for name, param in model.named_parameters() if self.select(name, param)
         }
         if self.shadow_kind == "module":
-            self.shadow_model = copy.deepcopy(model)
-            self.shadow_model.eval()
-            self.shadow_model.requires_grad_(False)
-            self._module_params = dict(self.shadow_model.named_parameters())
+            shadow_model = copy.deepcopy(model)
+            shadow_model.eval()
+            shadow_model.requires_grad_(False)
+            pending, self._pending_state = self._pending_state, None
+            if pending is not None:
+                shadow_model.load_state_dict(pending)
+            self.shadow_model = shadow_model
+            self._module_params = dict(shadow_model.named_parameters())
         elif self._loaded_shadow and not reset:
             # A shadow already loaded from a checkpoint before init: keep its
             # values (and tracked-name set) rather than re-cloning live weights
@@ -625,17 +644,6 @@ class EMA:
             if name in self._tracked_names
         }
         self._initialized = True
-        self._load_pending()
-
-    # Only a module-kind shadow can be pending: the param-kind load adopts its
-    # tensors immediately (see ``load_state_dict``), so there is nothing to defer.
-    def _load_pending(self) -> None:
-        if self._pending_state is None:
-            return
-        pending, self._pending_state = self._pending_state, None
-        if self.shadow_model is None:
-            raise ValueError("Module-shadow checkpoint needs shadow_kind='module'.")
-        self.shadow_model.load_state_dict(pending)
 
     def _averaged_buffers(self, model: nn.Module) -> dict[str, tuple[Tensor, Tensor]]:
         """Pair each persistent live buffer with its averaged shadow."""

@@ -25,6 +25,8 @@ from priml.train.hf_export import HfExport
 from priml.train.parallelism import FullySharded, NoParallel
 
 
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
 if TYPE_CHECKING:
     from priml.testing.experiments import ExperimentFactory
 
@@ -313,7 +315,9 @@ def test_smoke_is_a_real_learner_over_the_published_fixture() -> None:
     assert config.step.model_path is None
     assert isinstance(config.runtime, SingleProcess.Config)
     assert isinstance(config.step.parallelism, NoParallel.Config)
-    assert Path(config.dataset.working_dir).name == "smoke_rollout.jsonl"
+    assert Path(config.dataset.working_dir) == (
+        _CWD / "testdata" / "smoke_rollout.jsonl"
+    )
     # Two rewards are needed for a nonzero centered advantage.
     assert config.dataset.records_per_update == 2
     assert config.dataset.num_samples_per_prompt == 2

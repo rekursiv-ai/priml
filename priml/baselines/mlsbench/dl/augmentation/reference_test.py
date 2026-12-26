@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Final
 import pytest
 import torch
 
-from priml.baselines.mlsbench.dl.augmentation import reference
+from priml.baselines.mlsbench.dl.augmentation import augment, reference
 from priml.baselines.mlsbench.dl.augmentation.experiments import exp000
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.upstream_test import StoredPart
@@ -209,6 +209,15 @@ def test_two_updates_on_each_augmentation_match_the_script_at_each_setting(
     assert len(states) == vision_reference.STEPS
 
 
+def test_a_lockstep_is_keyed_under_its_setting_when_it_has_one() -> None:
+    assert reference.lockstep_key("cutout") == "lockstep/cutout"
+    assert reference.lockstep_key("cutout", setting="s") == "settings/s/lockstep/cutout"
+
+
+def test_a_lockstep_without_a_setting_augments_exp000s_images() -> None:
+    assert torch.equal(reference.lockstep_images(), vision_reference.fixed_images(2))
+
+
 def labeled(label: str) -> Callable[..., dict[str, Tensor]]:
     """Return a stand-in record function: one tensor named by ``label`` and its call."""
 
@@ -273,6 +282,21 @@ def test_the_settings_golden_bites_on_one_ulp() -> None:
 @pytest.mark.parametrize("name", ["reference.pt", "reference_settings.pt"])
 def test_each_golden_fits_the_ceiling(name: str) -> None:
     assert (_DATA / name).stat().st_size <= 32_768
+
+
+def test_pipeline_images_are_uint8_as_a_dataset_ships_them() -> None:
+    images = reference.pipeline_images(2)
+    assert (images.shape, images.dtype) == ((2, 3, 32, 32), torch.uint8)
+
+
+def test_the_census_names_each_operation_and_the_sign_of_its_magnitude() -> None:
+    (image,) = reference.pipeline_images(1)
+    with reference.op_census() as counts:
+        augment.rotate(image, -5.0)
+        augment.rotate(image, 5.0)
+        augment.shear_x(image, 0.2)
+        assert torch.equal(augment.identity(image, 0.0), image)
+    assert counts == {"rotate-": 1, "rotate+": 1, "shear_x+": 1, "identity+": 1}
 
 
 def test_the_census_counts_the_ports_operations_by_sign() -> None:

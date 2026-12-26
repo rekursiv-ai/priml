@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Final, cast
 import logging
 
 from torch import Tensor
+from torch.nn import functional
 from treekle import json_loads
 
 import pytest
@@ -18,7 +19,7 @@ from priml.baselines.sudoku.testing import (
     replay,
     write_dataset,
 )
-from priml.baselines.sudoku.verifier import row_column_positions
+from priml.baselines.sudoku.verifier import SudokuVerifier, row_column_positions
 from priml.baselines.sudoku.verifier_fit import DenoisingLoss, VerifierFit, VerifierLoss
 from priml.testing.bfb import portable_half_precision
 from priml.testing.golden import assert_tensor_golden
@@ -98,6 +99,49 @@ def test_verifier_loss_weights_only_wrong_grids_and_averages_masked_cells() -> N
     torch.testing.assert_close(per_sample, torch.tensor([1.5, 3.5, 3.0]) * log2)
 
 
+def test_the_verifier_loss_is_a_weighted_logistic_loss() -> None:
+    generator = torch.Generator().manual_seed(0)
+    output = torch.randn(3, 82, generator=generator)
+    cell_label = (torch.rand(3, 81, generator=generator) < 0.3).float()
+    cell_mask = (torch.rand(3, 81, generator=generator) < 0.5).float()
+    loss = VerifierLoss.Config(cell_weight=0.25, negative_weight=3.0).make()(
+        output,
+        label=torch.tensor([1.0, 0.0, 0.0]),
+        cell_label=cell_label,
+        cell_mask=cell_mask,
+    )
+    grid = functional.softplus(torch.tensor([-1.0, 1.0, 1.0]) * output[:, 0])
+    signed = (1 - 2 * cell_label) * output[:, 1:]
+    cells = (functional.softplus(signed) * cell_mask).sum(dim=1) / cell_mask.sum(dim=1)
+    expected = torch.tensor([1.0, 3.0, 3.0]) * grid + 0.25 * cells
+    torch.testing.assert_close(loss, expected)
+
+
+def test_the_denoising_loss_adds_the_mean_over_targeted_correct_cells() -> None:
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn(3, 81, 9, generator=generator)
+    target = torch.randint(-1, 9, (3, 81), generator=generator)
+    cell_label = (torch.rand(3, 81, generator=generator) < 0.3).float()
+    base = torch.randn(3, 82, generator=generator)
+    labels = {
+        "label": torch.tensor([1.0, 0.0, 0.0]),
+        "cell_label": cell_label,
+        "cell_mask": torch.ones(3, 81),
+    }
+    loss = DenoisingLoss.Config(denoise_weight=0.5).make()(
+        torch.cat([base, logits.flatten(1), target.float()], dim=1),
+        **labels,
+    )
+    picked = logits.log_softmax(dim=-1).gather(2, target.clamp(min=0)[..., None])[
+        ...,
+        0,
+    ]
+    counted = (target >= 0) & (cell_label == 0)
+    denoise = -(picked * counted).sum(dim=1) / counted.sum(dim=1)
+    plain = VerifierLoss.Config().make()(base, **labels)
+    torch.testing.assert_close(loss, plain + 0.5 * denoise)
+
+
 _RECORDERS: Final[dict[str, Callable[[Harness], dict[str, Tensor]]]] = {
     "denoising_fit": _record_denoising_fit,
 }
@@ -136,6 +180,46 @@ def _stored_fit(scratch: Path) -> VerifierFit.Config:
     h = Harness(scratch, train=False)
     h.harvest(h.generator("gen_a", seed=0))
     return h.verifier_fit(seed=0)
+
+
+def test_a_fit_lends_its_device_and_base_only_to_an_unset_dataset(
+    tmp_path: Path,
+) -> None:
+    config = VerifierFit.Config(base_dir=tmp_path, device="cpu")
+    dataset = config.copy_tree().finalize().dataset
+    assert dataset.device == "cpu"
+    assert dataset.working_dir == tmp_path / "datasets/sudoku-extreme"
+    config.dataset.device = "meta"
+    config.dataset.base_dir = tmp_path / "other"
+    dataset = config.finalize().dataset
+    assert dataset.device == "meta"
+    assert dataset.working_dir == tmp_path / "other/datasets/sudoku-extreme"
+
+
+def test_a_member_s_seed_alone_decides_its_initial_weights(tmp_path: Path) -> None:
+    config = _stored_fit(tmp_path)
+    config.model = SudokuVerifier.Config(channels_hidden=4, num_layers=1, heads=2)
+    weights: list[Tensor] = []
+    for seed in (0, 0, 1):
+        config.seed = seed
+        weights.append(config.make().model.cell_head.weight.detach())
+        torch.rand(3)
+    assert torch.equal(weights[0], weights[1])
+    assert not torch.equal(weights[0], weights[2])
+
+
+def test_the_learning_rate_anneals_from_its_peak_to_its_floor(tmp_path: Path) -> None:
+    config = _stored_fit(tmp_path)
+    config.max_steps = 2
+    config.learning_rate = 0.5
+    config.learning_rate_min = 0.1
+    fit = config.make()
+    batch = next(iter(fit.dataset.train_dataloader()))
+    rates = [fit.scheduler.get_last_lr()[0]]
+    for _ in range(2):
+        fit._train_step(batch)
+        rates.append(fit.scheduler.get_last_lr()[0])
+    assert rates == pytest.approx([0.5, 0.3, 0.1])
 
 
 @portable_half_precision()

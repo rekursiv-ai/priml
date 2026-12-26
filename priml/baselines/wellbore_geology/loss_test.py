@@ -106,9 +106,13 @@ def test_loss_slot_retains_every_ordered_posterior_objective_term() -> None:
     )
 
 
-def test_huber_uses_quadratic_and_linear_regions_with_masked_gradients() -> None:
-    value = torch.tensor([[-2.0, -0.5, 0], [0.5, 2, 4]], requires_grad=True)
-    target = torch.zeros_like(value)
+@pytest.mark.parametrize("depth", [0, 3])
+def test_huber_uses_quadratic_and_linear_regions_with_masked_gradients(
+    depth: float,
+) -> None:
+    errors = torch.tensor([[-2.0, -0.5, 0], [0.5, 2, 4]])
+    value = (errors + depth).requires_grad_()
+    target = torch.full_like(value, depth)
     mask = torch.tensor([[True, True, False], [True, True, False]])
     actual = masked_huber(value, target, mask=mask, delta=1.0)
     assert actual.item() == (1.5 + 0.125 + 0.125 + 1.5) / 4
@@ -118,18 +122,25 @@ def test_huber_uses_quadratic_and_linear_regions_with_masked_gradients() -> None
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_huber_scale_multiplies_the_selected_mean(empty: bool) -> None:
-    value = torch.tensor([[-2.0, -0.5, 0], [0.5, 2, 4]], requires_grad=True)
+@pytest.mark.parametrize(("depth", "dtype"), [(0, torch.float32), (3, torch.float64)])
+def test_huber_scale_multiplies_the_selected_mean(
+    empty: bool,
+    depth: float,
+    dtype: torch.dtype,
+) -> None:
+    errors = torch.tensor([[-2.0, -0.5, 0], [0.5, 2, 4]])
+    value = (errors + depth).requires_grad_()
     mask = torch.tensor([[True, True, False], [True, True, False]])
     if empty:
         mask = torch.zeros_like(mask)
     actual = masked_huber(
         value,
-        torch.zeros_like(value),
+        torch.full_like(value, depth),
         mask=mask,
         delta=1.0,
-        scale=torch.full_like(value, 2),
+        scale=torch.full_like(value, 2, dtype=dtype),
     )
+    assert actual.dtype == torch.float32
     assert actual.item() == (0 if empty else 3.25 / 4 * 2)
     actual.backward()
     assert value.grad is not None
@@ -151,6 +162,39 @@ def test_huber_empty_unscaled_mask_keeps_all_input_gradients_zero() -> None:
     assert torch.equal(value.grad, torch.zeros_like(value))
 
 
+def test_huber_of_an_empty_mask_ignores_missing_predictions() -> None:
+    value = torch.full((2, 3), math.nan)
+    actual = masked_huber(
+        value,
+        value,
+        mask=torch.zeros(2, 3, dtype=torch.bool),
+        delta=1.0,
+    )
+    assert actual.item() == 0
+
+
+@pytest.mark.parametrize(
+    "unselected",
+    [-3.0, math.nan, math.inf, -math.inf, torch.finfo(torch.float32).max],
+)
+def test_huber_of_an_empty_mask_is_zero_and_leaves_the_target_alone(
+    unselected: float,
+) -> None:
+    prediction = torch.full((2, 3), unselected, requires_grad=True)
+    target = torch.ones(2, 3, requires_grad=True)
+    actual = masked_huber(
+        prediction,
+        target,
+        mask=torch.zeros(2, 3, dtype=torch.bool),
+        delta=1.0,
+    )
+    assert actual.item() == 0
+    actual.backward()
+    assert prediction.grad is not None
+    assert torch.equal(prediction.grad, torch.zeros(2, 3))
+    assert target.grad is None
+
+
 def test_soft_cross_entropy_and_gradient_keep_all_dense_mass() -> None:
     logits = torch.zeros(2, 3, 4, requires_grad=True)
     target = torch.tensor([0.125, 0.25, 0.5, 0.125]).expand_as(logits)
@@ -161,6 +205,16 @@ def test_soft_cross_entropy_and_gradient_keep_all_dense_mass() -> None:
     assert logits.grad is not None
     expected = torch.where(mask[..., None], (1 / 4 - target) / 2, 0)
     assert torch.equal(logits.grad, expected)
+
+
+def test_soft_cross_entropy_scale_multiplies_the_selected_mean() -> None:
+    actual = masked_soft_cross_entropy(
+        torch.zeros(2, 3, 4),
+        torch.full((2, 3, 4), 1 / 4),
+        mask=torch.tensor([[True, False, False], [False, True, False]]),
+        scale=torch.tensor([[2.0, 3, 5], [7, 6, 13]]),
+    )
+    assert actual.item() == pytest.approx(math.log(4) * (2 + 6) / 2)
 
 
 def test_expectation_keeps_the_value_axis_and_scale_weights_selected_rows() -> None:

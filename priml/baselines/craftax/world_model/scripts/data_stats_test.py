@@ -2,6 +2,7 @@
 
 from concurrent import futures
 from pathlib import Path
+from typing import TypedDict, cast
 
 import sys
 
@@ -22,39 +23,181 @@ from priml.baselines.craftax.world_model.archive import (
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.scripts import data_stats
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
 def test_summaries_count_lengths_timeouts_floors_and_repeated_starts() -> None:
     summaries = [
         _summary(_episode(5, floors=[500], death=True, start=7), 500),
-        _summary(_episode(5, floors=[1_000, 2_000], death=True, start=7), 3_000),
         _summary(
-            _episode(5, floors=[10_000, 0, 60_000], timeout=True, start=8),
+            _episode(5, floors=[1_000, 2_000], death=True, start=7, score=2),
+            3_000,
+        ),
+        _summary(
+            _episode(5, floors=[10_000, 0, 60_000], timeout=True, start=8, score=6),
             70_000,
         ),
     ]
     stats = data_stats.summary_stats(summaries)
-    assert stats["episodes"] == 3
-    assert stats["decisions"] == 73_500
-    buckets = from_plain(stats["buckets"], dict[str, object])
-    assert from_plain(buckets["<1k"], dict[str, object])["episodes"] == 1
-    assert from_plain(buckets["1k-4k"], dict[str, object])["decisions"] == 3_000
-    assert from_plain(buckets[">=64k"], dict[str, object])["share"] == pytest.approx(
-        70 / 73.5,
+    assert (stats["episodes"], stats["decisions"]) == (3, 73_500)
+    assert (stats["return_mean"], stats["repeated_starts"]) == (3.0, 2)
+    assert stats["timeouts"] == {
+        "episodes": 1,
+        "share_episodes": 1 / 3,
+        "share_decisions": 70_000 / 73_500,
+    }
+    assert stats["deaths"] == {"episodes": 2, "share_episodes": 2 / 3}
+    floors = cast(dict[str, object], stats["floors"])
+    assert len(floors) == 9
+    assert floors["1"] == {
+        "episodes": 1,
+        "reach": 1 / 3,
+        "decisions": 2_000,
+        "share": 2_000 / 73_500,
+    }
+
+
+def test_summaries_describe_the_lengths_by_quantile_and_bucket() -> None:
+    lengths = (500, 3_000, 70_000)
+    stats = data_stats.summary_stats([_summary(_episode(5), n) for n in lengths])
+    assert stats["length"] == pytest.approx(
+        {
+            "mean": 73_500 / 3,
+            "p10": 500 + 0.2 * (3_000 - 500),
+            "p50": 3_000,
+            "p90": 3_000 + 0.8 * (70_000 - 3_000),
+            "p99": 3_000 + 0.98 * (70_000 - 3_000),
+            "max": 70_000,
+            "decision_p50": 70_000,
+        },
     )
-    timeouts = from_plain(stats["timeouts"], dict[str, object])
-    assert timeouts["episodes"] == 1
-    assert timeouts["share_decisions"] == pytest.approx(70 / 73.5)
-    assert from_plain(stats["deaths"], dict[str, object])["episodes"] == 2
-    floors = from_plain(stats["floors"], dict[str, object])
-    floor2 = from_plain(floors["2"], dict[str, object])
-    assert floor2["episodes"] == 1
-    assert floor2["decisions"] == 60_000
-    assert from_plain(floors["0"], dict[str, object])["reach"] == 1
-    assert from_plain(floors["1"], dict[str, object])["reach"] == pytest.approx(1 / 3)
-    assert stats["repeated_starts"] == 2
-    assert from_plain(stats["length"], dict[str, object])["decision_p50"] == 70_000
+    assert stats["buckets"] == {
+        name: {"episodes": 1, "decisions": n, "share": n / 73_500}
+        for name, n in zip(("<1k", "1k-4k", ">=64k"), lengths, strict=True)
+    }
+
+
+@pytest.mark.parametrize(
+    ("decisions", "bucket"),
+    [
+        (999, "<1k"),
+        (1_000, "1k-4k"),
+        (3_999, "1k-4k"),
+        (4_000, "4k-16k"),
+        (15_999, "4k-16k"),
+        (16_000, "16k-64k"),
+        (63_999, "16k-64k"),
+        (64_000, ">=64k"),
+    ],
+)
+def test_a_bucket_holds_its_lower_edge(decisions: int, bucket: str) -> None:
+    stats = data_stats.summary_stats([_summary(_episode(5), decisions)])
+    assert list(cast(dict[str, object], stats["buckets"])) == [bucket]
+
+
+def test_a_frame_repeats_one_of_the_64_before_it() -> None:
+    for between, repeated in ((63, 1), (64, 0)):
+        codes = [100, *range(between), 100]
+        counts = data_stats.idle_counts(_episode(len(codes), codes=codes))
+        assert counts.repeated == repeated, between
+
+
+def test_a_run_of_128_repeated_frames_is_idle() -> None:
+    for equal, idle in ((128, 0), (129, 128)):
+        counts = data_stats.idle_counts(_episode(equal))
+        assert (counts.repeated, counts.idle) == (equal - 1, idle)
+
+
+def test_noops_and_sleep_are_counted_by_decision() -> None:
+    episode = _episode(4)
+    episode.actions[1] = 3
+    episode.aux[:, 44] = torch.tensor([0, 1, 1, 0], dtype=torch.int16)
+    counts = data_stats.idle_counts(episode)
+    assert (counts.noop, counts.sleeping) == (3, 2)
+
+
+@pytest.mark.parametrize("column", [0, 42, 44, 50])
+def test_a_frame_differing_in_a_token_beside_the_light_is_another(column: int) -> None:
+    episode = _episode(4)
+    episode.aux[:, column] = torch.arange(4, dtype=torch.int16)
+    assert data_stats.idle_counts(episode).repeated == 0
+
+
+def test_shares_of_no_decision_are_zero() -> None:
+    assert data_stats.IdleCounts().shares() == {
+        "decisions": 0,
+        "unchanged": 0.0,
+        "repeated": 0.0,
+        "idle": 0.0,
+        "noop": 0.0,
+        "sleeping": 0.0,
+    }
+
+
+def test_frame_stats_pool_a_groups_shards_by_length(tmp_path: Path) -> None:
+    episodes = [_episode(300, codes=[1] * 300), _episode(1_000, codes=[0, 1] * 500)]
+    entry = _publish(tmp_path, episodes)
+    result = data_stats.frame_stats({"train/arm1": [entry, entry]}, workers=1)
+    stats = cast(dict[str, object], result["train/arm1"])
+    assert stats["decisions"] == 2 * 1_300
+    assert stats["unchanged"] == 2 * 299 / 2_600
+    assert stats["repeated"] == 2 * (299 + 998) / 2_600
+    buckets = cast(dict[str, dict[str, float]], stats["by_bucket"])
+    assert {name: entry["idle"] for name, entry in buckets.items()} == {
+        "<1k": 299 / 300,
+        "1k-4k": 998 / 1_000,
+    }
+
+
+def test_the_seed_draws_the_one_shard_whose_frames_are_decoded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = shard_directory(tmp_path, split=TRAIN, arm=1, worker=0)
+    directory.mkdir(parents=True)
+    for index in range(4):
+        episodes = [_episode(5 + index)]
+        write_shard(directory, index=index, episodes=episodes, provenance={})
+    drawn: list[object] = []
+    for seed in (*range(6), 0):
+        output = tmp_path / "stats.json"
+        argv = ["data_stats.py", str(tmp_path), "--frame-shards", "1", "--workers", "1"]
+        argv += ["--seed", str(seed), "--output", str(output)]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert data_stats.main() == 0
+        report = json_loads(output.read_text(), _Report)
+        drawn.append(report["groups"]["train/arm1"]["frames"]["decisions"])
+    assert set(drawn) <= {5, 6, 7, 8}
+    assert len(set(drawn)) > 1
+    assert drawn[0] == drawn[-1]
+
+
+class _Group(TypedDict):
+    """A group of the written report, as far as the tests read it."""
+
+    shards: int
+    frames: dict[str, object]
+
+
+class _Report(TypedDict):
+    """The written report."""
+
+    sources: list[str]
+    seed: int
+    groups: dict[str, _Group]
+
+
+def test_main_needs_an_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["data_stats.py", "archive"])
+    with pytest.raises(SystemExit):
+        data_stats.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(data_stats.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 def test_idle_counts_find_unchanged_repeated_and_long_idle_frames() -> None:
@@ -90,24 +233,20 @@ def test_main_reports_each_split_and_arm_of_a_corpus(
     )
     corpus = tmp_path / "corpora" / "c.json"
     write_corpus(corpus, entries=[train, val])
-    output = tmp_path / "out" / "stats.json"
+    output = tmp_path / "new" / "out" / "stats.json"
     argv = ["data_stats.py", str(corpus), "--frame-shards", "1", "--workers", "1"]
-    monkeypatch.setattr(sys, "argv", [*argv, "--output", str(output)])
+    monkeypatch.setattr(sys, "argv", [*argv, "--seed", "3", "--output", str(output)])
     assert data_stats.main() == 0
-    result = json_loads(output.read_text(), dict[str, object])
-    groups = from_plain(result["groups"], dict[str, object])
+    report = json_loads(output.read_text(), _Report)
+    assert (report["sources"], report["seed"]) == ([str(corpus)], 3)
+    groups = report["groups"]
     assert sorted(groups) == ["train/arm1", "val/arm2"]
-    frames = from_plain(
-        from_plain(groups["train/arm1"], dict[str, object])["frames"],
-        dict[str, object],
-    )
-    assert from_plain(frames["decisions"], int) == 300
-    assert from_plain(frames["idle"], float) == pytest.approx(299 / 300)
-    val_frames = from_plain(
-        from_plain(groups["val/arm2"], dict[str, object])["frames"],
-        dict[str, object],
-    )
-    assert from_plain(val_frames["repeated"], float) == 0
+    assert groups["train/arm1"]["shards"] == 1
+    frames = groups["train/arm1"]["frames"]
+    assert frames["decisions"] == 300
+    assert frames["idle"] == pytest.approx(299 / 300)
+    assert groups["val/arm2"]["frames"]["repeated"] == 0
+    assert data_stats.main() == 0, "a rerun replaces its report"
 
 
 def test_frame_stats_pooled_across_workers_match_in_process(
@@ -204,6 +343,7 @@ def _episode(
     start: int = 0,
     arm: int = 1,
     split: int = TRAIN,
+    score: int = 1,
 ) -> Episode:
     """Build an episode whose frame ``t`` is filled with ``codes[t]``."""
     codes = codes if codes is not None else [0] * decisions
@@ -233,7 +373,7 @@ def _episode(
         summary={
             "death": int(death),
             "timeout": int(timeout),
-            "return": 1,
+            "return": score,
             "floors": records,
         },
     )

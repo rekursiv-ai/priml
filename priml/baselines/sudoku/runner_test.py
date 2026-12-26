@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import hashlib
 import json
+import pickle
 
 import numpy as np
 import pytest
@@ -31,15 +32,13 @@ if TYPE_CHECKING:
 
 
 def test_fill_template_fills_fields_and_keeps_literal_paths(tmp_path: Path) -> None:
-    assert (
-        fill_template(
-            "/runs/{experiment_name}/x-{index}",
-            base_dir=tmp_path,
-            experiment_name="e",
-            index=2,
-        ).name
-        == "x-2"
+    filled = fill_template(
+        "/runs/{experiment_name}/x-{index}",
+        base_dir=tmp_path,
+        experiment_name="e",
+        index=2,
     )
+    assert filled == tmp_path / "runs/e/x-2"
     literal = Path("/abs/metrics.json")
     assert fill_template(literal, base_dir=None, experiment_name="unused") is literal
 
@@ -74,6 +73,28 @@ def test_eval_weights_load_a_model_only_file_as_is(tmp_path: Path) -> None:
     assert torch.equal(load_eval_weights(str(model_only))["w"], live["w"])
 
 
+def test_eval_weights_load_onto_the_requested_device(tmp_path: Path) -> None:
+    path = tmp_path / "model.pt"
+    torch.save({"model": {"w": torch.ones(2, 3)}}, path)
+    assert load_eval_weights(path)["w"].device.type == "cpu"
+    assert load_eval_weights(path, device="meta")["w"].device.type == "meta"
+
+
+def test_a_checkpoint_that_would_run_code_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "model.pt"
+    torch.save({"model": {}, "hook": tmp_path}, path)
+    with pytest.raises(pickle.UnpicklingError, match="weights_only"):
+        checkpoint_payload(path, "cpu")
+
+
+def test_eval_model_builds_on_the_requested_device(tmp_path: Path) -> None:
+    config = tiny_recursion_config()
+    path = tmp_path / "model.pt"
+    torch.save({"model": config.make().state_dict()}, path)
+    model = eval_model(config, path, torch.device("meta"))
+    assert {p.device.type for p in model.parameters()} == {"meta"}
+
+
 def test_eval_model_loads_the_checkpoint_into_a_frozen_model(tmp_path: Path) -> None:
     config = tiny_recursion_config()
     torch.manual_seed(0)
@@ -95,6 +116,7 @@ def test_require_population_rejects_a_short_pass() -> None:
 
 def test_write_json_creates_the_parent_and_sorts_keys(tmp_path: Path) -> None:
     path = tmp_path / "a" / "b" / "metrics.json"
+    write_json(path, {"replaced": 0})
     write_json(path, {"z": 1, "a": [2, 3]})
     assert path.read_text() == json.dumps({"a": [2, 3], "z": 1}, indent=2) + "\n"
     assert list(path.parent.iterdir()) == [path]

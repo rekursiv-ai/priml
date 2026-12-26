@@ -35,7 +35,11 @@ from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
-from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
+from priml.testing.bfb import (
+    assert_bfb_against_golden,
+    bfb_devices,
+    host_agnostic_numerics,
+)
 from priml.testing.devices import assert_forward_placed
 from priml.testing.fixtures import single_rank_group
 from priml.testing.golden import assert_pprint_golden
@@ -112,9 +116,12 @@ def test_owned_rotary_controls_outputs_and_gradients(supplied: bool) -> None:
     # sequence-major layout gives equal keys with other strides, and NVPL BLAS
     # (aarch64) rounds the score matmul differently for them: ``equal`` fails.
     k, v = (
-        value.movedim(-3, -2).repeat_interleave(2, dim=-3).movedim(-3, -2)
+        value.movedim(-3, -2)
+        .repeat_interleave(module.kv_groups, dim=-3)
+        .movedim(-3, -2)
         for value in (k, v)
     )
+    assert k.shape == q.shape
     expected = module.proj_out(module.attn_kernel(q, k, v).flatten(-2))
     assert torch.equal(actual, expected)
     variables = (x, *module.parameters())
@@ -247,6 +254,7 @@ def test_attention_accepts_flat_qkv_projection() -> None:
         proj_out=Linear.Config(6, 7, bias=True, linear_fn=cast_parameters_to_input),
         attn_kernel=SdpaNaive.Config(),
     ).make()
+    assert isinstance(module.proj_qkv, Linear)
     inputs = torch.randn(2, 5, 7)
 
     expected = module.proj_qkv(inputs).reshape(2, 5, 4, 3).split([2, 1, 1], dim=-2)
@@ -697,15 +705,17 @@ def test_split_qkv_matches_exact_projection_slices(
 
     q, k, v = module.split_qkv(x)
 
-    expected_q = x @ projection_weight[:2].reshape(6, 5).T
-    expected_k = x @ projection_weight[2:3].reshape(3, 5).T
-    expected_v = x @ projection_weight[3:].reshape(3, 5).T
-    if bias:
-        assert module.proj_qkv.bias is not None
-        projection_bias = module.proj_qkv.bias.to(dtype)
-        expected_q += projection_bias[:2].reshape(6)
-        expected_k += projection_bias[2:3].reshape(3)
-        expected_v += projection_bias[3:].reshape(3)
+    projection_bias = module.proj_qkv.bias
+    expected_q, expected_k, expected_v = (
+        nn.functional.linear(
+            x,
+            projection_weight[heads].flatten(0, 1),
+            None
+            if projection_bias is None
+            else projection_bias.to(dtype)[heads].flatten(),
+        )
+        for heads in (slice(2), slice(2, 3), slice(3, None))
+    )
     assert q.dtype is dtype
     assert k.dtype is dtype
     assert v.dtype is dtype
@@ -713,6 +723,30 @@ def test_split_qkv_matches_exact_projection_slices(
     assert torch.equal(q, expected_q.reshape(4, 2, 3))
     assert torch.equal(k, expected_k.reshape(4, 1, 3))
     assert torch.equal(v, expected_v.reshape(4, 1, 3))
+
+
+def test_split_projections_round_as_separate_biased_layers_do() -> None:
+    """A second step for the bias would round twice."""
+    config = Attention.Config(channels_in=12, num_heads=3, num_heads_kv=3)
+    config.bias = True
+    module = config.make()
+    weight, bias = module.proj_qkv.weight, module.proj_qkv.bias
+    assert bias is not None
+    with torch.no_grad():
+        weight.copy_(weyl_randn(*weight.shape))
+        bias.copy_(weyl_randn(*bias.shape, salt=1))
+    x = weyl_randn(5, 7, 12, salt=2)
+    with host_agnostic_numerics():
+        q, k, v = (
+            nn.functional.linear(x, w.flatten(0, 1), b.flatten()).unflatten(-1, (3, 4))
+            for w, b in zip(weight.split(3), bias.split(3), strict=True)
+        )
+        for actual, expected in (
+            (module.split_qkv(x), (q, k, v)),
+            ((module.project_queries(x),), (q,)),
+            (module.project_memory(x), (k, v)),
+        ):
+            assert all(map(torch.equal, actual, expected))
 
 
 def test_reset_parameters_resets_shared_norm_once_and_separate_norms(

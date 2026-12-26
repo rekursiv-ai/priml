@@ -1,14 +1,28 @@
 """Check the legal-action rules on decoded frames, by hand and against the game."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import cast
 
 from torch import Tensor
 
+import numpy as np
 import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
+from priml.baselines.craftax.game.observation import compute_action_mask_numba
+from priml.baselines.craftax.game.state import (
+    ATN_DIM,
+    INVENTORY_OBS_SIZE,
+    MAP_SIZE,
+    ItemType,
+    env_state,
+)
+from priml.baselines.craftax.world_model.replay import (
+    CELL_VALUES,
+    reset_world,
+    token_frame_numba,
+)
 from priml.baselines.craftax.world_model.rules import legal_actions
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.testing import played_frames
@@ -56,6 +70,118 @@ def test_frames_of_played_states_allow_what_the_games_mask_allows(
     expected[dark, 18:20] = True
     assert len(played.masks) == 8
     assert torch.equal(got, expected)
+
+
+def test_each_craft_agrees_with_the_games_mask_on_both_sides_of_its_cost() -> None:
+    changes: Sequence[Mapping[str, object]] = [
+        {},
+        {"bow": 0},
+        *({name: value} for name in _counted() for value in (0, 1, 2, 3, 99)),
+        *({tool: k} for tool in ("pickaxe", "sword") for k in range(5)),
+        *({"armour": (level,) * 4} for level in (0, 1, 2)),
+        *({"armour": worn} for worn in ((0, 2, 2, 2), (2, 2, 2, 1))),
+        *({"potions": tuple(int(i == k) for i in range(6))} for k in range(6)),
+        {"ruby": 0, "sapphire": 0},
+    ]
+    cells, aux, masks = _affordable_frames(changes)
+    assert torch.equal(legal_actions(cells, aux), masks)
+
+
+def test_each_player_rule_agrees_with_the_games_mask_at_its_threshold() -> None:
+    changes: Sequence[Mapping[str, object]] = [
+        *({"player_mana": mana} for mana in (1, 2, 8, 9)),
+        {"player_mana": 8, "sword": 1},
+        *({"learned_spells": spells} for spells in ((0, 0), (0, 1), (1, 0))),
+        {"player_xp": 0},
+        *(
+            {f"player_{name}": value}
+            for name in ("dexterity", "strength", "intelligence")
+            for value in (4, 5)
+        ),
+        *(
+            {"player_energy": 7 + 2 * dexterity - below, "player_dexterity": dexterity}
+            for dexterity in (1, 5)
+            for below in (0, 1)
+        ),
+        *(
+            {"player_health": 8 + strength - below, "player_strength": strength}
+            for strength in (1, 5)
+            for below in (0, 0.05)
+        ),
+        {"is_sleeping": 1},
+        {"is_resting": 1},
+        {"is_sleeping": 1, "is_resting": 1},
+    ]
+    cells, aux, masks = _affordable_frames(changes)
+    assert torch.equal(legal_actions(cells, aux), masks)
+
+
+def test_ladders_agree_with_the_games_mask_on_every_floor() -> None:
+    changes: list[dict[str, object]] = [
+        {"player_level": floor, "monsters_killed": killed, "item_map": item}
+        for floor in (0, 1, 7, 8)
+        for killed in (7, 8)
+        for item in ItemType
+    ]
+    cells, aux, masks = _affordable_frames(changes)
+    assert torch.equal(legal_actions(cells, aux), masks)
+    assert masks[:, 18].any()
+    assert masks[:, 19].any()
+
+
+def _affordable_frames(
+    changes: Sequence[Mapping[str, object]],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return token frames and the game's masks of a rich player under each change."""
+    affords: dict[str, object] = {
+        **dict.fromkeys(_counted(), 3),
+        "pickaxe": 0,
+        "sword": 0,
+        "bow": 1,
+        "armour": (1, 0, 0, 0),
+        "potions": (1,) * 6,
+    }
+    cells = np.zeros((len(changes), CELL_VALUES), dtype=np.uint8)
+    aux = np.zeros((len(changes), INVENTORY_OBS_SIZE), dtype=np.int16)
+    masks = np.zeros((len(changes), ATN_DIM), dtype=np.uint8)
+    with eager(world=tiny_world):
+        base, _ = reset_world(3)
+        base["light_map"] = 255
+        base["player_health"] = 8
+        base["player_xp"] = 1
+        base["learned_spells"] = 1
+        for name, value in affords.items():
+            base["inventory"][name][0] = value
+        for i, change in enumerate(changes):
+            states = base.copy()
+            for name, value in change.items():
+                fields = states["inventory"] if name in affords else states
+                if name == "item_map":
+                    fields[name][:, :, MAP_SIZE // 2, MAP_SIZE // 2] = value
+                else:
+                    fields[name][0] = value
+            state = env_state(states, 0)
+            assert token_frame_numba(state, cells[i, :], aux[i, :]) == 0
+            compute_action_mask_numba(state, masks[i, :])
+    return (
+        torch.from_numpy(cells).view(-1, 99, 8),
+        torch.from_numpy(aux),
+        torch.from_numpy(masks).bool(),
+    )
+
+
+def _counted() -> tuple[str, ...]:
+    """Return the inventory fields that count items, 0 through 99."""
+    return (
+        *("wood", "stone", "coal", "iron", "diamond", "sapphire", "ruby", "sapling"),
+        *("torches", "arrows", "books"),
+    )
+
+
+def test_aux_values_of_another_schema_are_refused() -> None:
+    cells, aux = frame()
+    with pytest.raises(ValueError, match="longer"):
+        legal_actions(cells, torch.cat([aux, aux[:1]]))
 
 
 def test_empty_inventory_allows_movement_do_and_noop_only() -> None:

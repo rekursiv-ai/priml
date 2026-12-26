@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+import math
 
 from torch import Tensor, nn
 
@@ -11,7 +13,6 @@ import pytest
 import torch
 
 from priml.optimizers.aux_adam import AuxAdam
-from priml.testing.bfb import host_agnostic_numerics
 
 
 if TYPE_CHECKING:
@@ -19,28 +20,58 @@ if TYPE_CHECKING:
 
 
 def test_aux_adam_updates_gradient_parameters_and_advances_group() -> None:
-    """Update moments while the group counter follows every optimizer call."""
-    parameter = nn.Parameter(torch.tensor([0.5, -1.25]))
-    initial = parameter.detach().clone()
+    """Correct each update by the group's counter, which a skipped gradient advances."""
+    initial = torch.tensor([0.5, -1.25], dtype=torch.float64)
+    gradients = {
+        1: torch.tensor([0.375, -0.625], dtype=torch.float64),
+        3: torch.tensor([1.125, 1.875], dtype=torch.float64),
+    }
+    idle = nn.Parameter(torch.ones(3))
+    parameter = nn.Parameter(initial.clone())
     optimizer = AuxAdam.Config(
-        lr=0.0007,
+        lr=0.07,
         betas=(0.72, 0.91),
-        eps=1e-7,
+        eps=0.1,
         weight_decay=0.13,
-    ).make()([parameter])
-
-    with host_agnostic_numerics():
-        for gradient in (
-            torch.tensor([0.375, -0.625]),
-            None,
-            torch.tensor([1.125, -1.875]),
-        ):
-            parameter.grad = gradient
-            optimizer.step()
+    ).make()([idle, parameter])
+    for step in (1, 2, 3):
+        parameter.grad = gradients.get(step)
+        optimizer.step()
 
     assert optimizer.param_groups[0]["step"] == 3
-    assert parameter not in optimizer.state or optimizer.state[parameter]
-    assert not torch.equal(parameter, initial)
+    assert idle not in optimizer.state
+    expected = _longhand(
+        initial,
+        gradients=gradients,
+        lr=0.07,
+        beta1=0.72,
+        beta2=0.91,
+        eps=0.1,
+        weight_decay=0.13,
+    )
+    torch.testing.assert_close(parameter.detach(), expected)
+
+
+def _longhand(
+    parameter: Tensor,
+    *,
+    gradients: dict[int, Tensor],
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+) -> Tensor:
+    """Return the parameter after one documented update per ``step: gradient``."""
+    first = torch.zeros_like(parameter)
+    second = torch.zeros_like(parameter)
+    for step, gradient in gradients.items():
+        first = beta1 * first + (1 - beta1) * gradient
+        second = beta2 * second + (1 - beta2) * gradient.square()
+        correction = cast(float, (1 - beta2**step) ** 0.5 / (1 - beta1**step))
+        update = first / (second.sqrt() + eps)
+        parameter = parameter * (1 - lr * weight_decay) - lr * correction * update
+    return parameter
 
 
 def test_aux_adam_increments_the_group_without_any_gradient() -> None:
@@ -97,20 +128,36 @@ def test_aux_adam_closure_runs_once_with_grad_enabled() -> None:
 
 
 @pytest.mark.parametrize(
-    "build",
+    ("build", "message"),
     [
-        partial(AuxAdam, lr=-1.0),
-        partial(AuxAdam, betas=(1.0, 0.9)),
-        partial(AuxAdam, eps=-1e-8),
-        partial(AuxAdam, weight_decay=-0.1),
+        (partial(AuxAdam, lr=-1.0), "Learning rate"),
+        (partial(AuxAdam, lr=math.nan), "Learning rate"),
+        (partial(AuxAdam, betas=(1.0, 0.9)), "Betas"),
+        (partial(AuxAdam, betas=(0.9, -0.1)), "Betas"),
+        (partial(AuxAdam, betas=(math.nan, 0.9)), "Betas"),
+        (partial(AuxAdam, eps=-1e-8), "Epsilon"),
+        (partial(AuxAdam, eps=math.inf), "Epsilon"),
+        (partial(AuxAdam, weight_decay=-0.1), "Weight decay"),
+        (partial(AuxAdam, weight_decay=math.nan), "Weight decay"),
     ],
 )
 def test_aux_adam_rejects_invalid_hyperparameters(
     build: Callable[..., AuxAdam],
+    message: str,
 ) -> None:
     """Reject invalid rates, moment coefficients, epsilon, and decay."""
-    with pytest.raises(ValueError, match=r".+"):
+    with pytest.raises(ValueError, match=message):
         build([nn.Parameter(torch.ones(2))])
+
+
+def test_aux_adam_accepts_every_hyperparameter_at_zero() -> None:
+    """With no memory, no floor and no decay the update is the gradient's sign."""
+    parameter = nn.Parameter(torch.tensor([0.5, -1.25]))
+    parameter.grad = torch.tensor([2.0, -4.0])
+    AuxAdam([parameter], lr=0.25, betas=(0.0, 0.0), eps=0.0, weight_decay=0.0).step()
+    assert torch.equal(parameter, torch.tensor([0.25, -1.0]))
+    AuxAdam([parameter], lr=0.0).step()
+    assert torch.equal(parameter, torch.tensor([0.25, -1.0]))
 
 
 def test_aux_adam_rejects_sparse_gradients() -> None:

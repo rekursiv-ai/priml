@@ -7,6 +7,7 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import codecs
@@ -73,10 +74,85 @@ def test_complete_directory_and_members_resume_with_crc(
     partial_path.write_bytes(metadata[:11])
     resumed, _ = index_archive("https://example.test/archive", working_dir=tmp_path)
     assert [item.filename for item in resumed] == [item.filename for item in members]
+    assert index.read_bytes() == metadata
     index.rename(partial_path)
     partial_path.write_bytes(metadata + b"invalid-partial")
     with pytest.raises(ValueError, match="Partial ZIP"):
         index_archive("https://example.test/archive", working_dir=tmp_path)
+
+
+def test_each_archive_keeps_its_own_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found: list[list[str]] = []
+    for name in ("first.dcm", "second.dcm"):
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr(name, b"pixels")
+        monkeypatch.setattr(httpx, "stream", partial(_stream, raw=buffer.getvalue()))
+        members, _ = index_archive(
+            "https://example.test/archive",
+            working_dir=tmp_path / "new" / "catalog",
+        )
+        found.append([member.filename for member in members])
+    assert found == [["first.dcm"], ["second.dcm"]]
+
+
+def test_a_zip64_directory_is_found_behind_the_longest_comment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("a.dcm", b"pixels")
+    classic = buffer.getvalue()
+    offset, size, count = directory_location(classic)
+    raw = (
+        classic[: offset + size]
+        + _zip64_end(offset=offset, size=size, count=count, comment_size=65_535)
+        + bytes(65_535)
+    )
+    monkeypatch.setattr(httpx, "stream", partial(_stream, raw=raw))
+    members, _ = index_archive("https://example.test/archive", working_dir=tmp_path)
+    assert [member.filename for member in members] == ["a.dcm"]
+
+
+def test_a_directory_short_of_a_zip64_count_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The count is past 65,535, which the cached index's classic footer cannot hold."""
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("a.dcm", b"pixels")
+    classic = buffer.getvalue()
+    offset, size, _ = directory_location(classic)
+    raw = classic[: offset + size] + _zip64_end(
+        offset=offset,
+        size=size,
+        count=70_000,
+        comment_size=0,
+    )
+    monkeypatch.setattr(httpx, "stream", partial(_stream, raw=raw))
+    with pytest.raises(ValueError, match="inventory is incomplete"):
+        index_archive("https://example.test/archive", working_dir=tmp_path)
+
+
+def _zip64_end(*, offset: int, size: int, count: int, comment_size: int) -> bytes:
+    """Return a ZIP64 end record, its locator, and the classic record deferring to it."""
+    return (
+        struct.pack(
+            "<4sQ2H2I4Q",
+            *(b"PK\x06\x06", 44, 45, 45, 0, 0, count, count, size, offset),
+        )
+        + struct.pack("<4sIQI", b"PK\x06\x07", 0, offset + size, 1)
+        + struct.pack(
+            "<4s4H2LH",
+            *(b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF),
+            comment_size,
+        )
+    )
 
 
 def test_directory_rejects_missing_end_record() -> None:
@@ -235,7 +311,8 @@ def _stream(
     suffix: bytes | None = None,
     requests: list[str] | None = None,
 ) -> Generator[httpx.Response]:
-    del timeout, follow_redirects
+    assert timeout > 0
+    assert follow_redirects
     assert method == "GET"
     assert url == "https://example.test/archive"
     if requests is not None:
@@ -385,7 +462,7 @@ def test_members_reject_corruption(
     assert not (tmp_path / "a.dcm").exists()
 
 
-@pytest.mark.parametrize("fault", ["size", "count"])
+@pytest.mark.parametrize("fault", ["size", "offset", "count"])
 def test_index_rejects_impossible_or_incomplete_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -397,6 +474,8 @@ def test_index_rejects_impossible_or_incomplete_metadata(
     raw = bytearray(archive.getvalue())
     if fault == "size":
         raw[-10:-6] = (2 << 30).to_bytes(4, "little")
+    elif fault == "offset":
+        raw[-6:-2] = len(raw).to_bytes(4, "little")
     else:
         raw[-12:-10] = (2).to_bytes(2, "little")
     monkeypatch.setattr(httpx, "stream", partial(_stream, raw=bytes(raw)))
@@ -404,7 +483,39 @@ def test_index_rejects_impossible_or_incomplete_metadata(
         index_archive("https://example.test/archive", working_dir=tmp_path)
 
 
-@pytest.mark.parametrize("field", ["signature", "size", "locator"])
+def test_a_directory_over_one_gibibyte_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, (1 << 30) + 1, 0, 0)
+    tail = bytes(65_535 + 56 + 20) + end
+    total = 1 << 31
+    monkeypatch.setattr(
+        httpx,
+        "stream",
+        partial(
+            _range_stream,
+            content=tail,
+            content_range=f"bytes {total - len(tail)}-{total - 1}/{total}",
+        ),
+    )
+    with pytest.raises(ValueError, match="bounded metadata"):
+        index_archive("https://example.test/archive", working_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "signature",
+        "size",
+        "disk",
+        "directory_disk",
+        "disk_count",
+        "locator",
+        "locator_disk",
+        "disks",
+    ],
+)
 def test_zip64_rejects_unrecognized_record_layout(field: str) -> None:
     record = struct.pack(
         "<4sQ2H2I4Q",
@@ -412,9 +523,9 @@ def test_zip64_rejects_unrecognized_record_layout(field: str) -> None:
         45 if field == "size" else 44,
         45,
         45,
-        0,
-        0,
-        2,
+        int(field == "disk"),
+        int(field == "directory_disk"),
+        1 if field == "disk_count" else 2,
         2,
         100,
         200,
@@ -422,9 +533,9 @@ def test_zip64_rejects_unrecognized_record_layout(field: str) -> None:
     locator = struct.pack(
         "<4sIQI",
         b"BAD!" if field == "locator" else b"PK\x06\x07",
+        int(field == "locator_disk"),
         0,
-        0,
-        1,
+        2 if field == "disks" else 1,
     )
     end = struct.pack(
         "<4s4H2LH",
@@ -457,11 +568,38 @@ def test_archive_range_requires_partial_response(
             read_range("https://example.test/secret", byte_range="bytes=-3")
 
 
+@pytest.mark.parametrize("total", [5, 10])
+def test_a_bounded_range_reaches_up_to_the_archive_s_last_byte(
+    monkeypatch: pytest.MonkeyPatch,
+    total: int,
+) -> None:
+    content_range = f"bytes 2-4/{total}"
+    monkeypatch.setattr(
+        httpx,
+        "stream",
+        partial(_range_stream, content_range=content_range),
+    )
+    assert read_range("https://example.test/secret", byte_range="bytes=2-4") == (
+        b"abc",
+        content_range,
+    )
+
+
+def test_a_single_byte_is_a_range(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        httpx,
+        "stream",
+        partial(_range_stream, content_range="bytes 7-7/10", content=b"a"),
+    )
+    payload, _ = read_range("https://example.test/secret", byte_range="bytes=7-7")
+    assert payload == b"a"
+
+
 @pytest.mark.parametrize(
     "content_range",
-    ["", "bytes 0-9/10", "bytes 8-9/10", "bytes 0-2/10"],
+    ["bytes 2-4/4", "bytes 1-4/10", "bytes 2-5/10"],
 )
-def test_archive_range_rejects_invalid_length(
+def test_a_bounded_range_answered_by_another_is_refused(
     monkeypatch: pytest.MonkeyPatch,
     content_range: str,
 ) -> None:
@@ -470,8 +608,55 @@ def test_archive_range_rejects_invalid_length(
         "stream",
         partial(_range_stream, content_range=content_range),
     )
+    with pytest.raises(RuntimeError, match="requested bound"):
+        read_range("https://example.test/secret", byte_range="bytes=2-4")
+
+
+@pytest.mark.parametrize(
+    "content_range",
+    [None, "", "bytes 0-9/10", "bytes 8-9/10", "bytes 0-2/10"],
+)
+def test_archive_range_rejects_invalid_length(
+    monkeypatch: pytest.MonkeyPatch,
+    content_range: str | None,
+) -> None:
+    monkeypatch.setattr(
+        httpx,
+        "stream",
+        partial(_range_stream, content_range=content_range),
+    )
     with pytest.raises(RuntimeError, match="range"):
         read_range("https://example.test/secret", byte_range="bytes=-3")
+
+
+@pytest.mark.parametrize(
+    ("byte_range", "content_range"),
+    [("bytes=-0", "bytes 6-5/6"), ("bytes=3-2", "bytes 3-2/6")],
+)
+def test_archive_range_rejects_an_empty_range(
+    monkeypatch: pytest.MonkeyPatch,
+    byte_range: str,
+    content_range: str,
+) -> None:
+    monkeypatch.setattr(
+        httpx,
+        "stream",
+        partial(_range_stream, content_range=content_range, content=b""),
+    )
+    with pytest.raises(RuntimeError, match="range"):
+        read_range("https://example.test/secret", byte_range=byte_range)
+
+
+@pytest.mark.parametrize("byte_range", ["bytes=5-", "bytes=a-3", "bytes=-1e3"])
+def test_a_malformed_range_is_never_requested(
+    monkeypatch: pytest.MonkeyPatch,
+    byte_range: str,
+) -> None:
+    request = Mock()
+    monkeypatch.setattr(httpx, "stream", request)
+    with pytest.raises(ValueError, match="invalid literal"):
+        read_range("https://example.test/secret", byte_range=byte_range)
+    request.assert_not_called()
 
 
 def test_archive_range_rejects_a_short_body(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -525,7 +710,7 @@ def test_archive_transport_does_not_expose_url(monkeypatch: pytest.MonkeyPatch) 
 def _range_stream(
     *args: object,
     status: int = 206,
-    content_range: str = "bytes 7-9/10",
+    content_range: str | None = "bytes 7-9/10",
     content: bytes = b"abc",
     **kwargs: object,
 ) -> Generator[httpx.Response]:
@@ -535,7 +720,7 @@ def _range_stream(
     yield httpx.Response(
         status,
         content=content,
-        headers={"Content-Range": content_range},
+        headers={} if content_range is None else {"Content-Range": content_range},
     )
 
 

@@ -68,28 +68,55 @@ def test_probe_lists_distinct_non_pool_keys_after_both_fingerprint_passes(
     chemistry = PubChemTable(tmp_path)
     smiles, diagnostics = _probe(PubChemScreen.Config(), store=store, table=chemistry)
     assert smiles == ["COC", "CCN"]
-    assert diagnostics["fz_top"] == 4.0
-    assert diagnostics.get("top_pop") == 5.0
-    assert [diagnostics[name] for name in ("n_window", "n_pass1", "n_pass2")] == [6] * 3
-    assert (diagnostics["n_keyed"], diagnostics["n_in_pool"]) == (6, 1)
+    # Fits 1..6 have mean 3.5 and variance 35/12; the leader fits 4 with popularity 5.
+    assert diagnostics == {
+        "molecule_id": "m",
+        "n_window": 6,
+        "n_pass1": 6,
+        "n_pass2": 6,
+        "n_keyed": 6,
+        "n_in_pool": 1,
+        "n_listed": 2,
+        "fz_top": 4.0,
+        "secs": 0.125,
+        "S": pytest.approx(0.5 / cast(float, (35 / 12) ** 0.5) + 0.25 * 5.0),
+        "top_pop": 5.0,
+    }
     smiles, diagnostics = _probe(
         PubChemScreen.Config(),
         store=store,
         table=chemistry,
-        pool="LCGLNKUTAGEVQW",
+        pool=("LCGLNKUTAGEVQW",),
     )
     assert smiles == ["OCC", "CCN"]
     assert diagnostics["fz_top"] == 3.0
     limited = _probe(PubChemScreen.Config(limit=1), store=store, table=chemistry)
     assert limited[0] == ["COC"]
-    smiles, diagnostics = _probe(
-        PubChemScreen.Config(popularity_weight=-0.5),
+    united = _probe(
+        PubChemScreen.Config(pass_one=1, popularity_union=2),
         store=store,
         table=chemistry,
     )
-    assert smiles == ["COC", "CCN"]
+    assert united[1]["n_pass2"] == 2
+    for weight in (0.0, -0.5):
+        smiles, diagnostics = _probe(
+            PubChemScreen.Config(popularity_weight=weight),
+            store=store,
+            table=chemistry,
+        )
+        assert smiles == ["COC", "CCN"]
+        assert diagnostics.get("top_pop") == 0.0
+    smiles, diagnostics = _probe(
+        PubChemScreen.Config(),
+        store=store,
+        table=chemistry,
+        pool=("LFQSCWFLJHTTHZ", "LCGLNKUTAGEVQW", "QUSNBJAOOMFDIB"),
+    )
+    assert smiles == []
+    assert (diagnostics["n_in_pool"], diagnostics["n_listed"]) == (3, 0)
+    assert (diagnostics["fz_top"], diagnostics.get("S")) == (None, 0.0)
     assert diagnostics.get("top_pop") == 0.0
-    for target in (900.0, 80.0):
+    for target, window in ((900.0, 0), (80.0, 1)):
         smiles, diagnostics = _probe(
             PubChemScreen.Config(),
             store=store,
@@ -97,9 +124,17 @@ def test_probe_lists_distinct_non_pool_keys_after_both_fingerprint_passes(
             target=target,
         )
         assert smiles == []
-        assert "S" not in diagnostics
-    assert diagnostics["n_window"] == 1
-    assert diagnostics["n_pass1"] == 0
+        assert diagnostics == {
+            "molecule_id": "m",
+            "n_window": window,
+            "n_pass1": 0,
+            "n_pass2": 0,
+            "n_keyed": 0,
+            "n_in_pool": 0,
+            "n_listed": 0,
+            "fz_top": None,
+            "secs": 0.125,
+        }
     incomplete = tmp_path / "incomplete"
     incomplete.mkdir()
     write_pubchem_table(incomplete, rows=chemistry_rows(), raw_valid=False)
@@ -118,9 +153,9 @@ def _probe(
     store: PubChemStore,
     table: PubChemTable,
     target: float = 100.0,
-    pool: str = "LFQSCWFLJHTTHZ",
+    pool: tuple[str, ...] = ("LFQSCWFLJHTTHZ",),
 ) -> tuple[list[str], PubChemDiagnostics]:
-    """Probe with one pool key, where row i holds bit i and window rows score 1..6."""
+    """Probe with the given pool keys, where row i holds bit i and window rows score 1..6."""
     clock = iter([10.0, 10.125])
     _, smiles, _, _, diagnostics = config.make().probe(
         "m",
@@ -129,18 +164,46 @@ def _probe(
         store=store,
         chemistry=table,
         bits=np.arange(1, 7, dtype=np.int64),
-        pool_keys={pool},
+        pool_keys=set(pool),
         clock=clock.__next__,
     )
-    assert diagnostics["secs"] == 0.125
     return smiles, diagnostics
+
+
+def test_equally_popular_rows_join_the_screen_in_store_order(tmp_path: Path) -> None:
+    # Up to 16 elements every numpy sort is stable, so ties need a longer window.
+    count = 40
+    smiles = [f"C{index:02}" for index in range(count)]
+    write_pubchem_table(tmp_path, rows=[(value, True, value) for value in smiles])
+    store = PubChemStore(
+        mass=np.full(count, 100.0),
+        offsets=np.arange(count + 1, dtype=np.int64) * 3,
+        buffer=np.frombuffer("".join(smiles).encode(), np.uint8),
+        ls=np.tile([0.0, 1.0], count // 2),
+        lp=np.zeros(count),
+    )
+    _, listed, *_ = (
+        PubChemScreen.Config(pass_one=1, popularity_union=3)
+        .make()
+        .probe(
+            "ties",
+            100.0,
+            np.zeros(2, np.float32),
+            store=store,
+            chemistry=PubChemTable(tmp_path),
+            bits=np.arange(2, dtype=np.int64),
+            pool_keys=set(),
+        )
+    )
+    assert listed == ["C01", "C03", "C05", "C00"]
 
 
 def test_run_screens_the_median_target_and_reports_the_wide_pool_fit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store, chemistry, pool = _screen_inputs(tmp_path)
+    _, chemistry, pool = _screen_inputs(tmp_path)
+    store = PubChemStore.load(tmp_path, popularity=tmp_path)
     predictions: list[NDArray[np.float32]] = []
 
     def predicted(
@@ -187,9 +250,19 @@ def test_run_screens_the_median_target_and_reports_the_wide_pool_fit(
     assert abs(full["target"] - 100.0001) < 1e-9
     assert (full["pc"], full["pc_keys"]) == (["COC"], ["LCGLNKUTAGEVQW"])
     assert full["best_pool_fz"] == logits.item(0)
-    assert fallback is not None
-    assert fallback["pc"] == []
-    assert fallback["best_pool_fz"] == wide.item(1) + wide.item(2)
+    assert full["top_pop"] == 5.0
+    assert full["fz_top"] is not None
+    assert full["pc_fz"] == [full["S"]]
+    assert fallback == {
+        "pc": [],
+        "pc_fz": [],
+        "pc_keys": [],
+        "fz_top": None,
+        "S": None,
+        "top_pop": 0.0,
+        "best_pool_fz": wide.item(1) + wide.item(2),
+        "target": pytest.approx(100.0041, abs=1e-9),
+    }
     assert unpooled is not None
     assert math.isnan(unpooled["best_pool_fz"])
     assert unknown is None
@@ -421,13 +494,24 @@ def test_prepared_rows_require_every_field_and_preserve_first_duplicate(
     for index, value in enumerate(values):
         row = table.row(index)
         assert row.smiles == value
+        np.testing.assert_array_equal(
+            row.ecfp4,
+            cast("NDArray[np.uint8]", table.ecfp4[index]),
+            strict=True,
+        )
+        np.testing.assert_array_equal(
+            row.raw_fp,
+            cast("NDArray[np.uint8]", table.raw_fp[index]),
+            strict=True,
+        )
         assert not row.ecfp4.flags.writeable
         assert not row.raw_fp.flags.writeable
     with pytest.raises(KeyError, match="absent"):
         table.for_smiles("absent")
     for index in (-1, len(values)):
-        with pytest.raises(IndexError):
+        with pytest.raises(IndexError) as missing:
             table.row(index)
+        assert missing.value.args == (index,)
     metadata = from_plain(
         parquet.read_table(tmp_path / "molecules.parquet").to_pylist(),
         list[dict[str, object]],
@@ -628,6 +712,14 @@ def test_pubchem_store_rejects_malformed_arrays_and_pickle_payloads(
         np.save(tmp_path / (name + ".npy"), value)
     store = PubChemStore.load(tmp_path, popularity=tmp_path)
     assert store.window(100.0, ppm=10.0) == (0, ("CCO", "COC"))
+    np.save(tmp_path / "pc_lsid.npy", np.array([1, 2], np.float64))
+    double = PubChemStore.load(tmp_path, popularity=tmp_path)
+    assert double.ls is not None
+    assert double.ls.dtype == np.float64
+    np.save(tmp_path / "pc_lsid.npy", np.array([1, 2], np.longdouble))
+    with pytest.raises(ValueError, match="floating dtype differs"):
+        PubChemStore.load(tmp_path, popularity=tmp_path)
+    np.save(tmp_path / "pc_lsid.npy", values["pc_lsid"])
     pc_mass = cast("NDArray[np.generic]", np.load(tmp_path / "pc_mass.npy"))
     np.save(tmp_path / "pc_mass.npy", np.zeros(2, np.float32))
     with pytest.raises(TypeError, match=r"expected float64, got float32\.$"):
@@ -876,6 +968,29 @@ def test_first_stage_order_stable_full_order_and_inclusive_mass_bounds(
         maximum=3,
     )
     assert set(selected) == {1, 3, 5}
+    complete = _partial_rows(
+        ranked,
+        bits=np.arange(6, dtype=np.int64),
+        logits=np.array([1, 6, 2, 5, 3, 4], np.float32),
+        maximum=6,
+    )
+    assert complete.tolist() == [0, 1, 2, 3, 4, 5]
+    # Fits of 1e8 and 1e8 + 1 are one float32 value, so the earlier row leads.
+    fused = replace(template, ecfp4=np.packbits(np.arange(4096) < 2))
+    first = _partial_rows(
+        [ranked[0], fused],
+        bits=np.arange(2, dtype=np.int64),
+        logits=np.array([1e8, 1], np.float32),
+        maximum=1,
+    )
+    assert first.tolist() == [0]
+    tied = _partial_rows(
+        ranked[:2] * 20,
+        bits=np.arange(2, dtype=np.int64),
+        logits=np.array([1, 2], np.float32),
+        maximum=3,
+    )
+    assert tied.tolist() == [1, 3, 5]
     values = np.array([float(index % 3) for index in range(50)])
     assert _order(values) == [
         index for group in (2, 1, 0) for index in range(50) if index % 3 == group
@@ -1183,6 +1298,7 @@ def test_complete_pubchem_gate_all_thresholds_rows_and_counters() -> None:
             "aggressive",
             aggressive,
         ),
+        ("pool_offset", 0.0, 1000.0, None, 0.0, 400.0, "gentle", gentle_promoted),
         ("S_equal", 0.0, 0.0, 6.0, 5.0, 0.0, "gentle", gentle),
         (
             "S_above",
@@ -1217,7 +1333,7 @@ def test_complete_pubchem_gate_all_thresholds_rows_and_counters() -> None:
             library_max=library,
             proposals=proposals,
             proposal_keys=keys,
-            proposal_scores=[1000.0] * len(proposals),
+            proposal_scores=[1000.0, *[0.0] * 6][: len(proposals)],
             top_fit=fit,
             pool_fit=pool,
             outlier=score,
@@ -1239,6 +1355,19 @@ def test_complete_pubchem_gate_all_thresholds_rows_and_counters() -> None:
         pool_fit=0.0,
     )
     assert (empty_base.mode, empty_base.candidates) == ("gentle", tuple(proposals))
+    unpopular = PubChemGate.Config(popularity_promote=0.5).make()
+    for popularity, promoted in ((None, False), (0.5, True)):
+        result = unpopular.screen(
+            [],
+            [],
+            proposals=proposals,
+            proposal_keys=keys,
+            top_fit=0.0,
+            pool_fit=0.0,
+            outlier=7.0,
+            popularity=popularity,
+        )
+        assert result.promoted is promoted
     library_only = gate.screen(
         [],
         [],

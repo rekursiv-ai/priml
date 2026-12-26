@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from typing import cast
 
 from torch import Tensor, nn
@@ -45,6 +46,16 @@ def test_pin_candidates_and_validity_acceptance_on_constant_grids() -> None:
     preds = torch.full((2, 81), 2, dtype=torch.long)
     assert not bool(accepted_grids(preds, media, groups).any())
     assert torch.equal(_violated_group_counts(preds, groups), torch.full((2,), 27.0))
+
+
+def test_pins_go_to_undecided_cells_however_certain() -> None:
+    """Tokens 2 to 10 are givens; 0, 1 and 11 are undecided."""
+    boards = torch.tensor([[2, 10, 11, 1, 0]] * 2)
+    logits = torch.zeros(2, 5, 11)
+    logits[:, 2:, 6] = torch.tensor([10.0, 20.0, 30.0])
+    cells, digits = select_pin_candidates(logits, boards, n_cells=5, n_digits=2)
+    assert cells.tolist() == [[2, 3, 4, 0, 1]] * 2
+    assert digits[:, :3].tolist() == [[[6, 2]] * 3] * 2
 
 
 def test_pin_search_engines_respect_budget_rows_and_chunks() -> None:
@@ -129,7 +140,7 @@ def test_pin_search_engines_respect_budget_rows_and_chunks() -> None:
 
 
 def test_learned_pin_search_accepts_the_first_row_over_threshold() -> None:
-    boards = torch.full((3, 81), 1, dtype=torch.long)
+    boards = torch.full((3, 81), 1, dtype=torch.int32)
     root_logits = torch.zeros(3, 81, 11)
     root_logits[..., 4] = 1
     active = torch.tensor([True, True, False])
@@ -156,7 +167,8 @@ def test_learned_pin_search_accepts_the_first_row_over_threshold() -> None:
     assert torch.equal(result.accepted, torch.tensor([True, False, False]))
     assert torch.equal(result.depth, torch.tensor([1, -1, -1]))
     assert torch.equal(result.scores[:1], torch.tensor([6.0]))
-    assert torch.equal(result.grids[0], torch.full((81,), 5))
+    assert result.grids.dtype == torch.int32
+    assert torch.equal(result.grids[0], torch.full((81,), 5, dtype=torch.int32))
     assert torch.equal(result.grids[1:], boards[1:])
     # Puzzle 0 stops after its accepting level; puzzle 1 spends the budget.
     assert torch.equal(result.nodes, torch.tensor([2, 6, 0]))
@@ -191,8 +203,10 @@ def test_learned_pin_search_rolls_nothing_out_with_no_active_puzzle() -> None:
 def test_search_config_rejects_invalid_policies() -> None:
     with pytest.raises(ValueError, match="max_act_steps"):
         HpsSearch.Config(max_act_steps=0).make()
-    with pytest.raises(ValueError, match="finite"):
+    with pytest.raises(ValueError, match=r"^acceptance_threshold must be finite"):
         HpsSearch.Config(acceptance_threshold=float("inf")).make()
+    with pytest.raises(ValueError, match=r"^continue_threshold must be finite"):
+        HpsSearch.Config(continue_threshold=float("nan")).make()
     with pytest.raises(ValueError, match="root_acceptance"):
         HpsSearch.Config(root_acceptance_threshold=float("inf")).make()
     with pytest.raises(ValueError, match="within"):
@@ -282,16 +296,29 @@ def test_a_puzzle_embedding_model_reads_the_batch_identifiers() -> None:
         search_budget=4,
         search_max_rows=4,
     )
+    assert model.puzzle_emb is not None
+    torch.nn.init.normal_(
+        model.puzzle_emb.weights,
+        generator=torch.Generator().manual_seed(0),
+    )
     media = torch.full((2, 81), 1, dtype=torch.long)
     with pytest.raises(KeyError, match="puzzle_identifiers"):
         run_search(model, {"media": media, "valid_count": 2}, config)
-    batch = {
-        "media": media,
-        "valid_count": 2,
-        "puzzle_identifiers": torch.tensor([1, 2], dtype=torch.int32),
-    }
-    result = run_search(model, batch, config)
+    identifiers = torch.tensor([1, 2], dtype=torch.int32)
+    result = run_search(
+        model,
+        {"media": media, "puzzle_identifiers": identifiers},
+        config,
+    )
     assert torch.equal(result.scored, torch.ones(2, dtype=torch.bool))
+    with torch.inference_mode(), torch.autocast("cpu", torch.bfloat16):
+        root, _ = family_rollout(
+            model,
+            media,
+            step_kwargs={"puzzle_identifiers": identifiers},
+            max_steps=2,
+        )
+    assert torch.equal(result.root_predictions, root["logits"].argmax(dim=-1))
 
 
 def test_search_without_checkpoints_rolls_the_family_forward() -> None:
@@ -355,12 +382,127 @@ def _search_accepted(model: nn.Module, media: Tensor) -> Tensor:
     return config.make().run(model, {"media": media, "valid_count": 2}).accepted
 
 
-def test_learned_search_runs_on_the_media_device_up_to_the_pin_tree() -> None:
+def test_predicate_search_merges_roots_candidates_and_padding() -> None:
+    """Row 0 passes at the root, row 1 at a candidate; padded row 2 never counts."""
+    model, q, media = _tiny_model()
+    offered: list[tuple[Tensor, Tensor]] = []
+
+    def accept(predictions: Tensor, boards: Tensor) -> Tensor:
+        offered.append((predictions, boards))
+        return (boards != media[1]).any(dim=-1) | (len(offered) > 1)
+
+    batch = {"media": media, "valid_count": 2}
+    result = run_search(model, batch, _predicate_config(), accept_fn=accept)
+    (roots, root_boards), (candidates, candidate_boards) = offered
+    assert torch.equal(root_boards, media)
+    assert torch.equal(candidate_boards, media[[1, 1]])
+    assert result.accepted.tolist() == [True, True, False]
+    assert result.scored.tolist() == [True, True, False]
+    assert result.nodes.tolist() == [0, 2, 0]
+    assert result.depth.tolist() == [0, 1, -1]
+    assert torch.equal(result.root_predictions, roots)
+    expected = torch.stack([roots[0], candidates[1], roots[2]])
+    assert torch.equal(result.final_predictions, expected)
+    assert torch.equal(result.scores, torch.full((3,), q))
+    assert torch.equal(result.root_scores, torch.full((3,), q))
+
+
+@pytest.mark.parametrize("predicate", [False, True])
+def test_a_one_pin_search_stops_at_its_depth(predicate: bool) -> None:
+    model, q, media = _tiny_model()
+    config = _predicate_config()
+    config.acceptance_threshold = q + 1
+    result = run_search(
+        model,
+        {"media": media, "valid_count": 2},
+        config,
+        accept_fn=_reject_all if predicate else None,
+    )
+    assert result.nodes.tolist() == [2, 2, 0]
+    assert not result.accepted.any()
+
+
+@pytest.mark.parametrize("q", [-0.5, 0.5])
+def test_predicate_candidates_continue_past_step_eight_from_logit_zero(
+    q: float,
+) -> None:
+    model, _, media = _tiny_model()
+    assert isinstance(model.q_head.bias, Tensor)
+    torch.nn.init.constant_(model.q_head.bias, q)
+    offered: list[Tensor] = []
+
+    def record(predictions: Tensor, boards: Tensor) -> Tensor:
+        offered.append(predictions)
+        return _reject_all(predictions, boards)
+
+    batch = {"media": media, "valid_count": 2}
+    unpruned = _predicate_config()
+    unpruned.max_act_steps = 9
+    unpruned.continue_threshold = 9.0
+    run_search(model, batch, unpruned, accept_fn=record)
+    learned = _predicate_config()
+    learned.max_act_steps = 9
+    learned.early_exit_at_q8 = True
+    expected = run_search(model, batch, learned)
+    assert torch.equal(offered[1], expected.visited_predictions[0])
+
+
+def _predicate_config() -> HpsSearch.Config:
+    """Return a one-pin, two-candidate search with budget for a deeper one."""
+    return HpsSearch.Config(
+        max_act_steps=2,
+        acceptance_checkpoints=(),
+        dtype_autocast=None,
+        search_depth=1,
+        search_candidates=2,
+        search_cell_attempts=1,
+        search_budget=100,
+        search_max_rows=3,
+    )
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float16])
+def test_search_rolls_out_under_its_autocast_dtype(dtype: torch.dtype | None) -> None:
+    model, _, media = _tiny_model()
+    config = _predicate_config()
+    config.dtype_autocast = dtype
+    accept = partial(_accept_under_autocast, dtype)
+    result = run_search(model, {"media": media}, config, accept_fn=accept)
+    assert result.accepted.all()
+
+
+def _accept_under_autocast(
+    dtype: torch.dtype | None,
+    predictions: Tensor,
+    boards: Tensor,
+) -> Tensor:
+    assert torch.is_autocast_enabled("cpu") is (dtype is not None)
+    assert dtype is None or torch.get_autocast_dtype("cpu") is dtype
+    assert not torch.is_autocast_cache_enabled()
+    return ~_reject_all(predictions, boards)
+
+
+def _reject_all(predictions: Tensor, media: Tensor) -> Tensor:
+    del media
+    return torch.zeros(len(predictions), dtype=torch.bool, device=predictions.device)
+
+
+def _predicate_accepted(model: nn.Module, media: Tensor) -> Tensor:
+    assert isinstance(model, LatentRecursion)
+    config = HpsSearch.Config(max_act_steps=2, acceptance_checkpoints=(1, 2))
+    batch = {"media": media, "valid_count": 2}
+    return config.make().run(model, batch, accept_fn=_reject_all).accepted
+
+
+@pytest.mark.parametrize("search", [_search_accepted, _predicate_accepted])
+def test_search_runs_on_the_media_device_up_to_the_pin_tree(
+    search: Callable[[nn.Module, Tensor], Tensor],
+) -> None:
     model, _, media = _tiny_model()
     assert_forward_placed(
         model,
         media,
-        _search_accepted,
+        search,
         unchecked=Unchecked(
             operation="aten::nonzero",
             reason="expand_pin_tree gathers the data-dependent frontier",
@@ -1114,6 +1256,27 @@ def test_expand_pin_tree_yields_each_level_and_honors_resolution_and_budget() ->
         [3, 3, 1, 1, 1],
     ]
     assert seen[2][5].tolist() == [[1, 2, 1, 1, 1], [1, 3, 1, 1, 1]]
+
+
+def test_expand_pin_tree_numbers_each_puzzles_nodes_in_visitation_order() -> None:
+    levels = expand_pin_tree(
+        lambda boards, _: torch.zeros(len(boards), 5, 11),
+        lambda logits: logits,
+        media=torch.ones(2, 5, dtype=torch.int64),
+        base_logits=torch.zeros(2, 5, 11),
+        active=torch.ones(2, dtype=torch.bool),
+        resolved=torch.zeros(2, dtype=torch.bool),
+        nodes=torch.zeros(2, dtype=torch.int64),
+        depth=2,
+        candidates=3,
+        cell_attempts=1,
+        budget=12,
+        max_rows=100,
+    )
+    assert [level.node_index.tolist() for level in levels] == [
+        [0, 1, 2] * 2,
+        list(range(3, 12)) * 2,
+    ]
 
 
 if __name__ == "__main__":

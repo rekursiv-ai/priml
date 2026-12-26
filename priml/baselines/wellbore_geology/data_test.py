@@ -11,10 +11,11 @@ import csv
 import math
 import os
 import random
+import shutil
 
 from configgle import InlineConfig
 from torch import Tensor
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, RandomSampler
 from torch.utils.data._utils.worker import WorkerInfo
 
 import numpy as np
@@ -825,6 +826,7 @@ def test_csv_precision_and_missing_values(tmp_path: Path) -> None:
     ("token", "expected"),
     [
         ("+.125e+2", 12.5),
+        (".5", 0.5),
         (" -2.5E1 ", -25.0),
         ("1e-1000", 0.0),
         ("-1e-1000", -0.0),
@@ -846,7 +848,7 @@ def test_numeric_csv_signed_decimal_exponents(
     )
 
 
-@pytest.mark.parametrize("token", ["rock", ".", "1.2.3", "1e309", "10e308"])
+@pytest.mark.parametrize("token", ["rock", ".", ".e5", "1.2.3", "1e309", "10e308"])
 def test_numeric_csv_rejects_invalid_numeric_observations(
     tmp_path: Path,
     token: str,
@@ -2057,11 +2059,18 @@ def test_all_raw_tracking_inputs_keep_original_precision_and_row_count(
     assert particle.depth is None
     assert geographic.suffix_start == 32
     assert len(geographic.x) == len(particle.md) == 96
-    np.testing.assert_array_equal(
-        geographic.md,
-        raw.horizontal["MD"].astype(np.float32),
-        strict=True,
-    )
+    for name, values in (
+        ("MD", geographic.md),
+        ("X", geographic.x),
+        ("Y", geographic.y),
+        ("Z", geographic.z),
+        ("TVT_input", geographic.known_depth),
+    ):
+        np.testing.assert_array_equal(
+            values,
+            raw.horizontal[name].astype(np.float32),
+            strict=True,
+        )
     np.testing.assert_array_equal(particle.md, raw.horizontal["MD"], strict=True)
     np.testing.assert_array_equal(
         particle.reference_gamma,
@@ -2082,6 +2091,9 @@ def test_missing_geographic_rows_and_anchor_fail_before_feature_construction(
 ) -> None:
     write_well(tmp_path)
     raw = load_raw(tmp_path, "tiny")
+    truth = trajectory(raw).depth
+    assert truth is not None
+    assert truth.dtype == np.float32
     prior = surface()
     with pytest.raises(ValueError, match="prior length"):
         prepare_well(
@@ -2219,6 +2231,10 @@ def test_fold_observations_reconstruct_complete_rows_from_printable_inputs(
 
 def test_queries_and_support_may_come_from_different_splits(tmp_path: Path) -> None:
     write_study_inputs(tmp_path, rows=13)
+    shutil.copyfile(
+        tmp_path / "test" / "well2__horizontal_well.csv",
+        tmp_path / "test" / "well0__horizontal_well.csv",
+    )
     training = load_split(tmp_path / "train")
     test = load_split(tmp_path / "test")
     config = FoldObservations.Config()
@@ -2235,6 +2251,7 @@ def test_queries_and_support_may_come_from_different_splits(tmp_path: Path) -> N
     )
     observations = config.make()
     assert [well.well_id for well in observations] == ["well2", "well0"]
+    assert observations.surfaces.keys() == prior.keys()
     for name, actual in zip(config.well_ids, observations, strict=True):
         expected = prepare_well(
             test[name],
@@ -2558,8 +2575,13 @@ def test_coherent_curve_shift_preserves_horizontal_residuals(finite: bool) -> No
         assert result is not well
 
 
-def test_reference_drift_averages_three_rows_of_its_normal_draws() -> None:
-    well = _peaked_well()
+@pytest.mark.parametrize(("spacing", "window"), [(45, 135), (0.5, 1.5)])
+def test_reference_drift_averages_three_rows_of_its_normal_draws(
+    spacing: float,
+    window: float,
+) -> None:
+    depth = (np.arange(9) * spacing).astype(np.float32)
+    well = replace(_peaked_well(), reference_depth=depth)
     reference = np.random.RandomState(7)
     reference.normal(size=2)
     draws = np.pad(reference.normal(size=9).astype(np.float32), 1, mode="edge")
@@ -2568,7 +2590,7 @@ def test_reference_drift_averages_three_rows_of_its_normal_draws() -> None:
     )
     config = ReferenceJitter.Config()
     config.gain_std = config.offset_std = config.smooth_probability = 0
-    config.drift_windows = (135,)
+    config.drift_windows = (window,)
     config.drift_std = float(np.std(drift))
     result = config.make()(
         well,
@@ -2797,7 +2819,11 @@ def test_reversal_defines_short_prefixes_and_preserves_empty_target_windows(
         python=InlineConfig(random.Random, 11).make(),
     )
     retained = prefix + 1 if prefix == 32 else 162
-    assert len(result.horizontal["MD"]) == retained
+    np.testing.assert_array_equal(
+        result.horizontal["MD"],
+        np.arange(retained, dtype=np.float32),
+        strict=True,
+    )
     assert np.isfinite(result.horizontal["TVT_input"]).all()
     features = ImageFeatures.Config()
     features.prefix_rows = 32
@@ -3045,12 +3071,14 @@ def test_a_single_hidden_row_is_never_cut() -> None:
     config = _reversal_config()
     config.reverse_probability = 0
     config.tail_cut_probability = 1
+    numpy = np.random.RandomState(7)
     result = config.make()(
         query,
-        numpy=np.random.RandomState(7),
+        numpy=numpy,
         python=InlineConfig(random.Random, 11).make(),
     )
     assert len(result.horizontal["MD"]) == 33
+    assert numpy.get_state()[2] == np.random.RandomState(7).get_state()[2]
 
 
 def test_faults_add_retained_depth_jumps_after_the_first_row() -> None:
@@ -3244,6 +3272,800 @@ def test_a_gate_draw_equal_to_the_probability_skips_the_component() -> None:
         python=_FixedDraw(),
     )
     assert result is well
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_image_gates_exclude_a_draw_equal_to_their_probability(*, nested: bool) -> None:
+    features = ImageFeatures.Config()
+    features.channels = ["gr", "pf_tvt"]
+    features.reference_columns = 3
+    config = ImageAugmentation.Config()
+    config.rotate_probability = config.sequence_probability = 0.5
+    config.channel_probability = 1.0 if nested else 0.5
+    config.channel_mask_probability = 0.5 if nested else 1.0
+    config.particle_mask_probability = config.channel_mask_probability
+    planes = np.arange(1, 25, dtype=np.float32).reshape(2, 4, 3)
+    item = FeatureItem(
+        arrays={
+            "unet_static": planes.copy(),
+            "geo_s_rel_prior": np.ones(4, dtype=np.float32),
+            "target": np.arange(4, dtype=np.float32),
+            "target_mask": np.ones(4, dtype=bool),
+            "suffix_mask": np.ones(4, dtype=bool),
+        },
+        auxiliary={},
+        metadata={},
+    )
+    config.make()(
+        item,
+        features=features,
+        numpy=np.random.RandomState(7),
+        python=_FixedDraw(),
+    )
+    np.testing.assert_array_equal(item.arrays["unet_static"], planes)
+    np.testing.assert_array_equal(item.arrays["geo_s_rel_prior"], np.ones(4))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_sequence_mask_zeros_one_interval_of_the_suffix(seed: int) -> None:
+    config = ImageAugmentation.Config()
+    config.rotate_probability = config.channel_probability = 0
+    config.sequence_probability = 1
+    config.sequence_mask_ratio = 0.9
+    suffix = np.ones(12, dtype=bool)
+    suffix[:2] = False
+    item = FeatureItem(
+        arrays={
+            "unet_static": np.ones((2, 12, 3), dtype=np.float32),
+            "geo_s_rel_prior": np.ones(12, dtype=np.float32),
+            "suffix_mask": suffix,
+        },
+        auxiliary={},
+        metadata={},
+    )
+    config.make()(
+        item,
+        features=ImageFeatures.Config(),
+        numpy=np.random.RandomState(seed),
+        python=_python(seed),
+    )
+    prior = item.arrays["geo_s_rel_prior"]
+    count = math.ceil(np.random.RandomState(seed).uniform(0, 0.9) * 10)
+    begin = int(prior.argmin())
+    assert begin >= 2
+    expected = np.ones(12, dtype=np.float32)
+    expected[begin : begin + count] = 0
+    np.testing.assert_array_equal(prior, expected)
+    np.testing.assert_array_equal(
+        item.arrays["unet_static"],
+        np.broadcast_to(prior[None, :, None], (2, 12, 3)),
+    )
+
+
+def _python(seed: int = 11) -> random.Random:
+    return InlineConfig(random.Random, seed).make()
+
+
+def test_simulation_gates_exclude_a_draw_equal_to_their_probability() -> None:
+    config = PathSimulation.Config()
+    config.shift_probability = config.reverse_probability = 0.5
+    config.gamma_noise_shift_probability = config.reference_drift_probability = 0.5
+    config.stretch_probability = config.tail_cut_probability = 0.5
+    config.reference_jitter.probability = config.reference_transform.probability = 0.5
+    query = augmentation_well(prefix=32, suffix=33, well_id="query")
+    result = config.make()(query, numpy=np.random.RandomState(7), python=_FixedDraw())
+    assert result.horizontal.keys() == query.horizontal.keys()
+    for name, values in query.horizontal.items():
+        np.testing.assert_array_equal(result.horizontal[name], values, strict=True)
+    np.testing.assert_array_equal(result.reference_depth, query.reference_depth)
+    np.testing.assert_array_equal(result.reference_gamma, query.reference_gamma)
+
+
+def test_a_texture_draw_equal_to_its_probability_changes_no_texture() -> None:
+    well = augmentation_well(prefix=32, suffix=33, well_id="query")
+    config = ReferenceTransform.Config(gain_std=0, offset_std=0)
+    config.smooth_probability = 0.5
+    config.sharpen_probability = 0
+    result = config.make()(well, numpy=np.random.RandomState(7), python=_FixedDraw())
+    np.testing.assert_array_equal(result.reference_gamma, well.reference_gamma)
+
+
+def test_a_partly_observed_curve_gains_about_its_finite_mean() -> None:
+    well = _peaked_well()
+    curve = well.reference_gamma.copy()
+    curve[0] = np.nan
+    config = ReferenceJitter.Config()
+    config.gain_bounds = (0.75, 0.75)
+    config.offset_std = config.drift_std = config.smooth_probability = 0
+    result = config.make()(
+        replace(well, reference_gamma=curve),
+        numpy=np.random.RandomState(7),
+        python=_python(),
+    )
+    mean = np.float32((7 * 3 + 12) / 8)
+    np.testing.assert_array_equal(
+        result.reference_gamma,
+        mean + np.float32(0.75) * (curve - mean),
+        strict=True,
+    )
+
+
+def test_a_two_row_curve_drifts_but_is_too_short_to_smooth() -> None:
+    well = replace(
+        augmentation_well(prefix=4, suffix=5, well_id="query"),
+        reference_depth=np.asarray([0, 0.5], dtype=np.float32),
+        reference_gamma=np.asarray([80, 90], dtype=np.float32),
+    )
+    config = ReferenceJitter.Config()
+    config.gain_std = config.offset_std = 0
+    config.drift_std = 2
+    config.drift_windows = (0.5,)
+    config.smooth_probability = 1
+    result = config.make()(well, numpy=np.random.RandomState(7), python=_python())
+    drift = result.reference_gamma - well.reference_gamma
+    assert float(np.std(drift)) == pytest.approx(2, rel=1e-5)
+
+
+def test_a_three_row_curve_is_long_enough_to_smooth() -> None:
+    well = replace(
+        augmentation_well(prefix=4, suffix=5, well_id="query"),
+        reference_depth=np.asarray([0, 1, 2], dtype=np.float32),
+        reference_gamma=np.asarray([3, 12, 3], dtype=np.float32),
+    )
+    config = ReferenceJitter.Config()
+    config.gain_std = config.offset_std = config.drift_std = 0
+    config.smooth_probability = 1
+    config.smooth_windows = (3,)
+    config.smooth_blend = (0.25, 0.25)
+    result = config.make()(well, numpy=np.random.RandomState(7), python=_python())
+    np.testing.assert_array_equal(
+        result.reference_gamma,
+        np.asarray([3.75, 10.5, 3.75], dtype=np.float32),
+        strict=True,
+    )
+
+
+def test_sampled_nan_pattern_follows_its_weights() -> None:
+    pattern = SampledNanPattern.Config(weights={True: 0.0, False: 1.0}).make()
+    python = _python()
+    assert not any(pattern(python) for _ in range(8))
+
+
+def test_loader_hands_its_declared_options_to_pytorch() -> None:
+    config = WellLoader.Config()
+    config.seed = 0
+    config.dataset.streams.seed = 7
+    config.dataset.transform.paths = config.dataset.transform.images = None
+    config.dataset.observations = InlineConfig(tuple, [feature_well()] * 2)
+    config.batch_size = 2
+    config.num_workers = 2
+    config.prefetch_factor = 3
+    config.pin_memory = True
+    built = config.make()
+    loader = built.loader
+    assert loader.batch_size == loader.num_workers == 2
+    assert loader.prefetch_factor == 3
+    assert loader.pin_memory is True
+    assert loader.drop_last is True
+    assert built.generator.initial_seed() == 0
+    assert isinstance(loader.sampler, RandomSampler)
+
+
+def test_the_loader_seed_alone_orders_the_wells() -> None:
+    order = _well_order(seed=0, streams=7, ambient=0)
+    assert _well_order(seed=0, streams=8, ambient=1) == order
+    assert _well_order(seed=1, streams=7, ambient=0) != order
+
+
+def _well_order(*, seed: int, streams: int, ambient: int) -> list[object]:
+    """Return the order in which a loader visits eight wells."""
+    config = WellLoader.Config()
+    config.seed = seed
+    config.dataset.streams.seed = streams
+    config.num_workers = 0
+    config.dataset.transform.paths = config.dataset.transform.images = None
+    config.dataset.observations = InlineConfig(tuple, [feature_well()] * 8)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(ambient)
+        return list(config.make().loader.sampler)
+
+
+@pytest.mark.parametrize("training", [False, True])
+def test_padding_after_the_last_cached_particle_row_changes_nothing(
+    *,
+    training: bool,
+) -> None:
+    """The last image row sits exactly on the last cached row."""
+    well = feature_well()
+    assert well.particle is not None
+    config = ImageFeatures.Config(prefix_rows=32, target_rows=64, reference_columns=7)
+    config.channels = ["gr", "pf_prob", "pf_tvt"]
+    config.particle = ParticleFeatures.Config()
+    trimmed = {name: values[:3] for name, values in well.particle.items()}
+    padded_item, trimmed_item = (
+        config.make()(replace(well, particle=cache), training=training).arrays
+        for cache in (well.particle, trimmed)
+    )
+    for name, values in padded_item.items():
+        np.testing.assert_array_equal(trimmed_item[name], values, strict=True)
+
+
+def test_trend_reverses_each_block_longer_than_a_row_before_joining() -> None:
+    donor = np.asarray([1, 2, 3, 4, 6], dtype=np.float32) / np.float32(64)
+    sampler = _trend(length=2, donor=donor, reverse_probability=1.0)
+    python = _ScriptedIntegers([0, 0, 0, 0, 1, 0, 2])
+    path = sampler(6, numpy=np.random.RandomState(7), python=python)
+    first = np.asarray([-2, -1], dtype=np.float32) / 64
+    blend = np.asarray([1, 2], dtype=np.float32) / np.float32(3)
+    second = (1 - blend) * np.float32(-1 / 64) + blend * (
+        np.asarray([-3, -2], dtype=np.float32) / 64
+    )
+    third = np.float32(0.5) * second[1:] + np.float32(0.5) * donor[2:3]
+    np.testing.assert_array_equal(
+        path,
+        np.concatenate([[0], np.cumsum(np.concatenate([first, second, third]))]).astype(
+            np.float32,
+        ),
+        strict=True,
+    )
+
+
+def _trend(
+    *,
+    length: int,
+    donor: NDArray[np.float32],
+    reverse_probability: float = 0.0,
+) -> BootstrapTrend:
+    """Build a sampler of one block length over one donor."""
+    sampler = BootstrapTrend.Config(
+        blocks=[DerivativeBlock.Config(length=length)],
+        join_rows=2,
+        reverse_probability=reverse_probability,
+    ).make()
+    sampler.pool = [donor]
+    return sampler
+
+
+def test_a_trend_draw_equal_to_its_probability_reverses_no_block() -> None:
+    donor = np.asarray([1, 2], dtype=np.float32) / np.float32(64)
+    sampler = _trend(length=5, donor=donor, reverse_probability=0.5)
+    path = sampler(3, numpy=np.random.RandomState(7), python=_FixedDraw())
+    np.testing.assert_array_equal(path, np.asarray([0, 1, 3], np.float32) / 64)
+
+
+def test_a_one_row_trend_is_its_anchor() -> None:
+    sampler = _trend(length=5, donor=np.ones(2, dtype=np.float32))
+    path = sampler(1, numpy=np.random.RandomState(7), python=_python())
+    np.testing.assert_array_equal(path, np.zeros(1, np.float32), strict=True)
+
+
+def test_block_weights_are_normalized_and_may_be_zero() -> None:
+    assert _weighted_blocks(3, 0, 1).make().weights.tolist() == [0.75, 0, 0.25]
+
+
+def _weighted_blocks(*weights: float) -> BootstrapTrend.Config:
+    return BootstrapTrend.Config(
+        blocks=[DerivativeBlock.Config(length=1, weight=weight) for weight in weights],
+    )
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [(-1, 2), (0, 0), (math.nan, 1), (math.inf, 1), (math.inf, -math.inf)],
+)
+def test_unusable_block_weights_are_refused(weights: tuple[float, ...]) -> None:
+    with pytest.raises(ValueError, match=r"^Bootstrap block weights must form"):
+        _weighted_blocks(*weights).make()
+
+
+def test_bootstrap_pool_reads_float64_truth_and_excludes_the_step_bound() -> None:
+    config = BootstrapTrend.Config(minimum_suffix_rows=3, maximum_step=0.25)
+    sampler = config.make()
+    sampler.prepare(
+        [
+            _donor(math.nan, 1, math.nan),
+            _donor(0.1, math.nan, 0.3),
+            _donor(0, 0.25, 0.375),
+        ],
+    )
+    gap, bounded = sampler.pool
+    ends = np.asarray([0.1, 0.3], dtype=np.float32)
+    filled = np.asarray([ends[0], ends.astype(np.float64).mean(), ends[1]], np.float32)
+    np.testing.assert_array_equal(gap, np.diff(filled), strict=True)
+    np.testing.assert_array_equal(bounded, np.asarray([0.125], np.float32), strict=True)
+
+
+def _donor(*depths: float) -> WellRecord:
+    """Return a well whose hidden float64 truth is ``depths``."""
+    well = augmentation_well(prefix=2, suffix=3, well_id="donor")
+    truth = np.asarray([0, 0, *depths], dtype=np.float64)
+    return replace(well, horizontal={**well.horizontal, "TVT": truth})
+
+
+def test_gamma_bias_reads_past_the_curve_as_its_ends_and_clips() -> None:
+    config = GammaBias.Config()
+    config.components = [BoxcarComponent.Config(window=1, weight=2.0)]
+    config.depth_std = config.offset_std = 0
+    config.clip = 30
+    raw = np.asarray([0, 5, 25, 40], dtype=np.float32)
+    scale = float(np.std(raw))
+    config.ranges = [
+        MismatchRange.Config(lower=scale, upper=scale, weight=2.0) for _ in range(2)
+    ]
+    result = config.make()(
+        np.asarray([-1, 0.5, 1.5, 3], dtype=np.float32),
+        np.zeros(4),
+        reference_depth=np.asarray([0, 1, 2], dtype=np.float32),
+        reference_gamma=np.asarray([0, 10, 40], dtype=np.float32),
+        numpy=np.random.RandomState(7),
+    )
+    np.testing.assert_array_equal(
+        result,
+        np.asarray([0, 5, 25, 30], dtype=np.float32),
+        strict=True,
+    )
+
+
+def test_normalization_divides_each_row_by_its_own_mass() -> None:
+    values = np.asarray([[0.125, 0.25, 0, 0.125], [1, 2, 0, 1]], dtype=np.float32)
+    np.testing.assert_array_equal(
+        normalize_probability(values),
+        np.asarray([[0.25, 0.5, 0, 0.25]] * 2, dtype=np.float32),
+        strict=True,
+    )
+
+
+def test_probability_images_decode_to_float32_mass() -> None:
+    np.testing.assert_array_equal(
+        image_probability(np.log(np.asarray([[1, 4]], np.float32)), columns=3),
+        np.asarray([[0, 1]], dtype=np.float32),
+        strict=True,
+    )
+
+
+def test_mass_shifted_far_past_the_axis_leaves_an_empty_row() -> None:
+    values = np.asarray([[0.25, 0.5, 0.25]] * 2, dtype=np.float32)
+    shifted = shift_probability_axis(
+        values,
+        delta=np.asarray([1000, -1000], dtype=np.float32),
+        axis=np.asarray([-1, 0, 1], dtype=np.float32),
+    )
+    np.testing.assert_array_equal(shifted, np.zeros((2, 3), np.float32), strict=True)
+
+
+def test_quadratic_fits_six_rows_after_a_bin_with_five() -> None:
+    values = np.full(30, np.nan, dtype=np.float32)
+    values[:5] = 1
+    center, half_span = 5, 4
+    for row in (1, 3, 4, 5, 7, 9):
+        x = (row - center) / half_span
+        values[10 + row] = 2 * x**2 - 3 * x + 5
+    result = _quadratic(values, np.ones(30, dtype=bool), downsample=10, bins=3)
+    np.testing.assert_array_equal(result[[0, 2]], np.full((2, 4), np.nan))
+    np.testing.assert_allclose(result[1:2], [[2, -3, 5, 0]], rtol=1e-6, atol=1e-6)
+
+
+def test_collation_narrows_float64_observations() -> None:
+    config = ImageFeatures.Config(prefix_rows=32, target_rows=64, reference_columns=7)
+    item = config.make()(feature_well(), training=True)
+    item.arrays["z_rel"] = item.arrays["z_rel"].astype(np.float64)
+    batch = cast("Batch", collate_features([item, item]))
+    assert batch["z_rel"].dtype == torch.float32
+
+
+def test_a_well_without_truth_or_row_numbers_evaluates_the_same_image() -> None:
+    """The competition's test split has neither column."""
+    well = feature_well()
+    config = ImageFeatures.Config(prefix_rows=32, target_rows=64, reference_columns=7)
+    config.channels = ["gr", "pf_prob", "pf_tvt"]
+    config.particle = ParticleFeatures.Config()
+    horizontal = {
+        name: values
+        for name, values in well.horizontal.items()
+        if name not in ("TVT", "orig_index")
+    }
+    expected = config.make()(well, training=False).arrays
+    actual = config.make()(replace(well, horizontal=horizontal), training=False).arrays
+    assert np.count_nonzero(expected.pop("target")) > 0
+    assert np.count_nonzero(actual.pop("target")) == 0
+    for name, values in expected.items():
+        np.testing.assert_array_equal(actual[name], values, strict=True)
+
+
+def test_gamma_noise_shift_rolls_the_hidden_residuals() -> None:
+    curve = (np.asarray([20.5, 21, 22]), np.asarray([80, 90, 70]))
+    query = replace(
+        augmentation_well(prefix=4, suffix=33, well_id="query"),
+        reference_depth=curve[0].astype(np.float32),
+        reference_gamma=curve[1].astype(np.float32),
+    )
+    config = _reversal_config()
+    config.reverse_probability = 0
+    config.gamma_noise_shift_probability = 1
+    config.gamma_noise_shift_ratio = 0.5
+    result = config.make()(query, numpy=np.random.RandomState(7), python=_python())
+    offset = int(np.random.RandomState(7).uniform(-16.5, 16.5))
+    assert offset != 0
+    matched = np.interp(
+        query.horizontal["TVT"][4:],
+        *curve,
+        left=np.nan,
+        right=np.nan,
+    ).astype(np.float32)
+    assert np.isnan(matched[:1]).all()
+    assert np.isnan(matched[-1:]).all()
+    gamma = query.horizontal["GR"]
+    np.testing.assert_array_equal(result.horizontal["GR"][:4], gamma[:4])
+    np.testing.assert_array_equal(
+        result.horizontal["GR"][4:],
+        matched + np.roll(gamma[4:] - matched, -offset),
+        strict=True,
+    )
+
+
+def test_reference_drift_moves_the_whole_depth_axis_by_one_draw() -> None:
+    query = augmentation_well(prefix=4, suffix=5, well_id="query")
+    config = _reversal_config()
+    config.reverse_probability = 0
+    config.reference_drift_probability = 1
+    config.reference_drift_std = 3
+    result = config.make()(query, numpy=np.random.RandomState(7), python=_python())
+    drift = np.float32(np.random.RandomState(7).normal(0, 3))
+    np.testing.assert_array_equal(
+        result.reference_depth,
+        query.reference_depth + drift,
+        strict=True,
+    )
+
+
+def test_stretching_resamples_every_path_onto_a_float64_axis() -> None:
+    query = augmentation_well(prefix=32, suffix=33, well_id="query")
+    config = _reversal_config()
+    config.reverse_probability = 0
+    config.stretch_probability = 1
+    config.stretch_range = (0.5, 0.5)
+    result = config.make()(query, numpy=np.random.RandomState(7), python=_python())
+    axis = result.horizontal["MD"]
+    assert result.horizontal.keys() == query.horizontal.keys()
+    np.testing.assert_allclose(axis, np.linspace(0, 64, 32), rtol=1e-6, strict=True)
+    for name in ("Z", "TVT"):
+        np.testing.assert_array_equal(
+            result.horizontal[name],
+            np.interp(axis, np.arange(65), query.horizontal[name]).astype(np.float32),
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize(("hidden", "maximum"), [(400, 0.99), (2, 1.0), (5, 2.0)])
+def test_tail_cut_counts_hidden_rows_and_always_keeps_one(
+    hidden: int,
+    maximum: float,
+) -> None:
+    query = augmentation_well(prefix=4, suffix=hidden, well_id="query")
+    config = _reversal_config()
+    config.reverse_probability = 0
+    config.tail_cut_probability = 1
+    config.maximum_tail_cut = maximum
+    simulation = config.make()
+    for seed in range(8):
+        result = simulation(query, numpy=np.random.RandomState(seed), python=_python())
+        fraction = np.random.RandomState(seed).uniform(0, maximum)
+        count = min(int(hidden * fraction), hidden - 1)
+        assert len(result.horizontal["MD"]) == 4 + hidden - count
+
+
+def test_a_flat_trend_keeps_only_the_large_depth_jumps() -> None:
+    """The replaced path moves into Z, so the surface depth is conserved."""
+    query = _depth_well(
+        [-5, 120],
+        hidden=[120, 120.125, 120.1875, 119, 119.0625],
+        gamma=[7, 8, 1, 1, 1, 1, 1],
+    )
+    config = _shift_config()
+    config.jump_threshold = 0.125
+    result = _simulate_shift(config, query=query)
+    path = [120, 120.125, 120.125, 118.9375, 118.9375]
+    assert result["TVT"] == [-5, 120, *path]
+    assert result["Z"] == [-10, -10, -10, -10, -9.9375, -9.9375, -9.875]
+    np.testing.assert_array_equal(result["TVT_input"], [-5, 120, *[math.nan] * 5])
+    assert result["GR"] == [7, 8, *path]
+
+
+def _shift_config() -> PathSimulation.Config:
+    """Replace the hidden trend by a flat one, with no gamma mismatch or faults."""
+    config = _reversal_config()
+    config.reverse_probability = 0
+    config.shift_probability = 1
+    config.shift_range = 0
+    config.fault_probability = 0
+    config.shift_nan_pattern = FixedNanPattern.Config(shift=False)
+    config.trend.minimum_suffix_rows = 2
+    config.gamma_bias.depth_std = config.gamma_bias.offset_std = 0
+    config.gamma_bias.ranges = [MismatchRange.Config(lower=0, upper=0)]
+    return config
+
+
+def _depth_well(
+    visible: Sequence[float],
+    *,
+    hidden: Sequence[float],
+    gamma: Sequence[float],
+    curve_end: float = 1000,
+) -> WellRecord:
+    """Return a well whose paired curve reads its own depth on ``[0, curve_end]``."""
+    depth = np.asarray([*visible, *hidden], dtype=np.float32)
+    known = depth.copy()
+    known[len(visible) :] = np.nan
+    curve = np.asarray([0, curve_end], dtype=np.float32)
+    return WellRecord(
+        well_id="query",
+        horizontal={
+            "MD": np.arange(len(depth), dtype=np.float32),
+            "Z": np.full(len(depth), -10, dtype=np.float32),
+            "GR": np.asarray(gamma, dtype=np.float32),
+            "TVT": depth,
+            "TVT_input": known,
+        },
+        reference_depth=curve,
+        reference_gamma=curve.copy(),
+    )
+
+
+def _simulate_shift(
+    config: PathSimulation.Config,
+    *,
+    query: WellRecord,
+    seed: int = 7,
+    python: random.Random | None = None,
+) -> dict[str, list[float]]:
+    """Shift ``query`` against a donor whose depth never changes."""
+    simulation = config.make()
+    simulation.prepare([_donor(0, 0, 0)])
+    result = simulation(
+        query,
+        numpy=np.random.RandomState(seed),
+        python=python or _python(),
+    )
+    return {
+        name: cast("list[float]", values.tolist())
+        for name, values in result.horizontal.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("visible", "hidden", "shift"),
+    [((205, 120), (120.5, 230), 20), ((-5, 80), (80.5, 190), -20)],
+)
+def test_the_anchor_shift_stays_inside_the_paired_curve(
+    visible: tuple[float, ...],
+    hidden: tuple[float, ...],
+    shift: float,
+) -> None:
+    """Both bounds meet at one shift, 100 from each end of a 200-deep curve."""
+    query = _depth_well(visible, hidden=hidden, gamma=[1, 123, 1, 1], curve_end=200)
+    config = _shift_config()
+    config.shift_range = 1000
+    result = _simulate_shift(config, query=query)
+    moved = [depth - shift for depth in (*visible, *hidden)]
+    assert result["TVT"] == moved
+    np.testing.assert_array_equal(result["TVT_input"], [*moved[:2], math.nan, math.nan])
+    assert result["Z"] == [-10 + shift] * 4
+    np.testing.assert_array_equal(
+        result["GR"],
+        [math.nan, 100 + (123 - visible[1]), moved[2], math.nan],
+    )
+
+
+def test_a_curve_too_short_for_its_margins_keeps_the_anchor() -> None:
+    query = _depth_well(
+        [110, 120],
+        hidden=[120, 120],
+        gamma=[1, 2, 3, 4],
+        curve_end=150,
+    )
+    config = _shift_config()
+    config.shift_range = 1000
+    result = _simulate_shift(config, query=query)
+    assert result["TVT"] == [110, 120, 120, 120]
+    assert result["TVT_input"][:2] == [110, 120]
+
+
+@pytest.mark.parametrize(
+    ("rows", "curve_end", "expected"),
+    [
+        (0, 1000, [100, 110, 130, 140, 140]),
+        (1, 1000, [100, 110, 130, 130, 130]),
+        (2, 1000, [100, 110, 110, 110, 110]),
+        (9, 1000, [100, 100, 100, 100, 100]),
+        (2, 200, [90, 100, 100, 100, 100]),
+    ],
+)
+def test_sampled_prefix_rows_join_the_replaced_trend(
+    rows: int,
+    curve_end: float,
+    expected: list[float],
+) -> None:
+    query = _depth_well(
+        [100, 110, 130],
+        hidden=[140, 150],
+        gamma=[1] * 5,
+        curve_end=curve_end,
+    )
+    config = _shift_config()
+    config.jump_threshold = 1000
+    config.shift_range = 0 if curve_end == 1000 else 1000
+    config.prefix_sample_rows = rows
+    result = _simulate_shift(config, query=query)
+    assert result["TVT"] == expected
+    assert result["TVT_input"][:3] == expected[:3]
+
+
+@pytest.mark.parametrize(
+    ("gamma", "expected"),
+    [
+        ([math.nan, 1, 1, math.nan], [120, 120, math.nan, math.nan]),
+        ([math.nan, 1], [120, math.nan]),
+        ([math.nan], [math.nan]),
+    ],
+)
+def test_missing_gamma_rolls_by_the_drawn_offset(
+    gamma: list[float],
+    expected: list[float],
+) -> None:
+    query = _depth_well([120], hidden=[120] * len(gamma), gamma=[1, *gamma])
+    config = _shift_config()
+    config.shift_nan_pattern = FixedNanPattern.Config(shift=True)
+    result = _simulate_shift(config, query=query, python=_UnitOffset(11))
+    np.testing.assert_array_equal(result["GR"], [1, *expected])
+
+
+class _UnitOffset(random.Random):
+    """Draw one for every ``randrange(rows)``."""
+
+    @override
+    def randrange(self, start: int, stop: int | None = None, step: int = 1) -> int:
+        return 1 if stop is None else super().randrange(start, stop, step)
+
+
+def test_a_fault_draw_equal_to_its_probability_adds_none() -> None:
+    query = _depth_well([120], hidden=[120] * 6, gamma=[1] * 7)
+    config = _shift_config()
+    config.jump_threshold = 0
+    config.fault_probability = 0.5
+    result = _simulate_shift(config, query=query, python=_FixedDraw())
+    assert result["TVT"] == [120.0] * 7
+
+
+@pytest.mark.parametrize("hidden", [2, 6])
+def test_faults_step_the_path_at_distinct_later_rows(hidden: int) -> None:
+    query = _depth_well([120], hidden=[120] * hidden, gamma=[1] * (hidden + 1))
+    config = _shift_config()
+    config.jump_threshold = 0
+    config.fault_probability = 1
+    config.maximum_faults = 4
+    config.fault_std = 2
+    counts: list[int] = []
+    for seed in range(8):
+        reference = np.random.RandomState(seed)
+        faults = reference.randint(0, min(4, hidden - 1) + 1)
+        counts.append(faults)
+        steps = np.zeros(hidden, dtype=np.float32)
+        if faults:
+            rows = reference.choice(np.arange(1, hidden), size=faults, replace=False)
+            steps[rows] = reference.laplace(0, 2, size=faults)
+        result = _simulate_shift(config, query=query, seed=seed)
+        np.testing.assert_allclose(result["TVT"][1:], 120 + np.cumsum(steps), rtol=1e-6)
+    assert max(counts) == min(4, hidden - 1)
+
+
+@pytest.mark.parametrize(
+    ("observed", "average"),
+    [((), math.nan), (("ANCC",), 4), (("ANCC", "BUDA"), 5)],
+)
+def test_formation_average_counts_only_observed_formations(
+    observed: tuple[str, ...],
+    average: float,
+) -> None:
+    zeros = np.zeros(2)
+    formations = {
+        name: np.full(2, 4.0 + 2 * index if name in observed else math.nan)
+        for index, name in enumerate(("ANCC", "BUDA"))
+    }
+    raw = RawWell(
+        well_id="w",
+        horizontal={
+            **dict.fromkeys(("MD", "X", "Y", "Z"), zeros),
+            "GR": np.full(2, 80.0),
+            "TVT_input": np.asarray([1, math.nan]),
+            **{name: np.full(2, math.nan) for name in FORMATIONS},
+            **formations,
+        },
+        reference_depth=np.asarray([0.0, 4.0]),
+        reference_gamma=np.asarray([70.0, 90.0]),
+    )
+    prepared = prepare_well(
+        raw,
+        surface=RelativeSurface(values=np.zeros(2, dtype=np.float32), diagnostics={}),
+        calibration=ReferenceCalibration.Config().make(),
+    )
+    np.testing.assert_array_equal(
+        prepared.horizontal["S_avg"],
+        np.full(2, average, dtype=np.float32),
+        strict=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefix_rows", "target_rows", "downsample"),
+    [(-1, 2, 1), (0, -1, 1), (0, 2, -1), (0, 0, 1), (0, 2, 0)],
+)
+def test_expansion_needs_its_whole_window_geometry(
+    prefix_rows: int,
+    target_rows: int,
+    downsample: int,
+) -> None:
+    config = ExpandPrediction.Config(
+        prefix_rows=prefix_rows,
+        target_rows=target_rows,
+        downsample=downsample,
+        target_stats=(0.0, 1.0),
+    )
+    with pytest.raises(ValueError, match="window geometry"):
+        config.make()
+
+
+@pytest.mark.parametrize("field", ["submit_indices", "suffix_z", "TVT"])
+def test_expansion_refuses_a_well_whose_rows_landed_in_the_next(field: str) -> None:
+    expansion = ExpandPrediction.Config(
+        prefix_rows=0,
+        target_rows=3,
+        downsample=1,
+        target_stats=(0.0, 1.0),
+    ).make()
+    metadata: list[dict[str, object]] = [
+        {
+            "well_id": name,
+            "suffix_len": count,
+            "tvt0": 0.0,
+            "submit_indices": np.arange(count),
+            "suffix_z": np.zeros(count, dtype=np.float32),
+            "TVT": np.zeros(count, dtype=np.float32),
+        }
+        for name, count in (("a", 2), ("b", 3))
+    ]
+    prediction = np.zeros((2, 3), dtype=np.float32)
+    assert len(expansion(prediction, metadata=metadata, include_target=True).z) == 5
+    metadata[0][field], metadata[1][field] = metadata[1][field], metadata[0][field]
+    with pytest.raises(ValueError, match="lengths differ"):
+        expansion(prediction, metadata=metadata, include_target=True)
+
+
+def test_expansion_narrows_metadata_and_needs_one_entry_per_well() -> None:
+    config = ExpandPrediction.Config(
+        prefix_rows=0,
+        target_rows=2,
+        downsample=1,
+        target_stats=(0.0, 1.0),
+    )
+    expansion = config.make()
+    prediction = np.asarray([[1, 2]], dtype=np.float32)
+    metadata: dict[str, object] = {
+        "well_id": "a",
+        "suffix_len": 2,
+        "tvt0": 10.0,
+        "submit_indices": np.asarray([3, 4], dtype=np.int32),
+        "suffix_z": np.zeros(2, dtype=np.float64),
+        "TVT": np.zeros(2, dtype=np.float64),
+    }
+    rows = expansion(prediction, metadata=[metadata], include_target=True)
+    assert rows.tvt.tolist() == [11, 12]
+    assert rows.submit_indices.dtype == np.int64
+    assert rows.z.dtype == np.float32
+    assert rows.target is not None
+    assert rows.target.dtype == np.float32
+    assert expansion.expand(prediction[0, :], count=0).shape == (0,)
+    with pytest.raises(ValueError, match="longer"):
+        expansion(prediction, metadata=[metadata] * 2, include_target=True)
 
 
 if __name__ == "__main__":

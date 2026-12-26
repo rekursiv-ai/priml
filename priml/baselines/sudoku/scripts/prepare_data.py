@@ -147,8 +147,9 @@ def prepare(
       directory: Where the splits were written.
 
     Raises:
-      ValueError: A count is out of range, the destination is unusable, or a
-        split already there was built with different parameters.
+      ValueError: A count is out of range, a box does not hold one row's
+        cells, the destination is unusable, or a split already there was built
+        with different parameters.
 
     """
     if num_puzzles < 1:
@@ -156,6 +157,12 @@ def prepare(
     if copies_per_puzzle < 0:
         raise ValueError(f"--copies-per-puzzle must be >= 0; got {copies_per_puzzle}.")
     spec = spec if spec is not None else SudokuData.Config().spec
+    _, cols = spec.grid_shape
+    box_rows, box_cols = spec.box_shape
+    if min(box_rows, box_cols) < 1 or box_rows * box_cols != cols:
+        raise ValueError(
+            f"A box must hold one row's {cols} cells; got {box_rows} x {box_cols}.",
+        )
     out = validated_output_path(
         directory if directory is not None else default_directory(),
     )
@@ -177,6 +184,7 @@ def prepare(
                 seed=seed,
                 num_puzzles=num_puzzles if split == "train" else None,
                 copies_per_puzzle=copies_per_puzzle if split == "train" else 0,
+                box_shape=_recorded_box(spec),
             ),
             spec=spec,
             rng=rng,
@@ -184,6 +192,15 @@ def prepare(
         )
     logger.info("sudoku data ready at %s", out)
     return out
+
+
+def _recorded_box(spec: SudokuSpec) -> tuple[int, int] | None:
+    """Return the box shape, or None for the square box the grid itself implies."""
+    rows, cols = spec.grid_shape
+    box_rows, box_cols = spec.box_shape
+    if box_rows == box_cols and rows == cols == box_rows * box_cols:
+        return None
+    return box_rows, box_cols
 
 
 def _build_split(
@@ -362,16 +379,19 @@ def _transform(
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     """Return a different valid puzzle with the correspondingly moved solution."""
     side, _ = spec.grid_shape
-    box, _ = spec.box_shape
+    box_rows, box_cols = spec.box_shape
     digits = np.concatenate(
         ([0], np.fromiter(_permutation(rng, side), dtype=np.int64) + 1),
     )
-    transpose = rng.random() < 0.5
-    bands = _permutation(rng, side // box)
-    rows = np.concatenate([b * box + np.array(_permutation(rng, box)) for b in bands])
-    stacks = _permutation(rng, side // box)
+    # Transposing swaps a box's sides, so only square boxes stay boxes.
+    transpose = rng.random() < 0.5 and box_rows == box_cols
+    bands = _permutation(rng, side // box_rows)
+    rows = np.concatenate(
+        [b * box_rows + np.array(_permutation(rng, box_rows)) for b in bands],
+    )
+    stacks = _permutation(rng, side // box_cols)
     columns = np.concatenate(
-        [s * box + np.array(_permutation(rng, box)) for s in stacks],
+        [s * box_cols + np.array(_permutation(rng, box_cols)) for s in stacks],
     )
     mapping = np.array(
         [rows[i // side] * side + columns[i % side] for i in range(side * side)],
@@ -456,6 +476,10 @@ class _Build:
     seed: int
     num_puzzles: int | None
     copies_per_puzzle: int
+
+    # Left out of the file when None: every marker written before boxes were recorded
+    # lacks it, and a standard corpus must still match its own.
+    box_shape: tuple[int, int] | None = None
 
 
 class _Readable(Protocol):

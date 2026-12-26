@@ -6,7 +6,10 @@ from typing import TYPE_CHECKING
 
 import sys
 
+import torch
+
 from priml.baselines.mlsbench.dl.vision.testing import (
+    EpochSpy,
     Keyed,
     Recording,
     Returning,
@@ -62,6 +65,19 @@ def test_a_recording_stand_in_runs_its_step_and_notes_each_call() -> None:
     assert sides(doubled, 3) == -6
     assert sides(doubled, 4, times=5) == -20
     assert stand_in.calls == [((3,), {}), ((4,), {"times": 5})]
+
+
+def test_an_epoch_spy_trains_and_notes_each_epochs_rate_and_device() -> None:
+    model = torch.nn.Linear(2, 3)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+    epoch = Returning((1.0, 2.0))
+    spy = EpochSpy(epoch)
+    device = torch.device("cpu")
+    assert spy(model, "batch", "criterion", optimizer, device) == (1.0, 2.0)
+    optimizer.param_groups[0]["lr"] = 0.25
+    spy(model, "batch", "criterion", optimizer, device)
+    assert (spy.rates, spy.devices) == ([0.5, 0.25], [device] * 2)
+    assert epoch.calls == [((model, "batch", "criterion", optimizer, device), {})] * 2
 
 
 def printing_main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:

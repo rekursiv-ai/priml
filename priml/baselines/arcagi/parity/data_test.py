@@ -466,25 +466,96 @@ def test_device_factories_receive_the_resident_device(
     assert devices == [torch.device("cpu"), torch.device("cpu")]
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "eval_batch_size"),
+    [(0, None), (-1, None), (0, 2), (2, 0), (2, -1)],
+)
+def test_nonpositive_batch_sizes_are_rejected(
+    tmp_path: Path,
+    batch_size: int,
+    eval_batch_size: int | None,
+) -> None:
+    config = Arc2Data.Config(working_dir=tmp_path)
+    config.batch_size = batch_size
+    config.eval_batch_size = eval_batch_size
+
+    with pytest.raises(ValueError, match="Batch sizes must be positive"):
+        config.make()
+
+
 def test_task_limits_cut_each_split_to_its_first_tasks(tmp_path: Path) -> None:
-    write_tree(tmp_path)
+    _write_three_tasks(tmp_path)
     data = Arc2Data.Config(
         working_dir=tmp_path,
         batch_size=2,
         eval_batch_size=3,
         device="meta",
-        num_tasks=1,
-        num_eval_tasks=1,
+        num_tasks=2,
+        num_eval_tasks=2,
     ).make()
 
     for split in (data.prepared.train_dataloader(), data.prepared.eval_dataloader()):
-        assert split.inputs.device == torch.device("meta")
-        assert split.inputs.shape == split.labels.shape == (2, 9)
-        assert split.groups.tolist() == [0, 1]
-        assert split.puzzles.tolist() == [0, 2]
-        assert split.identifiers.tolist() == [1]
+        assert split.inputs.device == split.labels.device == torch.device("meta")
+        assert split.inputs.shape == split.labels.shape == (3, 9)
+        assert split.groups.tolist() == [0, 1, 2]
+        assert split.puzzles.tolist() == [0, 1, 3]
+        assert split.identifiers.tolist() == [1, 2]
     assert data.prepared.train_dataloader().batch_size == 2
     assert data.prepared.eval_dataloader().batch_size == 3
+
+
+@pytest.mark.parametrize("num_tasks", [None, 2, 9])
+def test_a_split_its_limit_does_not_cut_keeps_puzzles_outside_every_task(
+    tmp_path: Path,
+    num_tasks: int | None,
+) -> None:
+    _write_three_tasks(tmp_path)
+    np.save(tmp_path / "train" / "all__group_indices.npy", np.array([0, 1, 2]))
+    config = Arc2Data.Config(working_dir=tmp_path, batch_size=2, device="cpu")
+    config.num_tasks = num_tasks
+
+    train = config.make().prepared.train_dataloader()
+
+    assert len(train.inputs) == 4
+    assert train.puzzles.tolist() == [0, 1, 3, 4]
+    assert train.identifiers.tolist() == [1, 2, 3]
+
+
+def _write_three_tasks(root: Path) -> None:
+    """Write splits of three tasks holding one, two, and one examples."""
+    write_tree(root)
+    for split in ("train", "test"):
+        for name, values in (
+            ("puzzle_indices", [0, 1, 3, 4]),
+            ("group_indices", [0, 1, 2, 3]),
+            ("puzzle_identifiers", [1, 2, 3]),
+        ):
+            np.save(root / split / f"all__{name}.npy", np.array(values))
+
+
+@pytest.mark.parametrize(
+    ("metadata", "ignored"),
+    [('{"ignore_label_id": 7}', 7), ("{}", 0)],
+)
+def test_byte_tokens_widen_and_mask_the_ignored_label_of_the_tree(
+    tmp_path: Path,
+    metadata: str,
+    ignored: int,
+) -> None:
+    """The builder writes uint8 arrays, which cannot hold the -100 mask."""
+    write_tree(tmp_path)
+    train = tmp_path / "train"
+    tokens = np.arange(36, dtype=np.uint8).reshape(4, 9) % 12
+    np.save(train / "all__inputs.npy", tokens)
+    np.save(train / "all__labels.npy", tokens)
+    (train / "dataset.json").write_text(metadata)
+
+    batch = next(iter(port_data(tmp_path).train_dataloader()))
+
+    media, label = _tensor(batch, "media"), _tensor(batch, "label")
+    assert media.dtype == label.dtype == torch.int32
+    assert torch.equal(label == -100, media == ignored)
+    assert torch.equal(label[media != ignored], media[media != ignored])
 
 
 def test_evaluation_reads_the_test_split_once(

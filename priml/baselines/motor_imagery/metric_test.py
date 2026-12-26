@@ -71,6 +71,31 @@ def test_trial_probabilities_use_the_source_threshold_tie() -> None:
     )
 
 
+def test_each_trial_is_scored_on_its_own_windows_and_label() -> None:
+    accuracy = pooled_accuracy(
+        torch.tensor([0.9, 0.7, 0.1, 0.1]),
+        labels=torch.tensor([1, 1, 1, 1]),
+        trials=torch.tensor([2, 2, 3, 4]),
+    )
+    assert accuracy == 1 / 3
+
+
+def test_a_fresh_metric_holds_empty_cpu_evidence_whatever_the_ambient_device() -> None:
+    with torch.device("meta"):
+        state = EEGAccuracy.Config().make().state_dict()
+    dtypes = {
+        "best_probabilities": torch.float32,
+        "best_labels": torch.long,
+        "best_trials": torch.long,
+    }
+    for name, dtype in dtypes.items():
+        evidence = state[name]
+        assert isinstance(evidence, torch.Tensor)
+        assert evidence.shape == (0,)
+        assert evidence.dtype == dtype
+        assert evidence.device.type == "cpu"
+
+
 def test_zero_accuracy_epochs_never_select_probabilities_before_improvement() -> None:
     metric = EEGAccuracy.Config().make()
     logits = torch.tensor([[2.0, 0.0], [0.0, 2.0]])

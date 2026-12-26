@@ -10,6 +10,7 @@ import os
 import sys
 
 from triton import language
+from triton.language import math as language_math
 from triton.language.extra.cuda import libdevice
 from triton.runtime import (
     autotuner as triton_autotuner,
@@ -300,8 +301,79 @@ def test_every_element_of_a_variadic_constexpr_tuple_stays_a_value() -> None:
     values = torch.arange(6, dtype=torch.float32)
     total = torch.zeros(1)
     with triton_interpreter():
-        triton.jit(_variadic_sum_kernel)[(1,)](values, total, 6, (8, 1))
+        triton.jit(_variadic_sum_kernel)[(1,)](values, total, 6, (8, 1, 0))
     assert total.tolist() == [15.0]
+
+
+def test_a_tuple_passed_by_name_keeps_its_constexpr_elements() -> None:
+    values = torch.arange(6, dtype=torch.float32)
+    total = torch.zeros(1)
+    with triton_interpreter():
+        triton.jit(_tuple_sum_kernel)[(1,)](pointers=(values, total), sizes=(6, 8))
+    assert total.tolist() == [15.0]
+
+
+def test_a_tuple_must_have_as_many_elements_as_its_annotation() -> None:
+    values = torch.arange(6, dtype=torch.float32)
+    with triton_interpreter(), pytest.raises(ValueError, match="shorter"):
+        triton.jit(_tuple_sum_kernel)[(1,)]((values, torch.zeros(1)), (6, 8, 2))
+
+
+def test_a_launch_runs_the_kernels_pre_run_hooks() -> None:
+    seen: list[object] = []
+    values = torch.arange(6, dtype=torch.float32)
+    with triton_interpreter():
+        kernel = triton_runtime_interpreter.InterpretedFunction(_sum_kernel)
+        kernel.pre_run_hooks.append(functools.partial(_note_block, seen))
+        kernel[(1,)](values, torch.zeros(1), 6, block=8)
+    assert seen == [8]
+
+
+def _note_block(seen: list[object], *args: object, block: object) -> None:
+    del args
+    seen.append(block)
+
+
+def test_a_dot_adds_its_accumulator() -> None:
+    # The kernel dots square tiles of ``size``, and Triton wants 16 or more a side.
+    a, b, out = torch.randn(3, 16, 16).unbind()
+    expected = a @ b + out
+    with triton_interpreter():
+        triton.jit(_accumulating_dot_kernel)[(1,)](a, b, out, size=16)
+    torch.testing.assert_close(out, expected)
+
+
+def test_a_dot_of_int8_sums_in_int32() -> None:
+    # The kernel dots square tiles of ``size``, and Triton wants 16 or more a side.
+    a = torch.full((16, 16), 100, dtype=torch.int8)
+    out = torch.ones_like(a, dtype=torch.int32)
+    with triton_interpreter():
+        triton.jit(_accumulating_dot_kernel)[(1,)](a, a, out, size=16)
+    assert torch.equal(out, torch.full_like(out, 16 * 100 * 100 + 1))
+
+
+def test_a_libdevice_function_without_a_math_twin_is_left_as_it_was() -> None:
+    before = dict(cast("dict[str, object]", vars(libdevice)))
+    math_names = set(vars(language_math))
+    with triton_interpreter():
+        inside = dict(cast("dict[str, object]", vars(libdevice)))
+    replaced = {name for name in before if inside[name] is not before[name]}
+    exact = {name for name in replaced if not name.startswith("fast_")}
+    assert "erf" in exact
+    assert exact - math_names == {"float2ll_rn"}
+
+
+def _accumulating_dot_kernel(
+    a_ptr: language.tensor,
+    b_ptr: language.tensor,
+    out_ptr: language.tensor,
+    *,
+    size: language.constexpr,
+) -> None:
+    index = language.arange(0, size)
+    tile = index[:, None] * size + index[None, :]
+    a, b = language.load(a_ptr + tile), language.load(b_ptr + tile)
+    language.store(out_ptr + tile, language.dot(a, b, language.load(out_ptr + tile)))
 
 
 def _variadic_sum_kernel(
@@ -310,7 +382,7 @@ def _variadic_sum_kernel(
     count: int,
     blocks: tuple[language.constexpr, ...],
 ) -> None:
-    idx = language.arange(0, blocks[0]) * blocks[1]
+    idx = language.arange(0, blocks[0]) * blocks[1] + blocks[2]
     values = language.load(values_ptr + idx, mask=idx < count, other=0.0)
     language.store(total_ptr, language.sum(values, axis=0))
 

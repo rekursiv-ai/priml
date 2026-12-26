@@ -25,6 +25,11 @@ def test_the_cosine_starts_at_the_base_rate_and_follows_half_a_period() -> None:
     assert rate(5) == 0.1 * (0.5 * (1.0 + math.cos(math.pi * 0.5)))
 
 
+def test_the_cosine_ends_at_zero_after_the_last_epoch_however_few_it_spans() -> None:
+    assert rate(7) == 0.0
+    assert warmup_cosine_factor(4, base_lr=0.2, total_epochs=4, warmup_epochs=3) == 0.0
+
+
 def test_a_run_no_longer_than_its_warmup_divides_by_one() -> None:
     assert warmup_cosine_factor(3, base_lr=0.2, total_epochs=3, warmup_epochs=3) == 0.2
 

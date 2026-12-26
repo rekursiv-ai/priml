@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast, override
+from unittest.mock import Mock
 
 import logging
 
@@ -21,6 +22,7 @@ from priml.baselines.clrs.data import TASKS, as_batch
 from priml.baselines.clrs.model import Pgn
 from priml.baselines.clrs.net import ClrsNet
 from priml.baselines.clrs.probing import DataPoint
+from priml.baselines.clrs.samplers import Features, Feedback
 from priml.baselines.clrs.specs import CATEGORIES, CLRS_30_ALGS, Location, Type
 from priml.baselines.clrs.train_step import ClrsTrainStep
 from priml.testing.bfb import assert_bfb_against_golden
@@ -293,6 +295,28 @@ def test_any_score_beats_the_starting_best(tmp_path: Path) -> None:
 def test_the_test_split_is_the_staged_set(tmp_path: Path) -> None:
     (batch, *_) = _smoke_loop(tmp_path).dataset_split("test")
     assert np.array_equal(batch.outputs[0].data, np.tile(np.arange(3.0), (3, 1)))
+
+
+def test_a_batch_missing_an_output_is_not_scored() -> None:
+    pi = DataPoint(
+        name="pi",
+        location=Location.NODE,
+        type_=Type.POINTER,
+        data=np.zeros((2, 3)),
+    )
+    whole = Feedback(
+        features=Features(inputs=(), hints=(), lengths=np.ones(2)),
+        outputs=(pi, replace(pi, name="root")),
+    )
+    step = SimpleNamespace(
+        preprocess_batch=Mock(return_value={}),
+        predict=Mock(return_value={"pi": pi}),
+    )
+    with pytest.raises(ValueError, match="shorter"):
+        experiments.score_pass(
+            cast(ClrsTrainStep, step),
+            batches=[whole, replace(whole, outputs=(pi,))],
+        )
 
 
 def test_joined_points_keep_the_first_ones_probe() -> None:

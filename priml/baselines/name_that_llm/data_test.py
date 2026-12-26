@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partialmethod
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, TextIO, cast
 
 import csv
 import hashlib
@@ -14,6 +14,10 @@ import pytest
 
 from priml.baselines.name_that_llm.data import CompetitionData
 from priml.data.folds import grouped_folds
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @pytest.mark.parametrize(
@@ -113,11 +117,30 @@ def test_competition_utf8_text_ignores_the_default_file_encoding(
     monkeypatch.setattr(
         Path,
         name="open",
-        value=partialmethod(Path.open, encoding=default_encoding),
+        value=partialmethod(_locale_open, native=Path.open, locale=default_encoding),
     )
     data = config.make()
     assert data.texts == ["Ä中🙂", "Second"]
     assert data.test_texts == ["É文🙂"]
+
+
+def test_prompt_cap_keeps_every_row_of_the_first_sorted_prompts(tmp_path: Path) -> None:
+    (tmp_path / "train.csv").write_text(
+        "id,prompt_id,text,model\n1,p3,Third,a\n2,p1,First,b\n3,p2,Second,a\n4,p1,Again,a\n",
+    )
+    (tmp_path / "test.csv").write_text("id,text\n5,Test\n")
+    config = CompetitionData.Config()
+    config.directory = tmp_path
+    config.labels = ["a", "b"]
+    config.expected_rows = 4
+    config.expected_prompts = 3
+    config.max_prompts = 2
+    data = config.make()
+    assert data.ids == ["2", "3", "4"]
+    assert data.texts == ["First", "Second", "Again"]
+    assert data.groups.tolist() == ["p1", "p2", "p1"]
+    assert data.targets.tolist() == [1, 0, 0]
+    assert data.test_ids == ["5"]
 
 
 def test_duplicate_ids_are_rejected_before_training(tmp_path: Path) -> None:
@@ -180,6 +203,18 @@ def test_invalid_competition_inputs_fail_before_numerical_work(
     config.expected_rows = config.expected_prompts = 2
     with pytest.raises(ValueError, match=message):
         config.make()
+
+
+def _locale_open(
+    path: Path,
+    *,
+    native: Callable[..., TextIO],
+    locale: str,
+    encoding: str | None = None,
+    newline: str | None = None,
+) -> TextIO:
+    """Open as on a host whose default text encoding is ``locale``."""
+    return native(path, encoding=encoding or locale, newline=newline)
 
 
 if __name__ == "__main__":

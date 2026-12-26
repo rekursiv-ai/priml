@@ -9,6 +9,7 @@ a divisor of theirs; query head ``h`` reads key head ``h // groups``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import field
 from typing import Literal, cast, override
 
@@ -297,6 +298,16 @@ class SdpaTorch(nn.Module):
         )
 
 
+def multiply_by_inverse_root(logits: Tensor, channels_head: int) -> Tensor:
+    """Scale ``q·k`` by ``channels_head**-0.5``, as torch and HF Llama do."""
+    return logits * cast(float, channels_head**-0.5)
+
+
+def divide_by_root(logits: Tensor, channels_head: int) -> Tensor:
+    """Scale ``q·k`` by a division, as HF BERT and ViT do; the last bits differ."""
+    return logits / math.sqrt(channels_head)  # noqa: TID251 -- The reference's correctly rounded root; ``** 0.5`` goes through ``pow``, which need not round the same.
+
+
 class SdpaNaive(nn.Module):
     """Manual matmul+softmax attention (matches HF eager_attention_forward).
 
@@ -306,11 +317,14 @@ class SdpaNaive(nn.Module):
     """
 
     class Config(Fig["SdpaNaive"]):
-        """No options: every shape comes from ``q``, ``k`` and ``v``."""
+        """Every shape comes from ``q``, ``k`` and ``v``."""
+
+        scale_logits: Callable[[Tensor, int], Tensor] = multiply_by_inverse_root
+        """Scales ``q·k`` by the head width, unless the call gives a ``scale``."""
 
     def __init__(self, config: Config | None = None) -> None:
-        del config
         super().__init__()
+        self.scale_logits = (self.Config() if config is None else config).scale_logits
 
     @override
     def forward(
@@ -338,8 +352,10 @@ class SdpaNaive(nn.Module):
         groups = q.shape[-3] // k.shape[-3]
         if groups > 1:
             k, v = (t.repeat_interleave(groups, dim=-3) for t in (k, v))
-        logit_scale = q.shape[-1] ** -0.5 if scale is None else scale
-        attn = torch.matmul(q, k.transpose(-2, -1)) * logit_scale
+        logits = torch.matmul(q, k.transpose(-2, -1))
+        attn = (
+            self.scale_logits(logits, q.shape[-1]) if scale is None else logits * scale
+        )
         if is_causal:
             S, kS = q.shape[-2], k.shape[-2]
             mask = torch.ones(S, kS, dtype=torch.bool, device=q.device).tril(

@@ -6,13 +6,18 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import math
+import re
+import socket
 import sys
+import time
 
 from treekle import PlainTree, ReadError, from_plain, json_loads
 
@@ -45,6 +50,7 @@ from priml.baselines.craftax.world_model.scripts.dream_eval_test import (
     stand_in_engine,
     without_decoding,
 )
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 from priml.baselines.craftax.world_model.testing import (
     random_segment,
@@ -85,6 +91,7 @@ def test_score_span_scores_the_same_targets_at_any_window(
         assert _column(sums, "board") > 0, t_g
         assert int((~windows[-1].job_is_start).sum()) == decisions, t_g
         assert int(windows[-1].job_is_start.sum()) == starts, t_g
+        assert len(windows[-1].cells) == decisions + 1, t_g
 
 
 @pytest.mark.parametrize("origin", [b"", b"branch state"])
@@ -182,9 +189,9 @@ def test_cell_accuracy_scores_the_argmax_against_the_next_frame() -> None:
     # from the frame it reads in every cell.
     upcoming = batch.cells[batch.job_next.clamp(min=0).long()].long()
     ids = model.cell_index[torch.arange(len(schema.cell_fields)), upcoming]
-    local = torch.zeros(len(jobs), schema.local_slots, schema.vocab_size)
+    local = torch.full((len(jobs), schema.local_slots, schema.vocab_size), -2.0)
     prefix = len(schema.prefix_ranges)
-    local[:, prefix : prefix + schema.cell_slots].scatter_(-1, ids, 1.0)
+    local[:, prefix : prefix + schema.cell_slots].scatter_(-1, ids, -1.0)
     cells, model_correct, copy_correct = fidelity._cell_accuracy(
         model,
         batch,
@@ -233,7 +240,15 @@ def test_teacher_forced_pools_spans_into_rates_and_bits_per_byte(
     bpb = from_plain(result["bpb"], dict[str, object])
     expected = total / (math.log(2) * (4 * 5 + 894 * 5))
     assert from_plain(bpb["value"], float) == pytest.approx(expected)
-    assert list(from_plain(result["hud_fields"], dict[str, object])) == list(FIELDS)
+    fields = cast(dict[str, float], result["hud_fields"])
+    assert list(fields) == list(FIELDS)
+    assert sum(fields.values()) * 5 == pytest.approx(modality["hud"])
+    assert result["spans"] == 2
+    modalities = cast(dict[str, dict[str, object]], result["modalities"])
+    size = {"action": 1, "reward": 2, "done": 1, "board": 99 * 8, "hud": 51 * 2}
+    for name in MODALITIES:
+        bits = modality[name] / math.log(2)
+        assert modalities[name]["bpb"] == pytest.approx(bits / (5 * size[name])), name
     per_span = [
         from_plain(r, dict[str, object])
         for r in from_plain(result["per_span"], list[object])
@@ -322,11 +337,20 @@ def test_counts_bound_each_health_rise_by_its_action() -> None:
     )
     assert _count(_with_aux(potion, 4, health=230), "health_rise_over_bound") == 0
     assert _count(_with_aux(potion, 4, health=231), "health_rise_over_bound") == 1
-    rest = dataclasses.replace(
-        base,
-        actions=torch.tensor([5, 18, 11, 17], dtype=torch.uint8),
-    )
-    assert _count(_with_aux(rest, 4, health=180), "health_rise_over_bound") == 0
+    sleep, rest, read_book = 6, 17, 35
+    for action, over in ((sleep, 0), (rest, 0), (read_book, 1)):
+        acted = dataclasses.replace(
+            base,
+            actions=torch.tensor([5, 18, 11, action], dtype=torch.uint8),
+        )
+        healed = _with_aux(acted, 4, health=180)
+        assert _count(healed, "health_rise_over_bound") == over, action
+
+
+def test_counts_read_no_transition_past_the_last_observed_frame() -> None:
+    segment = _with_aux(played_segment(terminal=False), 4, food=8)
+    cut = dataclasses.replace(segment, cells=segment.cells[:4], aux=segment.aux[:4])
+    assert (_count(segment, "food_down"), _count(cut, "food_down")) == (1, 0)
 
 
 def test_counts_flag_a_living_frame_at_zero_health() -> None:
@@ -344,6 +368,33 @@ def test_counts_allow_only_one_floor_per_ladder() -> None:
     assert _count(segment, "floor_change_invalid") == 1
 
 
+@pytest.mark.parametrize(
+    ("action", "floor", "invalid"),
+    [(19, 0, 0), (18, 0, 1), (20, 0, 1), (18, 2, 0), (19, 2, 1), (19, 1, 0)],
+)
+def test_counts_match_each_floor_change_to_its_ladders_direction(
+    action: int,
+    floor: int,
+    invalid: int,
+) -> None:
+    segment = dataclasses.replace(
+        played_segment(terminal=False),
+        actions=torch.tensor([5, 18, 11, action], dtype=torch.uint8),
+    )
+    moved = _with_aux(segment, 4, floor=floor)
+    assert _count(moved, "floor_change_invalid") == invalid
+
+
+def test_counts_refuse_an_ascent_of_two_floors() -> None:
+    segment = dataclasses.replace(
+        played_segment(terminal=False),
+        actions=torch.tensor([5, 18, 11, 19], dtype=torch.uint8),
+    )
+    for frame, floor in ((1, 1), (2, 2), (3, 2), (4, 0)):
+        segment = _with_aux(segment, frame, floor=floor)
+    assert _count(segment, "floor_change_invalid") == 2
+
+
 def test_counts_bound_the_return_by_the_budget() -> None:
     segment = dataclasses.replace(
         played_segment(terminal=False),
@@ -358,9 +409,14 @@ def test_counts_bound_the_return_by_the_budget() -> None:
     assert _count(dipped, "reward_over_budget") == 1
     full = dataclasses.replace(
         segment,
-        reward=torch.tensor([200, 34, 0, 0], dtype=torch.int16),
+        reward=torch.tensor([200, 0, 34, 0], dtype=torch.int16),
     )
     assert _count(full, "reward_over_budget") == 0
+    one_over = dataclasses.replace(
+        segment,
+        reward=torch.tensor([200, 34, 1, 0], dtype=torch.int16),
+    )
+    assert _count(one_over, "reward_over_budget") == 1
 
 
 def test_counts_tally_need_decrements() -> None:
@@ -385,6 +441,7 @@ def test_counts_tie_health_loss_and_deaths_to_needs_at_zero() -> None:
     assert _count(hurt, "health_down") == 1
     assert _count(hurt, "health_down_at_zero_need") == 0
     starving = _with_aux(_with_aux(hurt, 2, food=0), 3, food=0)
+    starving = _with_aux(starving, 4, health=160)
     assert _count(starving, "health_down") == 1
     assert _count(starving, "health_down_at_zero_need") == 1
     assert _count(_with_aux(hurt, 3, food=0), "health_down_at_zero_need") == 0
@@ -419,6 +476,12 @@ def test_segments_split_a_row_at_every_terminal() -> None:
     assert second.actions.tolist() == [11, 1]
     assert torch.equal(second.cells, real.cells[2:])
     assert second.starts_episode
+    ended = dataclasses.replace(
+        rollout,
+        done=torch.tensor([[False] * 4, [False, True, False, True]]),
+    )
+    parts = fidelity.segments(ended, row=1)
+    assert [(len(p.actions), len(p.cells)) for p in parts] == [(2, 2), (2, 2)]
 
 
 def test_rates_are_per_thousand_decisions_pooled_over_units() -> None:
@@ -474,7 +537,7 @@ def test_frozen_repeats_the_first_frame_for_every_decision() -> None:
 
 def test_hud_dynamics_compare_decay_with_the_real_continuation() -> None:
     real = played_segment(terminal=False)
-    for frame, food in enumerate((9, 9, 8, 8, 8)):
+    for frame, food in enumerate((9, 8, 8, 8, 8)):
         real = _with_aux(real, frame, food=food)
     dreamed = real
     for frame, food in enumerate((9, 8, 7, 7, 6)):
@@ -493,6 +556,9 @@ def test_hud_dynamics_compare_decay_with_the_real_continuation() -> None:
     assert from_plain(down["difference"], dict[str, object])["value"] == pytest.approx(
         500.0,
     )
+    up = cast(dict[str, dict[str, object]], food["increments_per_1000"])
+    for side in ("model", "real"):
+        assert up[side]["value"] == 0.0, side
     error = from_plain(food["abs_error"], dict[str, object])
     at_four = from_plain(error["4"], dict[str, object])
     assert from_plain(at_four["model"], dict[str, object])["value"] == pytest.approx(
@@ -501,19 +567,45 @@ def test_hud_dynamics_compare_decay_with_the_real_continuation() -> None:
     assert from_plain(at_four["frozen"], dict[str, object])["value"] == pytest.approx(
         1.0,
     )
-    at_one = from_plain(error["1"], dict[str, object])
-    assert from_plain(at_one["frozen"], dict[str, object])["value"] == pytest.approx(
-        0.0,
-    )
+    at_one = cast(dict[str, dict[str, object]], error["1"])
+    assert at_one["model"]["value"] == 0.0
+    assert at_one["frozen"]["value"] == 1.0
     first = from_plain(food["first_divergence"], dict[str, object])
     assert from_plain(first["model"], dict[str, object]) == {
-        "median": 1,
-        "diverged": 1.0,
-    }
-    assert from_plain(first["frozen"], dict[str, object]) == {
         "median": 2,
         "diverged": 1.0,
     }
+    assert from_plain(first["frozen"], dict[str, object]) == {
+        "median": 1,
+        "diverged": 1.0,
+    }
+
+
+def test_hud_dynamics_need_a_real_continuation_for_each_dreamed_one() -> None:
+    real = played_segment(terminal=False)
+    with pytest.raises(ValueError, match="longer"):
+        fidelity.hud_dynamics(
+            [real],
+            [real, real],
+            checkpoints=(1,),
+            resamples=2,
+            generator=torch.Generator().manual_seed(0),
+        )
+
+
+def test_hud_dynamics_have_no_error_at_a_step_no_real_continuation_holds() -> None:
+    real = played_segment(terminal=False)
+    result = fidelity.hud_dynamics(
+        [real],
+        [real],
+        checkpoints=(8,),
+        resamples=2,
+        generator=torch.Generator().manual_seed(0),
+    )
+    food = cast(dict[str, object], result["food"])
+    errors = cast(dict[str, dict[str, dict[str, object]]], food["abs_error"])
+    for side in ("model", "frozen"):
+        assert (errors["8"][side]["n"], errors["8"][side]["value"]) == (0, None)
 
 
 def test_hud_dynamics_score_an_ended_continuation_at_its_worst() -> None:
@@ -529,13 +621,15 @@ def test_hud_dynamics_score_an_ended_continuation_at_its_worst() -> None:
     result = fidelity.hud_dynamics(
         [ended],
         [real],
-        checkpoints=(1, 4),
+        checkpoints=(1, 2, 4),
         resamples=16,
         generator=torch.Generator().manual_seed(0),
     )
     food, health = (
         from_plain(result[name], dict[str, object]) for name in ("food", "health")
     )
+    errors = cast(dict[str, dict[str, dict[str, object]]], food["abs_error"])
+    assert errors["2"]["model"]["value"] == 9.0
     for field, worst in ((food, 9.0), (health, 180.0)):
         at_four = from_plain(
             from_plain(field["abs_error"], dict[str, object])["4"],
@@ -614,6 +708,15 @@ def test_dreams_rate_every_count_per_thousand_decisions(
         assert len(rows) == 2, name
         assert entry["numerator"] == pytest.approx(sum(rows)), name
         assert from_plain(real[name], dict[str, object])["denominator"] == 9, name
+    totals = cast(dict[str, dict[str, float]], result["totals"])
+    assert list(totals) == ["dream", "real"]
+    for name in fidelity.COUNTS:
+        for side, rated in (("dream", dreamed), ("real", real)):
+            entry = cast(dict[str, object], rated[name])
+            assert totals[side][name] == entry["numerator"], (side, name)
+    assert (result["rows"], result["decisions"]) == (2, 3)
+    assert (result["episodes_started"], result["real_episodes"]) == (2, 3)
+    assert result["real_decisions"] == 9
     names = from_plain(result["real_names"], list[str])
     assert len(names) == 3
     assert set(names) != {s.name for s in sources[:3]}
@@ -658,6 +761,7 @@ def test_continuations_force_the_recorded_actions_then_noop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     forced: list[torch.Tensor] = []
+    started: list[Prefix | None] = []
 
     def spy(
         engine: Engine,
@@ -668,6 +772,7 @@ def test_continuations_force_the_recorded_actions_then_noop(
         actions: torch.Tensor,
     ) -> Rollout:
         forced.append(actions.clone())
+        started.extend(prefixes)
         return dreamed(
             engine,
             step,
@@ -694,12 +799,16 @@ def test_continuations_force_the_recorded_actions_then_noop(
         seed=0,
         graphing=cuda_calls_on,
     )
-    settings = fidelity.Settings(rows=2, prefix=2, continuation=5, resamples=8)
-    fidelity._continuations(engine, step, [cut], settings=settings)
+    settings = fidelity.Settings(rows=2, prefix=2, continuation=8, resamples=8)
+    result = fidelity._continuations(engine, step, [cut], settings=settings)
     real = cut.real.actions.long().tolist()
     assert len(real) == 3
-    assert forced[0][0].tolist() == [*real, 0, 0]
-    assert forced[0][1].tolist() == [-1] * 5
+    assert forced[0][0].tolist() == [*real, 0, 0, 0, 0, 0]
+    assert forced[0][1].tolist() == [-1] * 8
+    assert started == [cut.prefix, None]
+    assert result["windows"] == [{"name": "e@1", "kind": "k", "real_decisions": 3}]
+    assert (result["prefix"], result["decisions"]) == (2, 8)
+    assert cast(dict[str, object], result["model"])["checkpoints"] == [1, 8]
 
 
 def test_a_path_reads_the_number_at_its_keys_none_past_a_gap() -> None:
@@ -729,23 +838,42 @@ def test_measure_reports_every_part_on_a_tiny_model(
         deaths=True,
         still=True,
     )
+    settings = fidelity.Settings(
+        spans=2,
+        targets=2,
+        rows=2,
+        decisions=4,
+        real_episodes=2,
+        prefix=2,
+        continuation=1,
+        seed=5,
+        resamples=4,
+    )
+    model = tiny_model(craftax_schema())
+    engine = mock.Mock(wraps=stand_in_engine)
+    monkeypatch.setattr(fidelity, "sampling_engine", engine)
+    clock = itertools.count(7.0, 0.5)
+    monkeypatch.setattr(fidelity, "time", SimpleNamespace(monotonic=clock.__next__))
     report = fidelity.measure(
-        tiny_model(craftax_schema()),
+        model,
         sources=fidelity.validation_sources(corpus),
         t_g=16,
         s_max=4,
-        settings=fidelity.Settings(
-            spans=2,
-            targets=2,
-            rows=2,
-            decisions=4,
-            real_episodes=2,
-            prefix=2,
-            continuation=3,
-            resamples=4,
-        ),
+        settings=settings,
         precision=nullcontext(),
     )
+    engine.assert_called_once_with(
+        model,
+        rows=2,
+        t_max=16,
+        seed=5,
+        graphing=cuda_calls_on,
+    )
+    assert from_plain(report["settings"], fidelity.Settings) == settings
+    assert report["seconds"] == {
+        **dict.fromkeys(("teacher_forced", "dreams", "continuations"), 0.5),
+        "measured": 3 * 0.5,
+    }
     nll = from_plain(report["teacher_forced"], dict[str, object])
     assert from_plain(nll["decisions"], int) == 4
     real = from_plain(
@@ -760,6 +888,7 @@ def test_measure_reports_every_part_on_a_tiny_model(
     summary = from_plain(report["summary"], dict[str, object])
     nats = from_plain(nll["nats_per_decision"], dict[str, object])
     assert summary["nll/nats_per_decision"] == nats["value"]
+    assert summary["nll/bpb"] == cast(dict[str, object], nll["bpb"])["value"]
     at = functools.partial(fidelity._at, report, "continuations")
     for side, key in (("model", "violations"), ("real", "real_violations")):
         for name, stat in (
@@ -783,6 +912,72 @@ def test_measure_reports_every_part_on_a_tiny_model(
         assert f"continuation/food/{stat}/model" in summary, stat
     assert len(from_plain(continuation["windows"], list[object])) == 2
     json.dumps(report)
+
+
+def test_the_summary_reads_hud_errors_at_decision_128(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_decoding(monkeypatch, fidelity)
+    corpus = validation_corpus(tmp_path, lengths=(140, 141), deaths=True)
+    settings = fidelity.Settings(
+        spans=1,
+        targets=1,
+        rows=2,
+        decisions=1,
+        real_episodes=1,
+        prefix=2,
+        continuation=128,
+        resamples=2,
+    )
+    report = fidelity.measure(
+        tiny_model(craftax_schema()),
+        sources=fidelity.validation_sources(corpus),
+        t_g=16,
+        s_max=4,
+        settings=settings,
+        precision=nullcontext(),
+    )
+    summary = cast(dict[str, object], report["summary"])
+    errors = {name.split("/")[2] for name in summary if "abs_error" in name}
+    assert errors == {"abs_error_128"}
+
+
+def test_the_seed_fixes_every_number_of_a_measurement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_decoding(monkeypatch, fidelity)
+    corpus = validation_corpus(tmp_path, lengths=(9, 12, 10, 14, 11), deaths=True)
+    sources = fidelity.validation_sources(corpus)
+    settings = fidelity.Settings(
+        spans=2,
+        targets=2,
+        rows=2,
+        decisions=3,
+        real_episodes=2,
+        prefix=2,
+        continuation=2,
+        resamples=3,
+    )
+    model = tiny_model(craftax_schema())
+    reports: list[dict[str, PlainTree]] = []
+    for ambient in (1, 2):
+        torch.manual_seed(ambient)
+        report = fidelity.measure(
+            model,
+            sources=sources,
+            t_g=16,
+            s_max=4,
+            settings=settings,
+            precision=nullcontext(),
+        )
+        report.pop("seconds")
+        summary = report["summary"]
+        assert isinstance(summary, dict)
+        summary.pop("seconds/measured")
+        reports.append(report)
+    assert reports[0] == reports[1]
 
 
 class _CudaModel:
@@ -884,6 +1079,22 @@ def test_measure_refuses_episodes_too_short_to_continue(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("flags", [(), ("--output", "f.json", "--wandb", "sometimes")])
+def test_main_needs_an_output_and_a_mode_wandb_has(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["fidelity.py", "step.pt", *flags])
+    with pytest.raises(SystemExit):
+        fidelity.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(fidelity.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
+
+
 def test_main_writes_the_report_of_the_runs_measurement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -917,16 +1128,19 @@ def test_main_writes_the_report_of_the_runs_measurement(
         precision: object,
     ) -> dict[str, PlainTree]:
         assert given is model
-        del precision
+        assert isinstance(precision, nullcontext)
         measured.append((len(sources), t_g, s_max, settings))
         return {"summary": {"nll/nats_per_decision": 1.5}, "teacher_forced": {}}
 
+    _Tracker.made.clear()
+    monkeypatch.setattr(fidelity, "WandbTracker", _Tracker)
     monkeypatch.setattr(fidelity, "load_trained", load_trained)
     monkeypatch.setattr(fidelity, "measure", measure)
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
     path = tmp_path / "runs" / "smoke" / "checkpoints" / "step_00000004.pt"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"checkpoint")
-    output = tmp_path / "fidelity" / "smoke.json"
+    output = tmp_path / "new" / "fidelity" / "smoke.json"
     settings = ["--spans", "2", "--targets", "4", "--rows", "2", "--decisions", "3"]
     settings += ["--real-episodes", "2", "--prefix", "2", "--continuation", "3"]
     monkeypatch.setattr(
@@ -939,7 +1153,10 @@ def test_main_writes_the_report_of_the_runs_measurement(
             *("--resamples", "8", "--output", str(output), *settings),
         ],
     )
+    clock = time.monotonic()
     assert fidelity.main() == 0
+    elapsed = time.monotonic() - clock
+    assert _Tracker.made == []
     assert measured == [
         (
             3,
@@ -962,10 +1179,24 @@ def test_main_writes_the_report_of_the_runs_measurement(
     assert report["schema"] == fidelity.SCHEMA
     assert report["summary"] == {"nll/nats_per_decision": 1.5}
     provenance = from_plain(report["provenance"], dict[str, object])
-    assert provenance["tag"] == "smoke-step_00000004"
-    assert from_plain(provenance["overrides"], list[str]) == ["base_dir=/b"]
-    assert provenance["checkpoint_sha256"] == hashlib.sha256(b"checkpoint").hexdigest()
-    assert (provenance["corpus"], provenance["validation_episodes"]) == (str(corpus), 3)
+    load_seconds = provenance.pop("load_seconds")
+    assert isinstance(load_seconds, float)
+    assert 0 <= load_seconds < elapsed
+    assert provenance == {
+        "tag": "smoke-step_00000004",
+        "checkpoint": str(path),
+        "checkpoint_sha256": hashlib.sha256(b"checkpoint").hexdigest(),
+        "experiment": SMOKE,
+        "overrides": ["base_dir=/b"],
+        "corpus": str(corpus),
+        "validation_episodes": 3,
+        "t_g": 16,
+        "s_max": 4,
+        "device": "cpu",
+        "host": socket.gethostname(),
+        "job": "",
+        "command": sys.argv,
+    }
 
 
 class _Tracker:
@@ -1028,10 +1259,12 @@ def test_main_logs_every_number_to_wandb_when_asked(
     monkeypatch.setattr(fidelity, "load_trained", load_trained)
     monkeypatch.setattr(fidelity, "measure", measure)
     monkeypatch.setattr(fidelity, "WandbTracker", _Tracker)
+    monkeypatch.setattr(torch.cuda, "get_device_name", "name of {}".format)
+    monkeypatch.setenv("SLURM_JOB_ID", "77")
     path = tmp_path / "runs" / "r" / "checkpoints" / "step_9.pt"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"c")
-    output = tmp_path / "out" / "f.json"
+    output = tmp_path / "f.json"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1039,7 +1272,7 @@ def test_main_logs_every_number_to_wandb_when_asked(
             "fidelity.py",
             str(path),
             "--device",
-            "cpu",
+            "cuda",
             "--output",
             str(output),
             "--wandb",
@@ -1053,7 +1286,11 @@ def test_main_logs_every_number_to_wandb_when_asked(
     assert (tracker.config.name, tracker.config.group) == ("fidelity-t1", "fidelity")
     assert tracker.config.mode == "offline"
     assert tracker.config.working_dir == str(output.parent / "wandb")
-    assert tracker.config.run_config["tag"] == "t1"
+    assert tracker.config.project == "craftax-world-model"
+    assert tracker.config.capture_console is False
+    run_config = tracker.config.run_config
+    assert (run_config["tag"], run_config["job"]) == ("t1", "77")
+    assert run_config["device"] == "name of cuda"
     ((metrics, step),) = tracker.logged
     assert step == 0
     assert metrics["summary/dream/x"] == 2.0
@@ -1073,7 +1310,7 @@ def test_main_rejects_an_existing_output(
         "argv",
         ["fidelity.py", str(tmp_path / "c.pt"), "--output", str(output)],
     )
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=re.escape(str(output))):
         fidelity.main()
 
 

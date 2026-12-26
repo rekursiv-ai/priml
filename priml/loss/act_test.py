@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from priml.loss.act import ACTLoss
-from priml.loss.token import StablemaxTokens
+from priml.loss.token import CrossEntropyTokens, StablemaxTokens
 from priml.math.loss import log_stablemax_via_probabilities
 
 
@@ -130,7 +130,32 @@ def test_act_loss_excludes_inactive_rows_from_losses_and_gradients() -> None:
     assert halt_gradient[1] == 0
 
 
-@pytest.mark.parametrize("halt_weight", [-0.5, float("nan")])
+def test_act_loss_halts_only_on_an_exact_match_of_the_counted_cells() -> None:
+    """One wrong counted cell is a miss; a wrong ignored cell is not."""
+    logits = torch.tensor(
+        [
+            [[3.0, 0.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0]],
+            [[3.0, 0.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0]],
+            [[3.0, 0.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0]],
+        ],
+    )
+    labels = torch.tensor([[0, 1], [0, 2], [0, 7]])
+    objective = ACTLoss.Config(ignore_index=7, halt_weight=0.0).make()
+    output = objective(logits=logits, labels=labels, halt_logits=torch.zeros(3))
+    assert output.correct.tolist() == [True, False, True]
+    assert output.loss_counts.tolist() == [2, 2, 1]
+
+
+def test_act_loss_computes_where_its_inputs_live_under_another_default() -> None:
+    logits, halt_logits = torch.zeros(2, 3, 4), torch.zeros(2)
+    labels = torch.zeros(2, 3, dtype=torch.long)
+    objective = ACTLoss.Config(token_loss=CrossEntropyTokens.Config()).make()
+    with torch.device("meta"):
+        output = objective(logits=logits, labels=labels, halt_logits=halt_logits)
+    assert output.loss.device.type == "cpu"
+
+
+@pytest.mark.parametrize("halt_weight", [-0.5, float("nan"), float("inf")])
 def test_act_loss_rejects_invalid_halt_weight(halt_weight: float) -> None:
     """Reject negative and non-finite halt coefficients at construction."""
     with pytest.raises(ValueError, match="halt_weight"):

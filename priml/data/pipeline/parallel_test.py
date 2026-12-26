@@ -741,6 +741,21 @@ def test_parmap_unbounded_input_does_not_block_the_feeder(
     )
 
 
+def test_parmap_worker_waits_out_polls_that_find_no_sample() -> None:
+    parmap = ParMap.Config(
+        num_threads=1,
+        poll_sec=_POLL_SEC,
+        processors=[FlagProcessor.Config()],
+    ).make()
+    assert [sample["id"] for sample in parmap(_slow_samples())] == [0, 1]
+
+
+def _slow_samples() -> Iterator[TestSample]:
+    yield {"id": 0}
+    threading.Event().wait(timeout=10 * _POLL_SEC)
+    yield {"id": 1}
+
+
 def test_parmap_limits_poison_pill_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     real_queue = queue.Queue
 

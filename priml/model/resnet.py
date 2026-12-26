@@ -1,4 +1,4 @@
-"""Post-activation ResNet: basic residual blocks, stages and a pooled linear head."""
+"""Residual convolution blocks, and the post-activation ResNet built of them."""
 
 from __future__ import annotations
 
@@ -8,17 +8,24 @@ from typing import TYPE_CHECKING, Self, override
 
 import re
 
-from configgle import Fig
+from configgle import Fig, Makeable
 from torch import Tensor, nn
 from torch.nn import functional
 
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
-from priml.model.custom_types import HasResetParameters
+from priml.model.custom_types import (
+    ChannelsIn,
+    ChannelsOut,
+    HasResetParameters,
+    TensorModule,
+    propagate_attr,
+)
 from priml.model.init import InitFn, call_init
 from priml.model.linear import Linear
-from priml.model.norm import BatchNorm2d
+from priml.model.norm import BatchNorm2d, GroupNorm2d
 from priml.model.state_dict import remap_state_dict, validate_state_dict
+from priml.model.swiglu import silu
 
 
 if TYPE_CHECKING:
@@ -170,6 +177,98 @@ class ResNetBlock(nn.Module):
             shortcut = self.downsample(shortcut)
         hidden += shortcut
         return self.activation(hidden)
+
+
+class PreActResNetBlock(nn.Module):
+    """Two layers of norm, activation and convolution, added to their input.
+
+    The block of diffusion autoencoders, whose shortcut reads the raw input.
+
+    References:
+      https://arxiv.org/abs/1603.05027
+        He et al. 2016, "Identity Mappings in Deep Residual Networks."
+
+    """
+
+    class Config(Fig["PreActResNetBlock"], kw_only=False):
+        channels_in: int = -1
+        """Width entering the block."""
+
+        channels_out: int = -1
+        """Width leaving the block."""
+
+        _: KW_ONLY
+
+        norm1: Makeable[TensorModule] = field(
+            default_factory=partial(GroupNorm2d.Config, elementwise_affine=True),
+        )
+        """Normalization before the first convolution."""
+
+        conv1: Makeable[TensorModule] = field(
+            default_factory=partial(Conv2d.Config, bias=True),
+        )
+        """Changes the width."""
+
+        norm2: Makeable[TensorModule] = field(
+            default_factory=partial(GroupNorm2d.Config, elementwise_affine=True),
+        )
+        """Normalization before the second convolution."""
+
+        conv2: Makeable[TensorModule] = field(
+            default_factory=partial(Conv2d.Config, bias=True),
+        )
+        """Keeps the width."""
+
+        projection: Makeable[TensorModule] = field(
+            default_factory=partial(Conv2d.Config, kernel_size=1, bias=True),
+        )
+        """Shortcut projection; built only when the width changes."""
+
+        activation: TensorFn = silu
+        """Nonlinearity after each normalization."""
+
+        @override
+        def finalize(self) -> Self:
+            if self.channels_in == -1:
+                self.channels_in = self.channels_out
+            if self.channels_out == -1:
+                self.channels_out = self.channels_in
+            for child, before, after in (
+                (self.norm1, self.channels_in, self.channels_in),
+                (self.conv1, self.channels_in, self.channels_out),
+                (self.norm2, self.channels_out, self.channels_out),
+                (self.conv2, self.channels_out, self.channels_out),
+                (self.projection, self.channels_in, self.channels_out),
+            ):
+                propagate_attr(child, "channels_in", before, protocol=ChannelsIn)
+                propagate_attr(child, "channels_out", after, protocol=ChannelsOut)
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.norm1 = config.norm1.make()
+        self.conv1 = config.conv1.make()
+        self.norm2 = config.norm2.make()
+        self.conv2 = config.conv2.make()
+        self.projection = (
+            None
+            if config.channels_in == config.channels_out
+            else config.projection.make()
+        )
+        self.activation = config.activation
+
+    def reset_parameters(self) -> None:
+        """Initialize every parameter in place."""
+        for module in (self.norm1, self.conv1, self.norm2, self.conv2, self.projection):
+            if module is not None:
+                module.reset_parameters()
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        """Map ``[N, channels_in, ...]`` to ``[N, channels_out, ...]``."""
+        hidden = self.conv1(self.activation(self.norm1(x)))
+        hidden = self.conv2(self.activation(self.norm2(hidden)))
+        return (x if self.projection is None else self.projection(x)) + hidden
 
 
 class ResNetStage(nn.Sequential):

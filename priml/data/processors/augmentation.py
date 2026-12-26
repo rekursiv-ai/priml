@@ -553,7 +553,7 @@ class MixupCutmix:
                     self.label_smoothing,
                 )
                 labels_b = _one_hot_with_smoothing(
-                    labels[rand_index],
+                    labels[rand_index.to(labels.device)],
                     self.num_classes,
                     self.label_smoothing,
                 )
@@ -574,7 +574,7 @@ class MixupCutmix:
                     self.label_smoothing,
                 )
                 labels_b = _one_hot_with_smoothing(
-                    labels[rand_index],
+                    labels[rand_index.to(labels.device)],
                     self.num_classes,
                     self.label_smoothing,
                 )

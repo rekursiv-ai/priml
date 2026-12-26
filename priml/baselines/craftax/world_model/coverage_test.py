@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import cast
 
 import dataclasses
+import itertools
 import json
 
 from treekle import from_plain, json_loads
@@ -29,6 +30,7 @@ from priml.baselines.craftax.world_model.coverage import (
 )
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, EpisodeReader
 from priml.baselines.craftax.world_model.index_test import inline_pools
+from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
@@ -236,6 +238,92 @@ def test_signature_reads_the_cell_the_player_faces(direction: int) -> None:
         assert changed == (slot == _BESIDE[direction]), slot
 
 
+@pytest.mark.parametrize("largest", [1, 255], ids=["smallest", "largest"])
+def test_every_combination_of_components_has_a_signature_of_its_own(
+    largest: int,
+) -> None:
+    sizes = [field.size for field in craftax_schema().cell_fields]
+    most = torch.tensor([8, 42, 235, 1, 1, *(size - 1 for size in sizes)])
+    toggles = torch.cartesian_prod(*[torch.arange(2)] * len(most))
+    values = toggles * most.clamp(max=largest)
+    floor, action, reward, done, mob, *faced = values.T
+    episode = _episode(len(values))
+    episode.aux[:, FLOOR_AUX] = floor
+    episode.actions[:] = action
+    episode.reward[:] = reward - 1
+    episode.done[:] = done.bool()
+    episode.cells[:, 60, 3] = mob
+    episode.cells[:, 48] = torch.stack(faced, dim=1)
+    signatures = transition_signatures(episode)
+    assert len(signatures.unique(dim=0)) == len(values)
+    assert torch.equal(signatures[:, 0] >> 53, floor)
+
+
+def test_a_signature_tells_the_mob_class_on_each_side_of_the_player() -> None:
+    classes = torch.cartesian_prod(*[torch.arange(4)] * 4)
+    episode = _episode(len(classes))
+    for side, slot in enumerate(_BESIDE):
+        for mob, channel in ((1, 3), (2, 4), (3, 5)):
+            episode.cells[:, slot, channel] = classes[:, side] == mob
+    assert len(transition_signatures(episode).unique(dim=0)) == len(classes)
+
+
+@pytest.mark.parametrize(("first", "second"), [(3, 4), (3, 5), (4, 5)])
+def test_a_signature_names_the_first_of_two_mob_classes_in_a_cell(
+    first: int,
+    second: int,
+) -> None:
+    episode = _episode(2)
+    episode.cells[:, 50, first] = 1
+    episode.cells[0, 50, second] = 1
+    alone, both = transition_signatures(episode)
+    assert torch.equal(alone, both)
+
+
+@pytest.mark.parametrize("change", [1, 4])
+def test_a_signature_tells_which_way_each_inventory_field_moved(change: int) -> None:
+    seen: list[torch.Tensor] = []
+    for moves in itertools.product((-1, 0, 1), repeat=3):
+        episode = _episode(3)
+        episode.aux[0, :3] = 9
+        episode.aux[1:, :3] = 5
+        episode.aux[2, :3] += change * torch.tensor(moves)
+        seen.append(transition_signatures(episode)[1])
+    assert len(torch.stack(seen).unique(dim=0)) == 3**3
+
+
+def test_each_decision_reads_the_cell_it_faces() -> None:
+    episode = _episode(4)
+    episode.aux[:, 31:35] = torch.eye(4)
+    episode.aux[:, 35] = 2
+    episode.cells[:, _BESIDE, 0] = torch.tensor([1, 2, 3, 4]).byte()
+    assert len(transition_signatures(episode).unique(dim=0)) == 4
+
+
+def test_a_shards_counters_equal_counting_every_decision_by_hand() -> None:
+    episode = _varied(40, seed=8)
+    generator = torch.Generator().manual_seed(8)
+    episode.cells[..., 3:] = torch.randint(0, 9, (40, 99, 5), generator=generator)
+    coverage = count_shard([episode])
+    floors = episode.aux[:, FLOOR_AUX].long()
+    for floor in range(9):
+        here = floors == floor
+        assert coverage.decisions[floor] == here.sum()
+        for channel in range(8):
+            values = episode.cells[here][..., channel].flatten().long()
+            expected = values.bincount(minlength=64)
+            assert torch.equal(coverage.cells[floor, channel], expected)
+        for field in range(51):
+            expected = episode.aux[here, field].long().bincount(minlength=261)
+            assert torch.equal(coverage.aux[floor, field], expected)
+    signatures, counts = transition_signatures(episode).unique(
+        dim=0,
+        return_counts=True,
+    )
+    assert torch.equal(coverage.signatures, signatures)
+    assert torch.equal(coverage.signature_counts, counts)
+
+
 def test_last_decision_has_no_inventory_change() -> None:
     episode = _episode(2)
     episode.aux[1, 0] = 1
@@ -377,6 +465,146 @@ def test_report_sufficiency_checks() -> None:
     assert _checks(parts, max_new_rate=1.0)["missing_mass"] is False
 
 
+def test_the_report_passes_a_corpus_that_just_meets_its_default_criteria() -> None:
+    parts = _parts_reaching(
+        train=5_000,
+        val=500,
+        signatures=(100, 1),
+        achievements=(100, 0),
+    )
+    result = report(parts, max_new_rate=1.5, increment_decisions=9)
+    assert result["checks"] == {"reach": True, "values": True, "missing_mass": True}
+    assert result["sufficient"] is True
+    assert result["increment_decisions"] == 9
+    assert result["reach"] == {"train": [5_000] * 9, "val": [500] * 9}
+    assert result["achievements"] == {
+        "counts": [100] + [0] * 66,
+        "rare": [],
+        "never": list(range(1, 67)),
+    }
+    floors = cast(list[dict[str, object]], result["floors"])
+    assert [floor["floor"] for floor in floors] == list(range(9))
+    assert {floor["new_rate"] for floor in floors} == {1.0}
+    assert {floor["unseen_mass"] for floor in floors} == {1 / 101}
+
+
+@pytest.mark.parametrize(
+    ("train", "val", "signatures", "achievements", "failed"),
+    [
+        (4_999, 500, (100, 1), (), "reach"),
+        (5_000, 499, (100, 1), (), "reach"),
+        (5_000, 500, (100, 1), (99,), "values"),
+        (5_000, 500, (100, 1), (1,), "values"),
+        (5_000, 500, (99, 1), (), "missing_mass"),
+    ],
+    ids=[
+        "training-reach",
+        "validation-reach",
+        "achievement",
+        "achievement-once",
+        "unseen-mass",
+    ],
+)
+def test_the_report_fails_a_corpus_just_short_of_a_default_criterion(
+    train: int,
+    val: int,
+    signatures: Sequence[int],
+    achievements: Sequence[int],
+    failed: str,
+) -> None:
+    parts = _parts_reaching(
+        train=train,
+        val=val,
+        signatures=signatures,
+        achievements=achievements,
+    )
+    result = report(parts, max_new_rate=1.5, increment_decisions=9)
+    checks = cast(dict[str, bool], result["checks"])
+    assert {name for name, passed in checks.items() if not passed} == {failed}
+    assert result["sufficient"] is False
+
+
+def test_the_first_floor_alone_can_fail_the_report() -> None:
+    old, new = _parts_reaching(train=5_000, val=500, signatures=(100, 1))
+    cells = old.cells.clone()
+    cells[0, 0, 5] = 1
+    surface = old.signatures[:, 0] == 0
+    unseen = old.signature_counts.clone()
+    unseen[surface] = 1
+    for part, failed in (
+        (dataclasses.replace(old, cells=cells), "values"),
+        (dataclasses.replace(old, signature_counts=unseen), "missing_mass"),
+    ):
+        result = report([part, new], max_new_rate=1.5, increment_decisions=9)
+        checks = cast(dict[str, bool], result["checks"])
+        assert {name for name, passed in checks.items() if not passed} == {failed}
+
+
+def test_new_signatures_on_the_first_floor_alone_fail_the_report() -> None:
+    old, new = _parts_reaching(train=5_000, val=500, signatures=(100, 1))
+    known = dataclasses.replace(
+        old,
+        signatures=torch.cat([old.signatures, new.signatures[1:]]),
+        signature_counts=torch.cat([old.signature_counts, new.signature_counts[1:]]),
+    )
+    result = report([known, new], max_new_rate=1.0, increment_decisions=9)
+    assert cast(dict[str, bool], result["checks"])["missing_mass"] is False
+
+
+@pytest.mark.parametrize(("known", "passes"), [(999, False), (1_000, True)])
+def test_the_report_needs_new_signatures_below_one_in_a_thousand(
+    known: int,
+    *,
+    passes: bool,
+) -> None:
+    old, new = _parts_reaching(train=5_000, val=500, signatures=(200, 1))
+    increment = dataclasses.replace(
+        new,
+        decisions=torch.full((9,), known + 1),
+        signatures=torch.cat([old.signatures, new.signatures]),
+        signature_counts=torch.tensor([known] * 9 + [1] * 9),
+    )
+    result = report([old, increment], increment_decisions=9)
+    assert cast(dict[str, bool], result["checks"])["missing_mass"] is passes
+
+
+def test_the_report_measures_its_last_hundred_million_decisions_by_default() -> None:
+    parts = _parts_reaching(train=5_000, val=500, signatures=(100, 1))
+    result = report(parts)
+    assert result["increment_decisions"] == 100_000_000
+    floors = cast(list[dict[str, object]], result["floors"])
+    assert {floor["new_rate"] for floor in floors} == {None}
+    assert cast(dict[str, bool], result["checks"])["missing_mass"] is False
+
+
+def test_an_unvisited_floor_has_no_mass_and_lists_no_values() -> None:
+    old = [_signature_episode([1, 1]), _signature_episode([1], floor=1)]
+    new = [_signature_episode([1, 2]), _signature_episode([1], floor=1)]
+    parts = [count_shard(old), count_shard(new)]
+    result = _loose(parts)
+    assert [_floor(result, floor)["new_rate"] for floor in range(2)] == [0.5, 0.0]
+    empty = _floor(result, 8)
+    assert empty == {
+        "floor": 8,
+        "transitions": 0,
+        "signatures": 0,
+        "singletons": 0,
+        "unseen_mass": None,
+        "new_rate": 0.0,
+        "rare": {},
+        "never": {},
+    }
+    assert _checks(parts)["missing_mass"] is True
+
+
+def test_a_shard_without_training_episodes_counts_only_reach() -> None:
+    coverage = count_shard([_episode(2, split=1, floors=[0, 3])])
+    assert coverage.reach[1].tolist() == [1, 0, 0, 1, 0, 0, 0, 0, 0]
+    assert coverage.signatures.shape == (0, 2)
+    counters = coverage.decisions, coverage.cells, coverage.aux, coverage.achievements
+    assert not any(counter.any() for counter in counters)
+
+
 def test_load_coverage_builds_once_then_reads_the_cache(tmp_path: Path) -> None:
     shards = tmp_path / "w0"
     shards.mkdir()
@@ -487,6 +715,42 @@ def test_coverage_in_a_process_pool_equals_counting_the_whole_shard(
     )
     assert [workers for workers, _, _ in built] == [2]
     _assert_same(pooled, count_shard(episodes))
+
+
+def _parts_reaching(
+    *,
+    train: int,
+    val: int,
+    signatures: Sequence[int],
+    achievements: Sequence[int] = (),
+) -> list[Coverage]:
+    """Return an old and a new shard that visited every floor, nothing on it rare."""
+    empty = count_shard([])
+    unlocked = empty.achievements.clone()
+    unlocked[: len(achievements)] = torch.tensor(achievements, dtype=torch.int64)
+    words = torch.tensor(
+        [(floor << 53, s) for floor in range(9) for s in range(len(signatures))],
+    )
+    counts = torch.tensor(list(signatures) * 9)
+    fresh = words[:, 1] == len(signatures) - 1
+    return [
+        dataclasses.replace(
+            empty,
+            decisions=torch.full((9,), sum(signatures[:-1])),
+            cells=torch.full_like(empty.cells, 100),
+            aux=torch.full_like(empty.aux, 100),
+            achievements=unlocked,
+            reach=torch.tensor([[train] * 9, [val] * 9]),
+            signatures=words[~fresh],
+            signature_counts=counts[~fresh],
+        ),
+        dataclasses.replace(
+            empty,
+            decisions=torch.full((9,), 1),
+            signatures=words[fresh],
+            signature_counts=counts[fresh],
+        ),
+    ]
 
 
 if __name__ == "__main__":

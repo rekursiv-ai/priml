@@ -700,6 +700,23 @@ def test_bfb_rejects_non_cpu_module_on_replay(
     assert str(error.value) == "The BFB harness is CPU-only."
 
 
+def test_a_golden_never_reads_a_gpus_generator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading one opens a CUDA context, which the test process cannot close."""
+    read = Mock()
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", read)
+    rewrite_golden(
+        golden_dir=tmp_path,
+        golden_name="linear_min",
+        build_module=_build_min_linear,
+        build_input=_build_min_input,
+    )
+    read.assert_not_called()
+
+
 def test_explicit_regeneration_of_an_existing_golden_returns_normally(
     tmp_path: Path,
 ) -> None:
@@ -964,7 +981,7 @@ def test_bfb_detects_state_dict_key_drift(tmp_path: Path) -> None:
             super().__init__(4, 3, bias=True)
             self.scale = nn.Parameter(torch.ones(1))
 
-    with pytest.raises((AssertionError, RuntimeError)):
+    with pytest.raises(AssertionError, match="scale"):
         assert_bfb_against_golden(
             golden_dir=tmp_path,
             golden_name="linear_min",

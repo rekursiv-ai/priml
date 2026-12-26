@@ -22,6 +22,7 @@ import pytest
 
 from priml.baselines.clrs.scripts import prepare_data
 from priml.baselines.clrs.specs import CLRS_30_ALGS
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 SPLIT: Final = "clrs_dataset/bfs_test/1.0.0"
@@ -195,6 +196,10 @@ def test_help_shows_the_docstring_without_its_shell_lines(
     assert "  prepare_data.py --directory /data/root/datasets/clrs" in printed
     assert "exec uv" not in printed
     assert "--frozen" not in printed
+
+
+def test_help_works_without_a_docstring(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert_help_without_docstring(monkeypatch, prepare_data, prepare_data.main)
 
 
 @pytest.mark.parametrize(

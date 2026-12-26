@@ -12,6 +12,7 @@ from priml.baselines.craftax.scripts import mint_goldens
 def test_the_transcription_draws_pufferlibs_first_draws_from_73() -> None:
     expected = mint_goldens.SEED_73_DRAWS
     draws = mint_goldens.glibc_rand_r(np.array([73], np.uint32), len(expected))
+    assert draws.dtype == np.int32
     assert draws.tolist() == [list(expected)]
 
 

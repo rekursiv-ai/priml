@@ -21,6 +21,7 @@ from priml.cost import cost
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -47,6 +48,15 @@ def test_row_column_positions_give_each_cell_its_row_then_its_offset_column() ->
     index = row_column_positions()
     assert index.shape == (81, 2)
     assert index[[0, 9, 17, 80]].tolist() == [[0, 9], [1, 9], [1, 17], [8, 17]]
+
+
+@pytest.mark.parametrize("builder", [cell_positions, row_column_positions])
+def test_positions_are_built_on_the_host_whatever_the_default_device(
+    builder: Callable[[], torch.Tensor],
+) -> None:
+    """The table is sized from their largest entry, which ``meta`` cannot read."""
+    with torch.device("meta"):
+        assert builder().device.type == "cpu"
 
 
 def test_group_mask_joins_exactly_the_cells_sharing_a_row_column_or_box() -> None:

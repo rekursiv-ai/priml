@@ -342,8 +342,6 @@ class Harness:
         cfg.channels_in = 12
         block = cfg.block = recipe_block()
         assert isinstance(block.ffn, SwiGLU.Config)
-        block.ffn.expansion = 1
-        block.ffn.round_to = 4
         block.ffn.channels_hidden = 4
         return cfg
 

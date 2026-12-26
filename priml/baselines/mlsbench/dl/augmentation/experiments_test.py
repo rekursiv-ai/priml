@@ -11,10 +11,17 @@ from typing import TYPE_CHECKING, Final, cast
 
 import inspect
 
+from configgle import PartialConfig
+
 import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.augmentation import experiments
+from priml.baselines.mlsbench.dl.augmentation.augment import (
+    cutout_normalize,
+    randaugment_normalize,
+    trivialaugment_normalize,
+)
 from priml.baselines.mlsbench.dl.augmentation.experiments import (
     exp000,
     exp001,
@@ -65,21 +72,14 @@ ALL_EXPERIMENTS: Final[list[ExperimentFactory[VisionTrainLoop]]] = [
     exp011,
 ]
 
-AUGMENT_DELTAS: Final = {
-    "cutout": {
-        "dataset.augment.func",
-        "dataset.augment.holes",
-        "dataset.augment.length",
-    },
-    "randaugment": {
-        "dataset.augment.func",
-        "dataset.augment.num_ops",
-        "dataset.augment.magnitude",
-        "dataset.augment.num_magnitude_bins",
-    },
-    "trivialaugment": {"dataset.augment.func", "dataset.augment.num_magnitude_bins"},
-}
-"""What each baseline's fork changes on top of its setting's experiment."""
+CUTOUT: Final = PartialConfig(cutout_normalize, holes=1, length=16)
+RANDAUGMENT: Final = PartialConfig(
+    randaugment_normalize,
+    num_ops=2,
+    magnitude=9,
+    num_magnitude_bins=31,
+)
+TRIVIALAUGMENT: Final = PartialConfig(trivialaugment_normalize, num_magnitude_bins=31)
 
 
 def test_exp000_is_the_vision_recipe_under_this_tasks_name() -> None:
@@ -87,26 +87,29 @@ def test_exp000_is_the_vision_recipe_under_this_tasks_name() -> None:
 
 
 @pytest.mark.parametrize(
-    ("parent", "factory", "changed"),
+    ("parent", "factory", "augment"),
     [
-        (exp000, exp001, AUGMENT_DELTAS["cutout"]),
-        (exp000, exp002, AUGMENT_DELTAS["randaugment"]),
-        (exp000, exp003, AUGMENT_DELTAS["trivialaugment"]),
-        (exp004, exp005, AUGMENT_DELTAS["cutout"]),
-        (exp004, exp006, AUGMENT_DELTAS["randaugment"]),
-        (exp004, exp007, AUGMENT_DELTAS["trivialaugment"]),
-        (exp008, exp009, AUGMENT_DELTAS["cutout"]),
-        (exp008, exp010, AUGMENT_DELTAS["randaugment"]),
-        (exp008, exp011, AUGMENT_DELTAS["trivialaugment"]),
+        (exp000, exp001, CUTOUT),
+        (exp000, exp002, RANDAUGMENT),
+        (exp000, exp003, TRIVIALAUGMENT),
+        (exp004, exp005, CUTOUT),
+        (exp004, exp006, RANDAUGMENT),
+        (exp004, exp007, TRIVIALAUGMENT),
+        (exp008, exp009, CUTOUT),
+        (exp008, exp010, RANDAUGMENT),
+        (exp008, exp011, TRIVIALAUGMENT),
     ],
     ids=[f"exp{n:03d}" for n in (1, 2, 3, 5, 6, 7, 9, 10, 11)],
 )
 def test_a_fork_changes_only_the_augmentation(
     parent: ExperimentFactory[VisionTrainLoop],
     factory: ExperimentFactory[VisionTrainLoop],
-    changed: set[str],
+    augment: PartialConfig[torch.Tensor],
 ) -> None:
-    assert changed_fields(parent(), factory()) == {"experiment_name", *changed}
+    fork = factory()
+    assert fork.dataset.augment == augment
+    fork.dataset.augment = parent().dataset.augment
+    assert changed_fields(parent(), fork) == {"experiment_name"}
 
 
 @pytest.mark.parametrize(

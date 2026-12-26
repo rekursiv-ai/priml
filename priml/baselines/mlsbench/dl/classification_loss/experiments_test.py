@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final
 
 import inspect
 
+from configgle import PartialConfig
+
 import pytest
 
 from priml.baselines.mlsbench.dl.classification_loss import experiments
@@ -27,6 +29,11 @@ from priml.baselines.mlsbench.dl.classification_loss.experiments import (
     exp009,
     exp010,
     exp011,
+)
+from priml.baselines.mlsbench.dl.classification_loss.losses import (
+    focal,
+    label_smoothing,
+    poly,
 )
 from priml.baselines.mlsbench.dl.vision import (
     experiments as vision_experiments,
@@ -45,6 +52,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
+    from priml.loss.custom_types import LossOutput
     from priml.testing.experiments import ExperimentFactory
 
 ALL_EXPERIMENTS: Final[list[ExperimentFactory[VisionTrainLoop]]] = [
@@ -69,12 +77,12 @@ FORKS: Final[dict[str, tuple[ExperimentFactory[VisionTrainLoop], ...]]] = {
 }
 """Each parent's direct forks, so every first line names its parent."""
 
-LOSS_DELTAS: Final = [
-    {"step.loss.func", "step.loss.smoothing"},
-    {"step.loss.func", "step.loss.gamma"},
-    {"step.loss.func", "step.loss.epsilon"},
+LOSSES: Final[list[PartialConfig[LossOutput]]] = [
+    PartialConfig(label_smoothing, smoothing=0.1),
+    PartialConfig(focal, gamma=2.0),
+    PartialConfig(poly, epsilon=2.0),
 ]
-"""The fields the label-smoothing, focal and PolyLoss forks change, in that order."""
+"""The losses of each parent's baseline forks, in order."""
 
 
 def test_exp000_is_the_vision_recipe() -> None:
@@ -101,24 +109,27 @@ def test_experiment_trains_at_minimum_size(
 
 
 @pytest.mark.parametrize(
-    ("parent", "factory", "changed"),
+    ("parent", "factory", "loss"),
     [
-        (parent, factory, changed)
+        (parent, factory, loss)
         for parent, forks in (
             (exp000, (exp001, exp002, exp003)),
             (exp004, (exp005, exp006, exp007)),
             (exp008, (exp009, exp010, exp011)),
         )
-        for factory, changed in zip(forks, LOSS_DELTAS, strict=True)
+        for factory, loss in zip(forks, LOSSES, strict=True)
     ],
     ids=[f"exp{n:03d}" for n in (1, 2, 3, 5, 6, 7, 9, 10, 11)],
 )
 def test_a_fork_changes_only_the_loss(
     parent: ExperimentFactory[VisionTrainLoop],
     factory: ExperimentFactory[VisionTrainLoop],
-    changed: set[str],
+    loss: PartialConfig[LossOutput],
 ) -> None:
-    assert changed_fields(parent(), factory()) == {"experiment_name", *changed}
+    fork = factory()
+    assert fork.step.loss == loss
+    fork.step.loss = parent().step.loss
+    assert changed_fields(parent(), fork) == {"experiment_name"}
 
 
 @pytest.mark.parametrize(

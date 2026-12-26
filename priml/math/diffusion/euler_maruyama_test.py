@@ -191,6 +191,20 @@ def test_integration_uses_two_stream_noise_then_a_deterministic_final_step(
     assert times == [1.0, 0.5]
 
 
+def test_one_step_integrates_deterministically_from_one_to_zero() -> None:
+    grid = euler_maruyama_grid(1)
+    assert grid.tolist() == [1.0, 0.0]
+    media, cls = torch.ones(2, 3), torch.full((2, 4), 2.0)
+    latent, token = integrate_two_streams(
+        media,
+        cls,
+        grid,
+        lambda latent, token, time: (3 * latent * time, token * time),
+    )
+    assert torch.equal(latent, -2 * media.double())
+    assert torch.equal(token, torch.zeros(2, 4, dtype=torch.float64))
+
+
 @pytest.mark.parametrize("num_steps", [0, -1])
 def test_grid_requires_an_integration_step(num_steps: int) -> None:
     with pytest.raises(ValueError, match="num_steps"):

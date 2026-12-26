@@ -94,6 +94,7 @@ def test_alloc_follows_each_attention_s_parameters_unless_told() -> None:
             device=device,
         ).values()
         assert isinstance(cache, PagedKVCache)
+        assert cache.v.device == cache.k.device
         return cache.k
 
     assert (pool().device.type, pool().dtype) == ("meta", torch.float64)

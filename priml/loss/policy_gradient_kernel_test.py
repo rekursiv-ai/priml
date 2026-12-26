@@ -256,6 +256,19 @@ def test_the_launches_hand_each_kernel_its_buffers_sizes_and_options() -> None:
         assert kwargs == keywords | options
 
 
+def test_a_65th_row_takes_a_second_advantage_program() -> None:
+    policy_gradient_kernel._launch_advantage(
+        [torch.empty(65, WIDTH) for _ in range(3)],
+        [torch.empty(65, WIDTH) for _ in range(2)],
+        rule=_RecordedPPO,
+        discount=0.75,
+        trace_decay=0.5,
+    )
+    kernel = _recorded_kernels().advantage
+    assert isinstance(kernel, RecordingKernel)
+    assert kernel.grids[-1] == (2,)
+
+
 def test_the_kernels_match_the_torch_reference_under_the_triton_interpreter() -> None:
     """Triton's CPU interpreter runs each launch's kernel body on host tensors.
 

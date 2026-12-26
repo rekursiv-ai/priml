@@ -405,7 +405,8 @@ class Qwen3(Transformer):
               shards, OR a HuggingFace repo id (downloaded via
               ``priml.hub``).
           device: Target device (default: CPU).
-          dtype: Override the dtype recorded in ``config.json``.
+          dtype: Override the dtype recorded in ``config.json``; bfloat16 when
+              it records none.
 
         Returns:
           model: Qwen3 instance with loaded weights on target device.
@@ -422,10 +423,7 @@ class Qwen3(Transformer):
             head.elements = head.elements[:1]
             head.channels_out = config.channels_in
         model = cls.from_checkpoint(config, hf_sd)
-        model = model.to(
-            dtype=dtype
-            or hub.resolve_hf_dtype(str(hf_config.get("torch_dtype", "bfloat16"))),
-        )
+        model = model.to(dtype=dtype or hub.hf_config_dtype(hf_config))
         if device is not None:
             model = model.to(device=device)
         return model

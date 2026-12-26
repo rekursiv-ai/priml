@@ -406,6 +406,24 @@ def test_staged_member_is_verified_and_published_without_refetching(
 
 
 @pytest.mark.usefixtures("_isolated_cli_authentication")
+def test_a_published_member_replaces_a_fetch_that_would_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _tiny_acquisition(tmp_path, monkeypatch)
+    raw = BytesIO()
+    with ZipFile(raw, "w") as writer:
+        writer.writestr("train_images/train/series/a.dcm", b"pixel-a")
+    corrupt = raw.getvalue().replace(b"pixel-a", b"corrupt")
+    monkeypatch.setattr(httpx, "stream", _ArchiveStream(raw=corrupt).stream)
+    published = config.input_dir / "train_images/train/series/a.dcm"
+    published.parent.mkdir(parents=True)
+    published.write_bytes(b"pixel-a")
+    config.make().run()
+    assert published.read_bytes() == b"pixel-a"
+
+
+@pytest.mark.usefixtures("_isolated_cli_authentication")
 def test_acquisition_writes_the_exact_receipt_and_series_manifest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -587,6 +605,14 @@ def test_acquisition_bounds_concurrency(workers: int) -> None:
         config.make()
 
 
+@pytest.mark.parametrize("workers", [1, 8])
+def test_acquisition_accepts_its_fewest_and_most_workers(workers: int) -> None:
+    config = acquisition.acquire()
+    config.workers = workers
+    assert config.make().config.workers == workers
+
+
+@pytest.mark.usefixtures("_isolated_cli_authentication")
 @pytest.mark.parametrize(
     "name",
     ["acquisition.json", "selected-files.csv", "files.csv", "series.csv"],

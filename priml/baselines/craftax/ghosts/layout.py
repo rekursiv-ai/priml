@@ -636,43 +636,38 @@ def read_sleep(data: bytes, *, stride: int) -> list[Sleeps]:
     changes, offset = read_table(data, offset=offset, columns=SLEEP_CHANGE_COLUMNS)
     runs, offset = read_table(data, offset=offset, columns=SLEEP_RUN_COLUMNS)
     held = (sleeps[:, 1] - 1) // stride
+    blob = runs[:, 0].astype(np.uint8).tobytes()
+    starts = np.concatenate([samples[:, 0], np.array([len(blob)], np.int64)])
     if (
         offset != len(data)
         or int(np.sum(counts)) != len(sleeps)
+        or np.any(held < 0)
         or int(np.sum(held)) != len(samples)
         or int(np.sum(samples[:, 1])) != len(changes)
+        or starts.item(0) != 0
+        or np.any(np.diff(starts) <= 0)
     ):
         raise ValueError("A sleep file's tables do not add up.")
-    blob = runs[:, 0].astype(np.uint8).tobytes()
     out: list[Sleeps] = []
     first_sleep, first_sample, first_change = 0, 0, 0
     for i in range(len(counts)):
         count = counts.item(i, 0)
         rows = sleeps[first_sleep : first_sleep + count]
         n = int(np.sum(held[first_sleep : first_sleep + count]))
-        mine = samples[first_sample : first_sample + n]
-        c = int(np.sum(mine[:, 1]))
-        start = mine.item(0, 0) if n else 0
-        stop = (
-            samples.item(first_sample + n, 0)
-            if first_sample + n < len(samples)
-            else len(blob)
-        )
-        if not n:
-            start = stop = 0
+        changed = samples[first_sample : first_sample + n, 1]
+        c = int(np.sum(changed))
+        mine = starts[first_sample : first_sample + n + 1]
         out.append(
             Sleeps(
                 sleeps=rows,
-                samples=np.append(mine[:, 0], stop) - start,
-                creatures=blob[start:stop],
+                samples=mine - mine.item(0),
+                creatures=blob[mine.item(0) : mine.item(-1)],
                 changes=np.column_stack(
                     [
-                        np.repeat(np.arange(n), mine[:, 1]),
+                        np.repeat(np.arange(n), changed),
                         changes[first_change : first_change + c],
                     ],
-                ).astype(np.int64)
-                if c
-                else np.zeros((0, 6), np.int64),
+                ),
             ),
         )
         first_sleep += count

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from priml.metrics.roc_auc import MacroRocAuc
+from priml.testing.devices import fake_accelerator
 
 
 def test_macro_auc_matches_official_reduction_with_tied_predictions() -> None:
@@ -89,6 +90,16 @@ def test_macro_auc_owns_batches_after_model_buffers_are_reused() -> None:
     predictions.zero_()
 
     assert metric.compute() == {"macro_auc": (1.0 + 1.0 + 0.0) / 3}
+
+
+def test_macro_auc_holds_accelerator_batches_on_the_host() -> None:
+    metric = MacroRocAuc.Config().make()
+    with fake_accelerator("MacroRocAuc.update") as device:
+        batch = torch.zeros(2, 3, device=device)
+        metric.update(batch, label=batch)
+        state = metric.state_dict()
+        held = (*state["labels"], *state["predictions"])
+        assert [tensor.device.type for tensor in held] == ["cpu", "cpu"]
 
 
 def test_macro_auc_preserves_float64_rank_distinctions() -> None:

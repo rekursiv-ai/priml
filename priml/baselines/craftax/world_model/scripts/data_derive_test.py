@@ -30,6 +30,7 @@ from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.data import ReplayStream
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, FLOORS
 from priml.baselines.craftax.world_model.scripts import data_derive
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
@@ -91,7 +92,7 @@ def recorded() -> list[Episode]:
             receipt=dataclasses.replace(
                 parent.receipt,
                 sampling_seed=1,
-                initial_state_hash=int(before.hashes[-1]),
+                initial_state_hash=int(before.hashes[-1]) % (1 << 64),
             ),
             actions=parent.actions[_BRANCH:],
             hashes=torch.cat([before.hashes[-1:], parent.hashes[-1:]]),
@@ -344,19 +345,55 @@ def test_each_branch_of_a_world_is_ranked_by_itself(tmp_path: Path) -> None:
     ]
     fresh = [_episode(4, seed=100 + w, arm=0, split=TRAIN) for w in range(6)]
     write_shard(directory, index=0, episodes=[*fresh, *branches], provenance={})
-    entries = data_derive.derive(
-        [tmp_path / "src"],
-        tmp_path / "out",
-        decisions=48,
-        shares=(1, 0, 0, 0),
-        max_decisions=0,
-        seed=0,
-        shard_decisions=100,
+    orders: list[list[int]] = []
+    for seed in (0, 1):
+        entries = data_derive.derive(
+            [tmp_path / "src"],
+            tmp_path / f"out{seed}",
+            decisions=48,
+            shares=(1, 0, 0, 0),
+            max_decisions=0,
+            seed=seed,
+            shard_decisions=8,
+        )
+        assert [line.decisions for _, line in entries] == [8] * 6
+        episodes = _episodes(entries)[0]
+        drawn = ["branch" in e.summary for e in episodes]
+        assert drawn.count(True) == 6
+        first = drawn.index(True)
+        assert drawn[first : first + 6] != [True] * 6
+        orders.append(
+            [e.receipt.sampling_seed for e in episodes if "branch" in e.summary],
+        )
+    assert orders[0] != orders[1]
+
+
+@pytest.mark.parametrize(
+    ("summary", "message"),
+    [({}, "cannot read None"), ({"floors": [{"reached": 1}] * 8}, "longer")],
+)
+def test_a_cut_episode_needs_a_record_of_every_floor(
+    tmp_path: Path,
+    summary: dict[str, object],
+    message: str,
+) -> None:
+    directory = shard_directory(tmp_path / "src", split=TRAIN, arm=0, worker=0)
+    directory.mkdir(parents=True)
+    whole = dataclasses.replace(
+        _episode(300, seed=1, arm=0, split=TRAIN),
+        summary=summary,
     )
-    drawn = ["branch" in e.summary for e in _episodes(entries)[0]]
-    assert drawn.count(True) == 6
-    first = drawn.index(True)
-    assert drawn[first : first + 6] != [True] * 6
+    write_shard(directory, index=0, episodes=[whole], provenance={})
+    with pytest.raises(ValueError, match=message):
+        data_derive.derive(
+            [tmp_path / "src"],
+            tmp_path / "out",
+            decisions=256,
+            shares=(1, 0, 0, 0),
+            max_decisions=256,
+            seed=0,
+            shard_decisions=1_000,
+        )
 
 
 def test_replay_sources_derive_the_frame_sources_shards(
@@ -525,7 +562,7 @@ def test_a_later_window_is_a_branch_and_an_earlier_one_truncated(
     assert torch.equal(torch.cat([w.actions for w in windows]), source.actions)
     assert torch.equal(torch.cat([w.cells for w in windows]), source.cells)
     floors = from_plain(last.summary["floors"], list[dict[str, object]])
-    assert floors[8]["decisions"] == 1
+    assert [(f["reached"], f["decisions"]) for f in floors] == [(0, 0)] * 8 + [(1, 1)]
     lines = read_manifest(tmp_path / "out" / "train" / "arm0" / "w0")
     assert lines[0].provenance["window_decisions"] == "256"
 
@@ -604,8 +641,55 @@ def test_main_writes_a_corpus_the_loader_reads_with_the_sources_validation(
     )
     stream = config.finalize().make()
     assert int(stream.train_sampler.counts.sum()) >= 30
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=r"corpora/d\.json"):
         data_derive.main()
+
+
+def test_main_derives_as_its_flags_say(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    derived: list[tuple[object, dict[str, object]]] = []
+
+    def derive(sources: object, out: Path, **settings: object) -> list[object]:
+        assert out == tmp_path / "out"
+        derived.append((sources, settings))
+        return []
+
+    monkeypatch.setattr(data_derive, "derive", derive)
+    settings: dict[str, object] = {
+        "decisions": 1,
+        "max_decisions": 2,
+        "seed": 3,
+        "shard_decisions": 4,
+        "validation": Path("held.json"),
+        "window_decisions": 5,
+        "validation_decisions": 6,
+    }
+    argv = ["data_derive.py", "a.json", "b", str(tmp_path / "out"), "--name", "d"]
+    argv += ["--shares", "4,3,2,1"]
+    for name, value in settings.items():
+        argv += [f"--{name.replace('_', '-')}", str(value)]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert data_derive.main() == 0
+    sources = [Path("a.json"), Path("b")]
+    assert derived == [(sources, {**settings, "shares": (4, 3, 2, 1)})]
+
+
+@pytest.mark.parametrize("flag", ["--name=d", "--decisions=9"])
+def test_main_needs_a_name_and_a_size(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["data_derive.py", "src", "out", flag])
+    with pytest.raises(SystemExit):
+        data_derive.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(data_derive.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 # World seeds start at ``base``, so sources built with different bases differ.

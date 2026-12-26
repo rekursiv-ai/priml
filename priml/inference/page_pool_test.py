@@ -104,6 +104,21 @@ def test_sealing_continues_the_hash_chain_from_the_pages_already_sealed() -> Non
     assert again[0][:2] == pages[:2]
 
 
+def test_a_first_seal_ignores_the_tokens_its_pages_held_before() -> None:
+    pool = PagePool(num_pages=4, page_size=2)
+    admitted = pool.admit([5, 6, 7])
+    assert admitted is not None
+    pool.seal(admitted[0], [5, 6, 7], sealed=0, computed=3)
+    pool.release(admitted[0])
+    tokens = [1, 2, 3, 4, 8]
+    taken = pool.admit(tokens)
+    assert taken is not None
+    assert taken[0][-1] == admitted[0][0]
+    pool.seal(taken[0], tokens, sealed=0, computed=5)
+    pool.release(taken[0])
+    assert pool.admit(tokens) == (taken[0], 4)
+
+
 def test_admission_counts_free_cached_pages() -> None:
     """Reusing a free page takes it from the free pages."""
     pool = PagePool(num_pages=4, page_size=2)

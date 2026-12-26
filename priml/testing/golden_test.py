@@ -401,17 +401,18 @@ def test_concurrent_writers_in_one_process_never_share_a_staged_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "g.pt"
-    staged: list[str] = []
+    staged: list[Path] = []
     save = torch.save
 
     def recording(obj: object, f: str | Path) -> None:
-        staged.append(str(f))
+        staged.append(Path(f))
         save(obj, f)
 
     monkeypatch.setattr(torch, "save", recording)
     write_tensors(path, {"a": torch.tensor([1.0])})
     write_tensors(path, {"a": torch.tensor([2.0])})
     assert len(set(staged)) == 2
+    assert {name.parent for name in staged} == {tmp_path}
     assert torch.equal(read_tensors(path)["a"], torch.tensor([2.0]))
     assert [p.name for p in tmp_path.iterdir()] == ["g.pt"]
 
@@ -472,6 +473,8 @@ def test_read_tensors_wraps_a_corrupt_compressed_index(
     )
     path = tmp_path / "foreign.pt"
     torch.save({"index": index}, path)
+    with pytest.raises(TypeError, match="invalid compressed index"):
+        golden.unpack({"index": index})
     with pytest.raises(TypeError, match=r"foreign\.pt is not a tensor golden"):
         read_tensors(path)
 
@@ -537,7 +540,10 @@ def test_stored_detaches_and_copies() -> None:
 
 def test_flatten_record_walks_nested_state_and_skips_named_keys() -> None:
     leaf = torch.ones(2)
-    value = {"a": [leaf, 3, 0.5, None], "b": {"c": True, "initial_lr": 1}}
+    value = {
+        "a": [leaf, 3, 0.5, None, {"initial_lr": 1}],
+        "b": {"c": True, "initial_lr": 1},
+    }
     record = flatten_record(value, prefix="p", skip={"initial_lr"})
     assert list(record) == ["p/a/0", "p/a/1", "p/a/2", "p/b/c"]
     assert record["p/a/0"] is not leaf
@@ -1041,6 +1047,17 @@ def test_max_ulp_counts_steps_across_zero_and_in_float64() -> None:
     assert golden.max_ulp(one, torch.nextafter(one, one + 1)) == 1
     negative = torch.tensor([-0.0, 1.0], dtype=torch.float64)
     assert golden.max_ulp(negative, negative.abs()) == 0
+
+
+def test_max_ulp_of_nothing_is_zero_and_of_one_sided_nan_is_nan() -> None:
+    assert golden.max_ulp(torch.zeros(0), torch.zeros(0)) == 0
+    one, nan = torch.tensor([1.0]), torch.tensor([math.nan])
+    assert golden.max_ulp(one, nan) == golden.max_ulp(nan, one) == "nan"
+
+
+def test_max_ulp_refuses_unequal_lengths() -> None:
+    with pytest.raises(ValueError, match="shorter"):
+        golden.max_ulp(torch.zeros(3), torch.zeros(2))
 
 
 def test_describe_difference_reports_integers_and_booleans_without_ulps() -> None:

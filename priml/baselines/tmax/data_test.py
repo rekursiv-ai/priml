@@ -162,6 +162,10 @@ def test_the_pad_id_uses_the_explicit_setting_without_a_bound_step() -> None:
     assert config.make()._pad_token_id() == 5
 
 
+def test_the_pad_id_is_zero_without_a_step_or_a_setting() -> None:
+    assert _smoke().make()._pad_token_id() == 0
+
+
 def test_bind_step_rejects_a_different_explicit_pad_id() -> None:
     """Reject different padding ids for packing and scoring."""
     config = _smoke()
@@ -251,6 +255,52 @@ def test_pack_update_packs_live_records_like_a_replayed_file(tmp_path: Path) -> 
     replayed = list(data.train_dataloader())
     assert len(replayed) == 1
     assert _batch_records(replayed[0]) == _batch_records(packed)
+
+
+@pytest.mark.parametrize("evaluate", [False, True])
+def test_the_packing_settings_reach_training_and_evaluation(
+    tmp_path: Path,
+    *,
+    evaluate: bool,
+) -> None:
+    """Baseline, pad id, tool mask, and row count are the configured ones."""
+    path = tmp_path / "settings_rollouts_000.jsonl"
+    _write_rollouts(
+        path,
+        [
+            dataclasses.replace(
+                _composed_record(index, float(index)),
+                response_tokens=(10 + index, 5, 20 + index),
+                logprobs=(-0.5, -0.5, -0.5),
+                tool_mask=(1, 1, 0),
+            )
+            for index in range(2)
+        ],
+    )
+    config = TMaxRolloutData.Config()
+    config.working_dir = path
+    config.records_per_update = 2
+    config.num_samples_per_prompt = 2
+    config.advantage_fn = _offset_reward
+    config.pad_token_id = 5
+    config.min_num_batches = 2
+    config.eval_records = 2
+    data = config.make()
+    loader = data.eval_dataloader() if evaluate else data.train_dataloader()
+    [batch] = loader
+    rows = cast(tuple[Mapping[str, Tensor], ...], batch["rows"])
+    assert [row["query_responses"].tolist() for row in rows] == [
+        [1, 10, 20],
+        [1, 11, 21],
+    ]
+    assert [row["advantages"].tolist() for row in rows] == [
+        [0.0, 7.0, 0.0],
+        [0.0, 8.0, 0.0],
+    ]
+
+
+def _offset_reward(rewards: Tensor) -> Tensor:
+    return rewards + 7
 
 
 def test_a_zero_spread_group_is_dropped_and_its_slot_refilled(tmp_path: Path) -> None:
@@ -474,6 +524,53 @@ def test_row_shards_are_padded_to_equal_collective_counts(
     assert [row.query_responses.tolist() for row in sliced[:2]] == [[1, 16], [1, 17]]
     assert not sliced[2].response_mask.any()
     assert not sliced[2].advantages.any()
+    assert sliced[2].num_actions == 0
+
+
+def test_a_rank_holding_one_row_pads_with_that_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(data_module, "data_parallel_shape", lambda: (2, 3))
+    sliced = _smoke().make()._shard_rows(_packed_rows(4))
+    assert [row.query_responses.tolist() for row in sliced] == [[1, 13], [1, 13]]
+    assert not sliced[1].response_mask.any()
+
+
+def test_segment_padding_extends_every_per_token_field() -> None:
+    [row] = pack_rollouts(
+        [dataclasses.replace(_composed_record(0, 1.0), prompt_tokens=(4, 9))],
+        advantages=torch.ones(1),
+        pack_length=10,
+        pad_token_id=0,
+    )
+    padded = data_module._pad_scoring_segments(row, 3)
+    assert padded.query_responses.tolist() == [4, 9, 100, 4, 4, 4, 4]
+    assert padded.attention_mask.tolist() == [1, 1, 1, 2, 2, 3, 3]
+    assert padded.position_ids.tolist() == [0, 1, 2, 0, 1, 0, 1]
+    assert padded.response_mask.tolist() == [0, 0, 1, 0, 0, 0, 0]
+    assert padded.prompt_mask.tolist() == [1, 1, 0, 1, 1, 1, 1]
+    assert padded.rollout_sample_ids.tolist() == [0, 0, 0, -1, -1, -1, -1]
+    assert padded.model_steps.tolist() == [1, 1, 1, -1, -1, -1, -1]
+    assert padded.vllm_logprobs.isnan().tolist() == [True, True, False] + [True] * 4
+    assert padded.advantages.tolist() == [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    assert padded.dones.tolist() == [0, 0, 1, 0, 0, 0, 0]
+    assert padded.packed_seq_lens == (3, 2, 2)
+    assert padded.original_responses == ((100,), (), ())
+
+
+def test_a_batch_row_carries_the_native_field_names() -> None:
+    [row] = _packed_rows(1)
+    assert _row_mapping(row) == {
+        "query_responses": row.query_responses,
+        "attention_mask": row.attention_mask,
+        "position_ids": row.position_ids,
+        "response_mask": row.response_mask,
+        "prompt_mask": row.prompt_mask,
+        "rollout_sample_ids": row.rollout_sample_ids,
+        "model_steps": row.model_steps,
+        "vllm_logprobs": row.vllm_logprobs,
+        "advantages": row.advantages,
+    }
 
 
 def test_shards_make_the_same_number_of_segment_forwards(
@@ -677,6 +774,38 @@ def test_a_single_rank_mesh_collapses_to_one_world(
     assert data_module.data_parallel_shape() == (0, 1)
 
 
+@pytest.mark.parametrize(
+    "mesh",
+    [
+        None,
+        SimpleNamespace(mesh_dim_names=None),
+        SimpleNamespace(mesh_dim_names=("tp",)),
+    ],
+    ids=["no-mesh", "unnamed", "no-dp"],
+)
+def test_a_mesh_without_a_dp_dimension_is_one_world(
+    monkeypatch: pytest.MonkeyPatch,
+    mesh: object,
+) -> None:
+    monkeypatch.setattr(data_module, "global_device_mesh", lambda: mesh)
+    assert data_module.data_parallel_shape() == (0, 1)
+
+
+def test_a_shard_that_appears_mid_run_waits_for_a_restart(tmp_path: Path) -> None:
+    """Every rank must pack the same records, so the directory is read once."""
+    config = _smoke()
+    config.working_dir = tmp_path
+    config.pack_length = 1
+    records = [_composed_record(index, float(index % 2)) for index in range(4)]
+    _write_rollouts(tmp_path / "run_rollouts_000.jsonl", records[:2])
+    data = config.make()
+    loader = data.train_dataloader()
+    assert [_batch_records(batch) for batch in loader] == [[100, 101]]
+    _write_rollouts(tmp_path / "run_rollouts_001.jsonl", records[2:])
+    assert [_batch_records(batch) for batch in loader] == [[100, 101]]
+    assert len(list(config.make().train_dataloader())) == 2
+
+
 def test_a_directory_of_shards_is_globbed(tmp_path: Path) -> None:
     """Read every matching rollout shard from a configured directory."""
     shard = tmp_path / "smoke_rollouts_000.jsonl"
@@ -729,15 +858,48 @@ def test_a_tool_mask_sidecar_supplies_the_omitted_masks(
     assert cast(tuple[Mapping[str, object], ...], batch["rows"])
 
 
+def test_a_tool_mask_sidecar_never_overrides_a_recorded_mask(tmp_path: Path) -> None:
+    path = tmp_path / "masked_rollouts_000.jsonl"
+    _write_rollouts(
+        path,
+        [
+            _composed_record(0, 0.0),
+            dataclasses.replace(_composed_record(1, 1.0), tool_mask=None),
+        ],
+    )
+    sidecar = tmp_path / "masks.jsonl"
+    sidecar.write_text(
+        "".join(
+            json.dumps({"step": 1, "sample_idx": index, "tool_mask": [0]}) + "\n"
+            for index in range(2)
+        ),
+        encoding="utf-8",
+    )
+    config = _smoke()
+    config.working_dir = path
+    config.tool_mask_path = sidecar
+    assert [record.tool_mask for record in config.make()._records()] == [(1,), (0,)]
+
+
 def test_state_round_trips_the_cursor_and_timer() -> None:
     """Restore the consumed-record position and step timer on resume."""
     data = _smoke().make()
     data._position = 1
+    with data.timer_epoch:
+        pass
     state = data.state_dict()
     restored = _smoke().make()
     restored.load_state_dict(state)
     assert restored._position == 1
+    assert restored.timer_epoch.global_count == 1
     assert restored.timer_epoch.state_dict() == data.timer_epoch.state_dict()
+
+
+def test_a_checkpoint_without_a_cursor_starts_at_the_first_record() -> None:
+    data = _smoke().make()
+    data._position = 1
+    data.load_state_dict({})
+    assert data._position == 0
 
 
 def test_a_degenerate_record_is_refused_rather_than_packing_to_nothing(
@@ -814,6 +976,18 @@ def test_a_tool_mask_sidecar_strictly_parses_integers(
         _read_masks(path)
 
 
+@pytest.mark.parametrize("field", ["step", "sample_idx"])
+def test_a_malformed_mask_key_names_its_line_and_field(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    path = tmp_path / "masks.jsonl"
+    record: dict[str, object] = {"step": 1, "sample_idx": 2, "tool_mask": [1]}
+    path.write_text(json.dumps(record | {field: "x"}), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"masks\.jsonl:1: {field}"):
+        _read_masks(path)
+
+
 def test_artifact_validation_allows_nonzero_sparse_ids(tmp_path: Path) -> None:
     """Allow ordered rollout ids that are sparse and start above zero."""
     path = tmp_path / "ordered_rollouts_000.jsonl"
@@ -840,17 +1014,17 @@ def test_artifact_validation_allows_nonzero_sparse_ids(tmp_path: Path) -> None:
     [
         (
             [
-                _composed_record(0, 0.0),
-                dataclasses.replace(_composed_record(1, 1.0), prompt_idx=1),
+                *(_composed_record(index, float(index % 2)) for index in range(3)),
+                dataclasses.replace(_composed_record(3, 1.0), prompt_idx=2),
             ],
-            "expected one group",
+            r"records\[2:4\]: expected one group",
         ),
         (
             [
-                dataclasses.replace(_composed_record(1, 0.0), sample_idx=5),
-                dataclasses.replace(_composed_record(0, 1.0), sample_idx=5),
+                *(_composed_record(index, float(index % 2)) for index in range(3)),
+                dataclasses.replace(_composed_record(3, 1.0), sample_idx=2),
             ],
-            "not strictly after",
+            r"records\[2:4\]: .* not strictly after",
         ),
         (
             [

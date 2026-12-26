@@ -199,9 +199,12 @@ def test_exp000_pins_the_plan_recipe() -> None:
     dp = runtime.mesh_topology["dp"]
     assert dp * cfg.dataset.windows * cfg.step.accumulate_grad_batches == 8
     assert cfg.dataset.t_g == 8_192
-    assert cfg.max_steps == cfg.step.train_budget_steps
+    assert cfg.max_steps == cfg.step.train_budget_steps == 1_525
     decisions = cfg.max_steps * 8 * cfg.dataset.t_g // 2
     assert 49_000_000 < decisions <= 50_000_000
+    assert cfg.num_steps_eval == 250
+    assert cfg.eval_every_epoch is False
+    assert cfg.dataset.device == "cuda"
     assert cfg.step.clip == GlobalNormClip.Config(max_norm=1.0)
     assert cfg.step.dtype_autocast is torch.bfloat16
     model = cfg.step.model
@@ -219,12 +222,25 @@ def test_exp000_logs_nanochat_series_to_files_and_wandb() -> None:
     assert isinstance(tracker, NanochatSeries.Config)
     trackers = tracker.tracker
     assert isinstance(trackers, TrackerList.Config)
+    assert list(trackers.trackers) == ["metrics", "val", "wandb"]
     files, val, wandb = trackers.trackers.values()
     assert isinstance(files, FileTracker.Config)
     assert isinstance(val, FileTracker.Config)
-    assert val.capture_prefix == "val/"
+    assert (val.capture_prefix, val.working_dir) == ("val/", "/val.json")
     assert isinstance(wandb, AsyncTracker.Config)
     assert isinstance(wandb.tracker, WandbTracker.Config)
+
+
+def test_exp_smoke_trains_one_block_of_each_stack_for_4_steps_on_the_cpu() -> None:
+    cfg = exp_smoke()
+    model = cfg.step.model
+    assert isinstance(model, WorldModel.Config)
+    assert isinstance(model.encoder, FrameEncoder.Config)
+    stacks = (model.encoder.stack, model.decoder.stack, model.transformer)
+    assert [stack.num_layers for stack in stacks] == [1, 1, 1]
+    assert (cfg.max_steps, cfg.step.train_budget_steps, cfg.num_steps_eval) == (4, 4, 2)
+    assert cfg.runtime == SingleProcess.Config(device="cpu")
+    assert cfg.dataset.device == "cpu"
 
 
 def test_exp001_is_exp000_accumulated_on_one_gpu() -> None:

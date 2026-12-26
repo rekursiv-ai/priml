@@ -184,6 +184,17 @@ def test_buffers_stay_on_the_host_when_built_under_another_default_device() -> N
         assert buffer.device.type == "cpu"
 
 
+def test_buffers_are_float32_under_another_default_dtype() -> None:
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        env = _env()
+    finally:
+        torch.set_default_dtype(default)
+    for buffer in (env.observations, env.rewards, env.terminals, env.actions):
+        assert buffer.dtype == torch.float32
+
+
 def test_mask_starts_all_ones_and_the_rest_zero() -> None:
     env = _env()
     assert torch.equal(env.action_mask, torch.ones(8, 43, dtype=torch.uint8))
@@ -249,6 +260,13 @@ def test_invalid_sizes_are_rejected(
     cfg.rules.max_timesteps = max_timesteps
     with pytest.raises(ValueError, match="must be"):
         cfg.make()
+
+
+def test_the_smallest_sizes_are_accepted() -> None:
+    cfg = CraftaxEnv.Config()
+    cfg.num_envs = cfg.num_buffers = cfg.threads_per_buffer = 1
+    cfg.rules.max_timesteps = 1
+    CraftaxEnv.check(cfg)
 
 
 def _original_rules_env() -> CraftaxEnv:
@@ -328,6 +346,22 @@ def test_fresh_worlds_refuse_exclusions_that_cannot_be_skipped(
         cfg.make()
 
 
+def test_fresh_worlds_take_exclusions_at_both_ends_of_the_seeds() -> None:
+    cfg = FreshWorlds.Config()
+    cfg.excluded_worlds = [(0, 5), (9, 1 << 32)]
+    assert cfg.make().rules(Rules()) == Rules(
+        fresh_worlds=True,
+        excluded_worlds=((0, 5), (9, 1 << 32)),
+    )
+
+
+@pytest.mark.parametrize("fraction", [0.0, 1.0])
+def test_mixed_worlds_take_a_share_of_none_and_of_all(fraction: float) -> None:
+    cfg = MixedWorlds.Config()
+    cfg.fresh_fraction = fraction
+    assert cfg.make().rules(Rules()).fresh_fraction == fraction
+
+
 @pytest.mark.parametrize("fraction", [-0.5, 1.5, math.nan])
 def test_mixed_worlds_refuse_a_share_outside_zero_to_one(fraction: float) -> None:
     cfg = MixedWorlds.Config()
@@ -396,8 +430,15 @@ def test_reset_writes_first_observations_and_clears_the_step_outputs() -> None:
 
 @pytest.mark.parametrize(
     ("threads", "spin_seconds"),
-    [(1, 0.005), (2, 0.005), (3, 0.005), (3, 0.0), (5, 0.0)],
-    ids=["1", "2", "3", "3-sleeping-helpers", "5-sleeping-helpers"],
+    [(1, 0.005), (2, 0.005), (3, 0.005), (2, 0.0), (3, 0.0), (5, 0.0)],
+    ids=[
+        "1",
+        "2",
+        "3",
+        "2-sleeping-helpers",
+        "3-sleeping-helpers",
+        "5-sleeping-helpers",
+    ],
 )
 def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
     threads: int,
@@ -413,6 +454,7 @@ def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
         cfg.restart = _pool(4)
         cfg.threads_per_buffer = threads
         cfg.spin_seconds = spin_seconds
+        cfg.rules.max_timesteps = 2
         env = cfg.make()
         env.reset()
         draws = np.random.default_rng(0)
@@ -428,6 +470,7 @@ def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
                     ),
                 )
                 env.step_buffer(buffer)
+        assert env.terminals.all()
         result = (
             env.states.tobytes(),
             env.observations.numpy().copy(),
@@ -481,6 +524,7 @@ def test_run_buffer_matches_preparing_and_stepping_from_python(
         cfg.restart = _pool(4)
         cfg.threads_per_buffer = threads
         cfg.spin_seconds = spin_seconds
+        cfg.rules.max_timesteps = 2
         env = cfg.make()
         env.reset()
         return env
@@ -506,6 +550,7 @@ def test_run_buffer_matches_preparing_and_stepping_from_python(
             (ran.action_mask.numpy(), ran.actions.numpy(), start, stop, calls),
         )
         assert calls[0] == 2
+    assert ran.terminals.all()
     assert ran.states.tobytes() == looped.states.tobytes()
     assert ran.stats.tobytes() == looped.stats.tobytes()
     assert torch.equal(ran.observations, looped.observations)
@@ -514,6 +559,42 @@ def test_run_buffer_matches_preparing_and_stepping_from_python(
     assert torch.equal(ran.terminals, looped.terminals)
     looped.close()
     ran.close()
+
+
+def test_run_buffer_saves_the_donors_worlds_as_step_buffer_does() -> None:
+    stepped, ran = _options_env(), _options_env()
+    try:
+        for env in (stepped, ran):
+            env.actions[:] = float(Action.DO)
+        stepped.step_buffer(1)
+        ran.run_buffer(1, 1, _ready, ())
+        assert ran.save_slots.tolist() == stepped.save_slots.tolist() != [-1, -1]
+        assert env_digests(ran) == env_digests(stepped)
+    finally:
+        stepped.close()
+        ran.close()
+
+
+@jit
+def _ready() -> int:
+    """Stand in for a prepare that writes nothing."""
+    return 0
+
+
+def test_an_unclosed_environments_helpers_do_not_keep_the_process_alive() -> None:
+    before = set(threading.enumerate())
+    cfg = CraftaxEnv.Config()
+    cfg.num_envs = 4
+    cfg.num_buffers = 2
+    cfg.threads_per_buffer = 2
+    cfg.restart = _pool(1)
+    env = cfg.make()
+    try:
+        helpers = set(threading.enumerate()) - before
+        assert len(helpers) >= 2
+        assert all(helper.daemon for helper in helpers)
+    finally:
+        env.close()
 
 
 def test_run_buffer_stops_at_a_failed_prepare_after_the_steps_before_it() -> None:
@@ -724,8 +805,20 @@ def test_the_store_the_pause_and_the_clock_type_their_calls() -> None:
 @pytest.mark.parametrize(
     ("emit", "emitted"),
     [
-        (_emit_atomic_load, "load atomic i64"),
-        (_emit_atomic_store, "store atomic i64"),
+        (
+            _emit_atomic_load,
+            (
+                '%".7" = getelementptr inbounds i64, i64* %".6", i64 %".2"\n'
+                '  %".8" = load atomic i64, i64* %".7" seq_cst, align 8'
+            ),
+        ),
+        (
+            _emit_atomic_store,
+            (
+                '%".7" = getelementptr inbounds i64, i64* %".6", i64 %".2"\n'
+                '  store atomic i64 %".3", i64* %".7" seq_cst, align 8'
+            ),
+        ),
         (_emit_ticks, 'call i64 @"llvm.readcyclecounter"()'),
     ],
     ids=["load", "store", "ticks"],
@@ -746,6 +839,7 @@ def test_each_word_intrinsic_emits_its_instruction(
     ("machine", "hint"),
     [
         ("arm64", 'call void @"llvm.aarch64.hint"(i32 1)'),
+        ("aarch64", 'call void @"llvm.aarch64.hint"(i32 1)'),
         ("x86_64", 'call void @"llvm.x86.sse2.pause"()'),
     ],
 )
@@ -808,6 +902,8 @@ def test_the_state_dict_restores_every_array_a_step_reads() -> None:
         streams = np.uint32(0x9E37_79B9) ^ np.arange(1, 5, dtype=np.uint32)
         _play(env, streams, steps=1)
         saved = {name: value.clone() for name, value in env.state_dict().items()}
+        for name in ("states", "rngs", "stats"):
+            assert saved[name].dtype == torch.uint8
         expected = env_digests(env)
         _play(env, streams, steps=1)
         assert env_digests(env) != expected
@@ -999,6 +1095,47 @@ def test_without_practice_its_plumbing_is_inert() -> None:
         env.close()
 
 
+@pytest.mark.parametrize(
+    ("stall_cap", "practice"),
+    [
+        (StallCap.Config(), None),
+        (
+            None,
+            FrontierPractice.Config(num_donors=1, num_levels=2, entries_per_level=2),
+        ),
+    ],
+    ids=["stall-cap", "practice"],
+)
+def test_either_training_option_alone_brings_the_training_stats(
+    stall_cap: StallCap.Config | None,
+    practice: FrontierPractice.Config | None,
+) -> None:
+    cfg = CraftaxEnv.Config()
+    cfg.num_envs = cfg.num_buffers = 2
+    cfg.spin_seconds = 0.0
+    cfg.restart = _pool(1)
+    cfg.stall_cap = stall_cap
+    cfg.practice = practice
+    env = cfg.make()
+    env.close()
+    assert env.stats.dtype == TRAINING_STATS_DTYPE
+
+
+def test_the_state_dict_carries_practices_slots() -> None:
+    env = _options_env()
+    env.close()
+    state = env.state_dict()
+    assert state["save_slots"] is env.save_slots
+    assert state["restore_slots"] is env.restore_slots
+
+
+def test_practice_metrics_are_the_practices_own() -> None:
+    env = _options_env()
+    env.close()
+    assert env.practice is not None
+    assert env.practice_metrics() == env.practice.metrics() != {}
+
+
 def test_the_escape_streams_are_seeded_once_and_draw_once_per_reset() -> None:
     env = _options_env()
     try:
@@ -1031,6 +1168,7 @@ def test_practice_plays_the_same_bits_at_every_thread_count(fresh_worlds: bool) 
             assert practice is not None
             assert practice.archive.sizes.sum() > 0
             assert practice.controller["restores"] > 0
+            assert env.stats["branch_steps"].any()
         finally:
             env.close()
     assert runs[0] == runs[1]

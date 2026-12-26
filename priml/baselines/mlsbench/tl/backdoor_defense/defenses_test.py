@@ -19,6 +19,7 @@ from priml.baselines.mlsbench.tl.backdoor_defense.defenses import (
 
 
 if TYPE_CHECKING:
+    from configgle import Makeable
     from numpy.typing import NDArray
 
 LABELS: Final = np.array([0, 0, 0, 0, 1, 1, 1, 2], dtype=np.int64)
@@ -28,7 +29,7 @@ LABELS: Final = np.array([0, 0, 0, 0, 1, 1, 1, 2], dtype=np.int64)
 def features() -> NDArray[np.float32]:
     """Return ``(8, 2)`` features; class 0's last image is an outlier along x."""
     return np.array(
-        [[0, 0], [1, 0], [0, 1], [9, 0], [2, 2], [3, 2], [2, 3], [5, 5]],
+        [[0, 0], [1, 0], [0, 1], [9, 0], [2, 2], [3, 2], [2, 4], [5, 5]],
         dtype=np.float32,
     )
 
@@ -90,19 +91,45 @@ def test_spectral_signature_flags_the_outlier_of_its_class() -> None:
     assert scores[7] == 0
 
 
-def test_spectral_signature_scores_another_split_by_its_predictions() -> None:
-    defense = fitted(SpectralSignature.Config().make())
-    subset = defense.score_samples(features()[:5], logits()[:5])
-    full = defense.score_samples(features(), logits())
-    predicted = logits()[:5].argmax(axis=1)
-    assert not np.array_equal(predicted, LABELS[:5])
-    assert not np.array_equal(subset, full[:5])
+def test_spectral_signature_scores_two_images_on_their_axis_and_a_lone_one_zero() -> (
+    None
+):
+    x = np.array([[7, 7], [0, 1], [4, 1]], dtype=np.float32)
+    defense = SpectralSignature.Config().make()
+    defense.fit(x, np.array([0, 1, 1], dtype=np.int64), 0.25)
+    scores = defense.score_samples(x, np.zeros((3, 2), dtype=np.float32))
+    np.testing.assert_allclose(scores, [0, 4, 4])
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (SpectralSignature.Config(), [(3 - 1) ** 2, (5 - 2) ** 2, 0]),
+        (
+            FeatureZScore.Config(eps=1.0),
+            [(1**2 + 5**2) / 2, (3**2 + 1**2) / 2, (6**2 + 4**2) / 2],
+        ),
+    ],
+    ids=["spectral_signature", "feature_z_score"],
+)
+def test_another_split_is_scored_by_its_predicted_classes(
+    config: Makeable[BackdoorDefense],
+    expected: list[float],
+) -> None:
+    defense = config.make()
+    train = np.array([[0, 0], [2, 0], [0, 0], [0, 4], [9, 9]], dtype=np.float32)
+    defense.fit(train, np.array([0, 0, 1, 1, 2], dtype=np.int64), 0.25)
+    other = np.array([[3, 5]] * 3, dtype=np.float32)
+    predicted = np.eye(3, dtype=np.float32)
+    np.testing.assert_allclose(defense.score_samples(other, predicted), expected)
 
 
 def test_feature_z_score_is_the_mean_squared_z_within_the_class() -> None:
-    scores = fitted(FeatureZScore.Config().make()).score_samples(features(), logits())
+    config = FeatureZScore.Config()
+    config.eps = 0.5
+    scores = fitted(config.make()).score_samples(features(), logits())
     rows = features()[4:7].astype(np.float64)
-    z = (rows - rows.mean(axis=0)) / (rows.std(axis=0) + 1e-8)
+    z = (rows - rows.mean(axis=0)) / (rows.std(axis=0) + 0.5)
     np.testing.assert_allclose(scores[4:7], (z * z).mean(axis=1))
     assert scores[7] == 0
 
@@ -128,16 +155,63 @@ def test_two_means_breaks_a_tie_toward_cluster_zero() -> None:
     assert small == 0
 
 
+def test_two_means_names_the_second_cluster_and_its_centroid_when_smaller() -> None:
+    rows = np.array([[0.0], [1.0], [10.0], [12.0], [2.0]])
+    assignment, small, center = two_means(rows, max_iter=50)
+    assert assignment.tolist() == [0, 0, 1, 1, 0]
+    assert assignment.dtype == np.int64
+    assert small == 1
+    assert center.tolist() == [11.0]
+
+
+def test_two_means_from_equal_seeds_leaves_the_second_cluster_empty() -> None:
+    rows = np.array([[0.0], [4.0], [0.0], [8.0]])
+    assignment, small, center = two_means(rows, max_iter=50)
+    assert assignment.tolist() == [0] * 4
+    assert assignment.dtype == np.int64
+    assert small == 1
+    assert center.tolist() == [0.0]
+
+
 def test_activation_clustering_adds_membership_to_inverse_distance() -> None:
-    scores = fitted(ActivationClustering.Config().make()).score_samples(
-        features(),
-        logits(),
-    )
-    assert scores[3] == pytest.approx(10.0 + 1e8)
-    assert scores[0] == pytest.approx(1 / 9)
+    config = ActivationClustering.Config()
+    config.eps = 0.5
+    scores = fitted(config.make()).score_samples(features(), logits())
+    assert scores[3] == pytest.approx(10.0 + 1 / 0.5)
+    assert scores[0] == pytest.approx(1 / (9 + 0.5))
+
+
+def test_activation_clustering_counts_no_member_in_a_class_too_small_to_cluster() -> (
+    None
+):
+    config = ActivationClustering.Config()
+    config.eps = 0.5
+    scores = fitted(config.make()).score_samples(features(), logits())
     class_one = features()[4:7].astype(np.float64)
     distance = np.linalg.norm(class_one - class_one.mean(axis=0), axis=1)
-    np.testing.assert_allclose(scores[4:7], 1 / (distance + 1e-8))
+    np.testing.assert_allclose(scores[4:7], 1 / (distance + 0.5))
+    assert scores[7] == pytest.approx(1 / 0.5)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [SpectralSignature.Config(), ActivationClustering.Config(), FeatureZScore.Config()],
+    ids=["spectral_signature", "activation_clustering", "feature_z_score"],
+)
+@pytest.mark.parametrize("count", [3, 2], ids=["same_split", "another_split"])
+def test_a_second_fit_forgets_the_classes_of_the_first(
+    config: Makeable[BackdoorDefense],
+    count: int,
+) -> None:
+    refit, fresh = config.make(), config.make()
+    refit.fit(features(), LABELS, 0.25)
+    for defense in (refit, fresh):
+        defense.fit(features()[:count], LABELS[:count], 0.25)
+    x, predicts_one = features()[:3], np.eye(3, dtype=np.float32)[[1, 1, 1]]
+    np.testing.assert_array_equal(
+        refit.score_samples(x, predicts_one),
+        fresh.score_samples(x, predicts_one),
+    )
 
 
 def test_every_scorer_returns_one_score_per_image() -> None:

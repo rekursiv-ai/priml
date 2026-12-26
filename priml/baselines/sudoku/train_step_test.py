@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from typing_extensions import TypedDict
 
 from treekle import from_plain
@@ -24,6 +24,7 @@ from priml.model.grid_embedding import GridEmbedding, PredictionFeedback
 from priml.model.prefix import SparsePuzzleEmbedding
 from priml.model.recurrence import DeepRecurrence
 from priml.model.transformer.block import TransformerBlock
+from priml.optimizers import learning_rate, lr_scale
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
@@ -61,12 +62,18 @@ class _RolloutSpy:
         return self.logits, self.halt
 
 
-def _step(*, act: bool = False, prefix: bool = False) -> SudokuTrainStep:
+def _step(
+    *,
+    act: bool = False,
+    prefix: bool = False,
+    ema_warmup_steps: int = 0,
+) -> SudokuTrainStep:
     config = SudokuTrainStep.Config()
     config.parallelism = NoParallel.Config(device="cpu")
     config.compile = None
     config.dtype_autocast = None
     config.total_train_steps = 8
+    config.ema_warmup_steps = ema_warmup_steps
     config.model.channels_in = 16
     config.model.num_layers = 1
     config.model.vocab_size = 11
@@ -125,6 +132,64 @@ def test_optimizer_partitions_the_model() -> None:
     for names in assigned:
         if any("reasoning" in n for n in names):
             assert not any("head" in n or "embed" in n for n in names)
+
+
+def test_the_loss_averages_counted_cells_then_rows() -> None:
+    """The rows are solved, wrong in one cell, unlabeled, and solved in one cell."""
+    step = _step(act=True)
+    step.config.label_smoothing = 0.1
+    ignore = step.config.ignore_label_id
+    media = cast(torch.Tensor, _batch()["media"])
+    with torch.no_grad():
+        out = step.net(media)
+    labels = out.logits.argmax(dim=-1)
+    labels[1, 0] = (labels[1, 0] + 1) % 11
+    labels[2] = ignore
+    labels[3, 1:] = ignore
+    result = step.train_loss(media=media, label=labels)
+
+    log_probs = out.logits.log_softmax(dim=-1)
+    picked = log_probs.gather(-1, labels.clamp(min=0)[..., None])[..., 0]
+    cells = -0.9 * picked - 0.1 * log_probs.mean(dim=-1)
+    lm_loss = (cells[0].mean() + cells[1].mean() + cells[3, 0]) / 4
+    solved = torch.tensor([1.0, 0.0, 0.0, 1.0])
+    halt_loss = torch.nn.functional.binary_cross_entropy(out.halt.sigmoid(), solved)
+    pool = step.pool
+    assert pool is not None
+    assert pool.halting is not None
+    metrics = result.get("metrics", {})
+    torch.testing.assert_close(metrics["lm_loss"], lm_loss)
+    torch.testing.assert_close(metrics["halt_loss"], halt_loss)
+    torch.testing.assert_close(
+        result["loss"],
+        lm_loss + pool.halting.weight * halt_loss,
+    )
+
+
+def test_the_learning_rate_warms_up_then_decays_over_the_horizon() -> None:
+    step = _step()
+    step.config.total_train_steps = 4
+    step.config.warmup_steps = 2
+    base = learning_rate(step.optimizer)
+    batch = _batch()
+    rates = [float(step.train_step(**batch).get("metrics", {})["lr"]) for _ in range(4)]
+    assert rates == pytest.approx([base * lr_scale(i, 4, 2, 0.0) for i in range(4)])
+    assert rates[0] < rates[1]
+    assert rates[3] < rates[2]
+
+
+def test_ema_warmup_delays_the_seeding_of_the_shadow() -> None:
+    """The shadow copies the weights at the boundary, not at the first step."""
+    step = _step(ema_warmup_steps=1)
+    batch = _batch()
+    step.train_step(**batch)
+    expected = step.net(cast(torch.Tensor, batch["media"])).logits
+    torch.testing.assert_close(step.call_eval(**batch), expected)
+    step.train_step(**batch)
+    shadow = step.ema_shadow
+    assert shadow is not None
+    for name, parameter in step.model.named_parameters():
+        assert torch.equal(shadow[name], parameter)
 
 
 def test_ema_shadow_seeds_then_averages() -> None:
@@ -201,8 +266,35 @@ def test_act_metrics_appear_only_with_act() -> None:
     """A plain run's metrics carry nothing about halting."""
     plain = _step().train_step(**_batch()).get("metrics", {})
     recurrent = _step(act=True).train_step(**_batch()).get("metrics", {})
-    assert "halt_loss" not in plain
-    assert {"halt_loss", "halted_frac", "act_steps"} <= set(recurrent)
+    assert plain.keys() == {"lm_loss", "lr"}
+    assert recurrent.keys() == plain.keys() | {
+        "halt_loss",
+        "halted_frac",
+        "act_steps",
+        "feedback_corrupt_frac",
+    }
+    assert recurrent["feedback_corrupt_frac"] == 0.0
+
+
+def test_a_batch_without_a_valid_count_seats_every_row() -> None:
+    step = _step(act=True)
+    batch = _batch()
+    del batch["valid_count"]
+    step.train_step(**batch)
+    pool = step.pool
+    assert pool is not None
+    assert torch.equal(pool.labels, cast(torch.Tensor, batch["label"]))
+
+
+def test_loader_padding_is_excluded_from_the_loss() -> None:
+    """A padded row is seated with labels the loss ignores."""
+    step = _step(act=True)
+    step.config.ignore_label_id = -7
+    step.train_step(**{**_batch(), "valid_count": 3})
+    pool = step.pool
+    assert pool is not None
+    assert (pool.labels[3] == -7).all()
+    assert (pool.labels[:3] >= 2).all()
 
 
 def test_state_round_trips_including_ema() -> None:
@@ -228,27 +320,65 @@ def test_state_round_trips_including_ema() -> None:
         assert torch.equal(restored_shadow[name], value)
 
 
-def test_act_steps_average_only_occupied_slots() -> None:
+@pytest.mark.parametrize("occupied", [1, 2])
+def test_act_steps_average_only_occupied_slots(occupied: int) -> None:
     """An empty streaming slot is not a puzzle that took zero steps."""
+    step = _streaming_step(batch_size=4, max_steps=3)
+    step.train_step(**{**_batch(), "valid_count": occupied})
+    pool = step.pool
+    assert pool is not None
+    assert pool.steps.tolist() == [1] * occupied + [0] * (4 - occupied)
+    metrics = step.train_step(**{**_batch(), "valid_count": 0}).get("metrics", {})
+    assert float(metrics["act_steps"]) == 1.0
+
+
+def _streaming_step(*, batch_size: int, max_steps: int) -> SudokuTrainStep:
+    """Build a step over a streaming pool whose slots halt only at the cap."""
     config = SudokuTrainStep.Config()
     config.parallelism = NoParallel.Config(device="cpu")
     config.compile = None
     config.dtype_autocast = None
+    config.total_train_steps = 1
     config.model.channels_in = 16
     config.model.num_layers = 1
     config.model.vocab_size = 11
     config.model.embedding = GridEmbedding.Config(grid_shape=(81,))
     config.model.recurrence = DeepRecurrence.Config(slow_cycles=1, fast_cycles=1)
     config.pool = StreamingPool.Config(
-        batch_size=4,
-        max_steps=3,
+        batch_size=batch_size,
+        max_steps=max_steps,
         halting=HaltTraining.Config(exploration=ForcedContinue.Config(prob=1.0)),
     )
     torch.manual_seed(0)
-    step = config.make()
-    step.train_step(**{**_batch(), "valid_count": 2})
-    metrics = step.train_step(**{**_batch(), "valid_count": 0}).get("metrics", {})
-    assert float(metrics["act_steps"]) == 1.0
+    return config.make()
+
+
+def test_one_active_row_scores_like_a_full_pool_of_it() -> None:
+    row = {
+        name: cast(torch.Tensor, _batch()[name])[:1].expand(4, -1)
+        for name in ("media", "label")
+    }
+    alone, full = (
+        _streaming_step(batch_size=4, max_steps=3)
+        .train_step(**row, valid_count=occupied)
+        .get("metrics", {})
+        for occupied in (1, 4)
+    )
+    torch.testing.assert_close(alone["lm_loss"], full["lm_loss"])
+    torch.testing.assert_close(alone["halt_loss"], full["halt_loss"])
+
+
+def test_a_capped_streaming_slot_takes_the_next_queued_puzzle() -> None:
+    step = _streaming_step(batch_size=2, max_steps=1)
+    batch = _batch()
+    step.train_step(**batch)
+    pool = step.pool
+    assert isinstance(pool, StreamingPool)
+    assert torch.equal(pool.inputs, cast(torch.Tensor, batch["media"])[2:])
+    assert len(pool.pending_inputs) == 0
+    z_slow, z_fast = step.net.init_latents(2)
+    torch.testing.assert_close(pool.z_slow, z_slow)
+    torch.testing.assert_close(pool.z_fast, z_fast)
 
 
 def test_act_pool_is_not_checkpointed() -> None:
@@ -264,7 +394,7 @@ def test_act_pool_is_not_checkpointed() -> None:
     assert "corruption_rng" in state
 
 
-def test_feedback_reaches_the_channel() -> None:
+def test_feedback_reaches_the_channel(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pool hands the decoded grid to whichever channel consumes it."""
     config = SudokuTrainStep.Config()
     config.parallelism = NoParallel.Config(device="cpu")
@@ -288,6 +418,27 @@ def test_feedback_reaches_the_channel() -> None:
     channel = step.net.embedding.channels[0]
     assert isinstance(channel, PredictionFeedback)
     assert channel._feedback_ids is None
+
+    grids: list[torch.Tensor | None] = []
+    set_feedback = step.net.set_feedback
+
+    def record(grid: torch.Tensor | None) -> None:
+        grids.append(grid)
+        set_feedback(grid)
+
+    monkeypatch.setattr(step.net, "set_feedback", record)
+    batch = _batch()
+    step.train_step(**batch)
+    pool = step.pool
+    assert pool is not None
+    decoded = pool.feedback
+    step.train_step(**batch)
+    fresh, carried = grids
+    assert fresh is not None
+    assert carried is not None
+    assert torch.equal(fresh, cast(torch.Tensor, batch["media"]))
+    halted = pool.steps == 1
+    assert torch.equal(carried[~halted], decoded[~halted])
 
 
 def test_schedule_and_loss_seams() -> None:
@@ -382,6 +533,16 @@ def test_act_prefix_reads_the_ids_each_slot_was_seated_with() -> None:
     step.train_step(**_batch(), puzzle_identifiers=seated)
     kwargs = step._prefix_kwargs({"puzzle_identifiers": seated.flip(0)})
     assert kwargs.get("puzzle_identifiers") is pool.puzzle_ids
+    assert torch.equal(pool.puzzle_ids, seated)
+    assert step._prefix_kwargs({}) == {}
+
+
+def test_a_plain_prefix_reads_the_ids_of_its_batch() -> None:
+    step = _step(prefix=True)
+    ids = torch.arange(1, 5, dtype=torch.int32)
+    kwargs = step._prefix_kwargs({"puzzle_identifiers": ids})
+    assert kwargs.get("puzzle_identifiers") is ids
+    assert step._prefix_kwargs({"puzzle_identifiers": None}) == {}
 
 
 def test_eval_scores_the_ema_after_warmup_under_autocast() -> None:

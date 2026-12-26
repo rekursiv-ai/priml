@@ -20,6 +20,8 @@ def test_cast_parameters_to_input_matches_explicit_cast_order() -> None:
     )
 
     assert torch.equal(actual, expected)
+    unbiased = torch.nn.functional.linear(inputs, weight.to(inputs.dtype))
+    assert torch.equal(cast_parameters_to_input(inputs, weight), unbiased)
 
 
 if __name__ == "__main__":

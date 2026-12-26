@@ -265,6 +265,25 @@ def resolve_hf_dtype(name: str) -> torch.dtype:
     )
 
 
+# Transformers 5 writes ``dtype``; earlier versions wrote ``torch_dtype``.
+def hf_config_dtype(hf_config: Mapping[str, object]) -> torch.dtype:
+    """Return the dtype an HF ``config.json`` declares for its weights.
+
+    Args:
+      hf_config: The parsed ``config.json``.
+
+    Returns:
+      dtype: The declared ``torch.dtype``; bfloat16 when the config declares none,
+        float32 when its ``torch_dtype`` is null. A ``dtype`` other than bfloat16,
+        float16 and float32, such as ``"auto"``, counts as none.
+
+    """
+    declared = str(hf_config.get("dtype"))
+    if declared not in {"bfloat16", "float16", "float32"}:
+        declared = str(hf_config.get("torch_dtype", "bfloat16"))
+    return resolve_hf_dtype(declared)
+
+
 def load_local_state_dict(path: Path) -> dict[str, Tensor]:
     """Load sharded safetensors / pytorch_model.bin from a local dir.
 

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
+from unittest.mock import Mock
 
 import sys
 
@@ -104,6 +105,12 @@ def test_permutation_orders_its_draws() -> None:
     order = PinnedRandomState(0).permutation(4)
     assert np.array_equal(np.sort(order), [0, 1, 2, 3])
     assert order.dtype == np.int64
+
+
+@pytest.mark.parametrize("x", [[2, 3], np.array([2, 3])], ids=["list", "array"])
+def test_permutation_refuses_a_sequence(x: object) -> None:
+    with pytest.raises(TypeError):
+        PinnedRandomState(0).permutation(cast(int, x))
 
 
 def test_choice_takes_from_a_pool_or_a_range() -> None:
@@ -317,6 +324,40 @@ def test_data_saves_their_draws_even_when_main_raises(
         clrs_reference.data("production", "bfs", tmp_path, tmp_path, "main")
     assert (tmp_path / "bfs.sites.json").exists()
     assert not (tmp_path / "bfs.npz").exists()
+
+
+def test_data_refuses_to_pickle_an_object_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clrs_reference._Recorder, "events", [])
+
+    def main(argv: list[str]) -> None:
+        del argv
+        clrs_reference.record_evaluate([_object_point()], predictions=None)
+
+    run = _module("clrs.examples.run", FLAGS=_RunFlags(), main=main)
+    _install(monkeypatch, _module("clrs"), _module("clrs.models"), run)
+    with pytest.raises(ValueError, match="allow_pickle"):
+        clrs_reference.data("production", "bfs", tmp_path, tmp_path, "main")
+
+
+def test_ties_refuses_to_pickle_an_object_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_minimum(monkeypatch, stages=([_object_point()], [], []))
+    with pytest.raises(ValueError, match="allow_pickle"):
+        clrs_reference.ties(tmp_path, seeds=1, names=["minimum"])
+
+
+def test_ties_refuses_a_run_missing_a_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_minimum(monkeypatch, stages=([], []))
+    with pytest.raises(ValueError, match="shorter"):
+        clrs_reference.ties(tmp_path, seeds=1, names=["minimum"])
 
 
 def test_ties_records_their_probes_and_the_arguments_after(
@@ -684,6 +725,24 @@ def test_pins_return_one_half_and_a_coin_above_it() -> None:
         [False] * 3,
     ]
     assert (pins.uniform_calls, pins.bernoulli_calls) == (1, 3)
+
+
+def _object_point() -> _Point:
+    return _Point("o", "node", "scalar", np.array([object()], dtype=object))
+
+
+def _install_minimum(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stages: tuple[list[_Point], ...],
+) -> None:
+    """Install their ``minimum``, its probes split into ``stages``."""
+    _install(
+        monkeypatch,
+        _module("clrs._src.algorithms", minimum=Mock(return_value=(None, None))),
+        _module("clrs._src.probing", split_stages=Mock(return_value=stages)),
+        _module("clrs._src.specs", SPECS={"minimum": None}),
+    )
 
 
 if __name__ == "__main__":

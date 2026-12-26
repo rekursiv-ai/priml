@@ -116,7 +116,7 @@ def test_reaction_asset_writer_keeps_all_requests_outputs_and_provenance(
         ),
         source,
     )
-    output = tmp_path / "reactions"
+    output = tmp_path / "nested" / "reactions"
     with patch.object(reaction_data, "DerivativeGenerator", side_effect=construct):
         reaction_data.prepare_reactions(source, output=output, chemistry=_Preparation())
     assert parquet.read_table(output / "requests.parquet").to_pylist() == [
@@ -158,9 +158,9 @@ def test_reaction_asset_writer_keeps_all_requests_outputs_and_provenance(
         )
         for position, smiles in enumerate(values)
     ]
-    vocabulary = parquet.read_table(output / "rules.parquet")
-    assert from_plain(vocabulary.column("name").to_pylist(), list[str]) == [
-        rule.name for rule in generator.rules
+    assert parquet.read_table(output / "rules.parquet").to_pylist() == [
+        {"name": rule.name, "smarts": rule.smarts, "mass": rule.mass}
+        for rule in generator.rules
     ]
     manifest = json_loads((output / "manifest.json").read_text(), dict[str, object])
     assert manifest["requests"] == 4
@@ -182,6 +182,60 @@ def test_reaction_asset_writer_keeps_all_requests_outputs_and_provenance(
         pytest.raises(FileExistsError),
     ):
         reaction_data.prepare_reactions(source, output=output, chemistry=_Preparation())
+    with pytest.raises(ValueError, match="aliases protected input"):
+        reaction_data.prepare_reactions(source, output=source, chemistry=_Preparation())
+
+
+def test_derivation_uses_the_given_rules_and_every_request_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch)
+    named = {rule.name: rule for rule in reaction_rules()}
+    rules = (named["hydroxyl_arom"], named["dehydroxyl_arom"])
+    source, output = tmp_path / "requests.parquet", tmp_path / "out"
+    parquet.write_table(
+        Table.from_pylist(
+            [
+                {
+                    "smiles": "parent",
+                    "delta": 0.0,
+                    "stage_parents": parents,
+                    "later_products": later,
+                    "allow_isomerization": isomers,
+                }
+                for parents, later, isomers in (
+                    (1, 2, True),
+                    (3, 3, True),
+                    (3, 3, False),
+                )
+            ],
+        ),
+        source,
+    )
+    reaction_data.prepare_reactions(
+        source,
+        output=output,
+        chemistry=_Preparation(),
+        rules=rules,
+        default_products=3,
+    )
+    rows = parquet.read_table(output / "results.parquet").to_pylist()
+    assert [row["products"] for row in rows] == [
+        ["parentA"],
+        ["parentA", "parentB", "parentAA"],
+        [],
+    ]
+    assert rows[0]["plans"] == [[0, 1]]
+    assert rows[0]["applications"] == (
+        "parent\thydroxyl_arom\t32\t3\nparent\tdehydroxyl_arom\t2\t2"
+    )
+    headers = parquet.read_table(output / "requests.parquet")
+    assert headers.column("max_products").to_pylist() == [3, 3, 3]
+    vocabulary = parquet.read_table(output / "rules.parquet").column("name")
+    assert vocabulary.to_pylist() == ["hydroxyl_arom", "dehydroxyl_arom"]
+    manifest = json_loads((output / "manifest.json").read_text(), dict[str, object])
+    assert manifest["default_products"] == 3
 
 
 def test_match_operation_records_plans_without_products(
@@ -208,7 +262,7 @@ def test_match_operation_records_plans_without_products(
     assert parquet.read_table(tmp_path / "out" / "products.parquet").num_rows == 0
 
 
-@pytest.mark.parametrize("rule", [-1, len(reaction_rules()) + 5])
+@pytest.mark.parametrize("rule", [-1, len(reaction_rules())])
 def test_apply_rule_outside_the_vocabulary_is_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

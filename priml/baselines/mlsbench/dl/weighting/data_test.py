@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 def test_counts_decay_from_class_zero_to_the_ratio_and_floor_at_one() -> None:
     counts = long_tail_counts(500, imbalance_ratio=100.0, num_classes=100)
     assert (counts[0], counts[-1]) == (500, 5)
+    assert list(long_tail_counts(16, imbalance_ratio=4.0, num_classes=3)) == [16, 8, 4]
     assert list(long_tail_counts(6, imbalance_ratio=4.0**33, num_classes=100)[:5]) == [
         6,
         3,
@@ -55,6 +56,16 @@ def test_indices_keep_each_class_in_class_order() -> None:
     assert counts.dtype == torch.float32
     assert label[indices].tolist() == [0] * 6 + [1] * 3 + [2] * 2 + [3]
     assert len(set(indices.tolist())) == len(indices)
+
+
+def test_the_decay_starts_from_the_images_class_zero_holds() -> None:
+    _, counts = long_tail_indices(
+        torch.tensor([1, 0, 0, 1, 0, 0]),
+        imbalance_ratio=2.0,
+        num_classes=2,
+        seed=0,
+    )
+    assert counts.tolist() == [4.0, 2.0]
 
 
 def write_split(directory: Path) -> None:

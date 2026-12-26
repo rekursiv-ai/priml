@@ -14,7 +14,83 @@ from priml.baselines.oscillator.regimes import (
     PositionObservation,
     RegimeData,
     RegimeDynamics,
+    StateObservation,
 )
+
+
+def test_observations_declare_the_channels_they_expose() -> None:
+    states = torch.zeros(3, 7, 2)
+    for config in (StateObservation.Config(), PositionObservation.Config()):
+        observation = config.make()
+        assert observation.channels == config.channels == observation(states).shape[-1]
+
+
+def test_initial_states_fill_their_declared_ranges() -> None:
+    cfg = RegimeData.Config(seq_len=7, pred_len=1, amplitude=(0.5, 1.5), velocity=0.25)
+    states = cfg.make().sample(count=256, seed=17).states
+    position, velocity = states[:, 0].unbind(1)
+    for value, low, high in ((position.abs(), 0.5, 1.5), (velocity, -0.25, 0.25)):
+        margin = 0.05 * (high - low)
+        assert low <= float(value.min()) < low + margin
+        assert high - margin < float(value.max()) <= high
+    assert 0.4 < float((position > 0).double().mean()) < 0.6
+
+
+def test_an_episode_s_quantities_are_drawn_independently() -> None:
+    cfg = RegimeData.Config(seq_len=16, pred_len=1)
+    cfg.schedule = ObservedChange.Config(recent_steps=(5, 14))
+    episode = cfg.make().sample(count=512, seed=17)
+    position, velocity = episode.states[:, 0].unbind(1)
+    quantities = (position.abs(), position.sign(), velocity, episode.change_at)
+    correlations = torch.corrcoef(torch.stack(quantities)) - torch.eye(4)
+    assert float(correlations.abs().max()) < 0.25
+
+
+def test_a_seed_always_names_the_same_episode() -> None:
+    cfg = RegimeData.Config(seq_len=16, pred_len=1)
+    cfg.schedule = ObservedChange.Config(recent_steps=(5, 14))
+    episode = cfg.make().sample(count=1, seed=18)
+    assert episode.change_at.tolist() == [2]
+    for actual, expected in (
+        (episode.states[:, 0], [-0.5114601671, -0.2286687614]),
+        (episode.before, [1.949676091, 0.0921286145, 0.2254938825]),
+        (episode.after, [1.113162214, 0.143330646, 0.1674751315]),
+    ):
+        torch.testing.assert_close(
+            actual,
+            torch.tensor([expected], dtype=torch.float64),
+        )
+
+
+def test_generator_accepts_its_smallest_geometry_and_every_valid_seed() -> None:
+    cfg = RegimeData.Config(seq_len=7, pred_len=1, amplitude=(0.0, 0.5), velocity=0.0)
+    data = cfg.make()
+    for seed in (0, 2**32 - 1):
+        episode = data.sample(count=1, seed=seed)
+        assert episode.states.shape == (1, 8, 2)
+        assert episode.states[0, 0, 1] == 0
+        assert episode.change_at.dtype == torch.long
+
+
+def test_a_change_leaves_every_declared_count_of_recent_states() -> None:
+    schedule = ObservedChange.Config(recent_steps=(5, 7)).make()
+    draws = torch.tensor([0.0, 0.3, 0.4, 0.6, 0.7, 0.999])
+    recent = 19 - schedule(draws, seq_len=19)
+    assert recent.tolist() == [5, 5, 6, 6, 7, 7]
+    fixed = ObservedChange.Config(recent_steps=(5, 5)).make()
+    assert fixed(draws, seq_len=6).tolist() == [6 - 5] * 6
+
+
+def test_domains_map_draws_in_their_own_precision() -> None:
+    domain = DynamicsDomain.Config(
+        stiffness=(1.0, 3.0),
+        damping=(0.0, 0.5),
+        cubic=(0.25, 0.25),
+    ).make()
+    draws = torch.tensor([[0.25, 0.5, 0.75], [1.0, 0.0, 0.5]])
+    coefficients = domain(draws)
+    assert coefficients.dtype == torch.float32
+    assert coefficients.tolist() == [[1.5, 0.25, 0.25], [3.0, 0.0, 0.25]]
 
 
 def test_position_mask_preserves_motion_without_hidden_storage() -> None:
@@ -124,6 +200,27 @@ def test_integrator_matches_explicit_batched_update_and_refines() -> None:
         cfg.make().forecast(state, coefficients=coefficients, steps=0)
 
 
+def test_each_substep_advances_its_share_of_the_interval() -> None:
+    state = torch.tensor([[0.2, -0.1], [0.4, 0.3], [-0.7, 0.0]], dtype=torch.float64)
+    coefficients = torch.tensor([[1.0, 0.25, 0.5], [0.5, 0.125, 0.25], [2.0, 0.0, 0.0]])
+    whole = RegimeDynamics.Config(step_size=0.5, substeps=4).make()
+    share = RegimeDynamics.Config(step_size=0.125, substeps=1).make()
+    stepped = state
+    for _ in range(4):
+        stepped = share.advance(stepped, coefficients)
+    assert torch.equal(whole.advance(state, coefficients), stepped)
+    one = whole.forecast(state, coefficients=coefficients, steps=1)
+    assert torch.equal(one, stepped[:, None])
+
+
+def test_a_lone_episode_advances_as_it_does_in_a_batch() -> None:
+    state = torch.tensor([[0.2, -0.1], [0.4, 0.3], [-0.7, 0.0]])
+    coefficients = torch.tensor([[1.0, 0.25, 0.5], [0.5, 0.125, 0.25], [2.0, 0.0, 0.0]])
+    dynamics = RegimeDynamics.Config().make()
+    batch = dynamics.advance(state, coefficients)
+    assert torch.equal(dynamics.advance(state[1], coefficients[1]), batch[1])
+
+
 def test_training_scales_include_only_the_supplied_windows() -> None:
     media = torch.arange(3 * 7 * 2).reshape(3, 7, 2).double()
     label = torch.arange(3 * 5 * 2).reshape(3, 5, 2).double() + 2
@@ -138,21 +235,41 @@ def test_training_scales_include_only_the_supplied_windows() -> None:
 
 @pytest.mark.parametrize(
     "which",
-    ["shape", "empty", "channel", "batch", "integer", "nan", "inf"],
+    [
+        "shape",
+        "label_shape",
+        "empty",
+        "empty_media",
+        "channel",
+        "batch",
+        "integer",
+        "integer_label",
+        "nan_media",
+        "nan",
+        "inf",
+    ],
 )
 def test_observed_windows_reject_invalid_cells_and_geometry(which: str) -> None:
     media = torch.zeros(3, 7, 2)
     label = torch.zeros(3, 5, 2)
     if which == "shape":
         media = media[0]
+    elif which == "label_shape":
+        label = label[:, 0]
     elif which == "empty":
         label = label[:, :0]
+    elif which == "empty_media":
+        media = media[:, :0]
     elif which == "channel":
         label = label[..., :1]
     elif which == "batch":
         label = label[:2]
     elif which == "integer":
         media = media.long()
+    elif which == "integer_label":
+        label = label.long()
+    elif which == "nan_media":
+        media[0, 0, 0] = math.nan
     else:
         label[0, 0, 0] = float(which)
     with pytest.raises(ValueError, match="finite paired"):
@@ -201,6 +318,7 @@ def test_sampling_rejects_invalid_streams(count: int, seed: int) -> None:
         ("velocity", -1.0),
         ("velocity", math.inf),
         ("amplitude", (1.0, 0.5)),
+        ("amplitude", (1.0, 1.0)),
         ("amplitude", (-1.0, 1.0)),
     ],
 )

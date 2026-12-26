@@ -156,6 +156,30 @@ def test_lpips_loss_makes_its_tensors_where_its_inputs_live(
     )
 
 
+def test_lpips_loss_averages_the_same_distinct_frames_of_each_sample() -> None:
+    """Each pixel names its sample, channel and frame, so a mixed axis would show."""
+    b, c, t, h, w = 2, 3, 5, 4, 6
+    seen: list[Tensor] = []
+
+    def criterion(x: Tensor, xhat: Tensor) -> Tensor:
+        assert torch.equal(xhat, x + 1)
+        seen.append(x)
+        return x.mean(dim=(1, 2, 3), keepdim=True)
+
+    sample = 100.0 * torch.arange(b)[:, None, None]
+    channel = 10.0 * torch.arange(c)[:, None]
+    codes = sample + channel + torch.arange(t)
+    x = codes[..., None, None].expand(b, c, t, h, w)
+    loss = _make_loss_with_mocked_lpips(criterion, max_num_random_frames=2)
+    result = loss(x, x=x, xhat=x + 1)["loss"]
+
+    frames = seen[0][:2, 0, 0, 0]
+    assert frames[0] != frames[1]
+    assert torch.equal(seen[0][2:], seen[0][:2] + 100)
+    expected = channel.mean() + frames.mean()
+    torch.testing.assert_close(result, torch.stack((expected, expected + 100)))
+
+
 def test_lpips_loss_refuses_a_batch_that_is_not_video(lpips_loss: LPIPSLoss) -> None:
     image = torch.zeros(2, 3, 4, 5)
     with pytest.raises(ValueError, match="5D"):

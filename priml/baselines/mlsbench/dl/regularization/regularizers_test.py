@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+import functools
 import math
 
 from torch import nn
@@ -20,6 +21,10 @@ from priml.baselines.mlsbench.dl.regularization.regularizers import (
 )
 from priml.baselines.mlsbench.dl.vision.train_step import LossContext
 from priml.optimizers.parameter_filter import everything, matching, with_ndim
+
+
+if TYPE_CHECKING:
+    from priml.baselines.mlsbench.dl.regularization.train_step import Regularizer
 
 
 CONTEXT: Final = LossContext(num_classes=4, epoch=0, total_epochs=2)
@@ -62,6 +67,17 @@ def test_confidence_penalty_is_minus_beta_times_the_mean_entropy() -> None:
         eps=0.0,
     )
     assert uniform == pytest.approx(-math.log(4))
+
+
+def test_confidence_penalty_adds_eps_to_each_probability_inside_the_log() -> None:
+    value = confidence_penalty(
+        nn.Linear(2, 3),
+        **(inputs() | {"logits": torch.zeros(2, 4)}),
+        context=CONTEXT,
+        beta=0.5,
+        eps=0.25,
+    )
+    assert value.item() == pytest.approx(0.5 * math.log(1 / 4 + 0.25))
 
 
 def test_orthogonal_is_zero_on_orthonormal_rows_and_skips_unselected() -> None:
@@ -109,6 +125,30 @@ def test_spatial_coactivation_is_off_until_the_delay_then_ramps() -> None:
     assert at(3).item() == pytest.approx((0.6 - 0.2) / 0.8 * energy)
 
 
+@pytest.mark.parametrize("block_size", [2, 3])
+def test_spatial_coactivation_is_the_mean_over_kernels_large_enough_both_ways(
+    block_size: int,
+) -> None:
+    large = nn.Conv2d(2, 4, 3), nn.Conv2d(4, 2, (3, 5))
+    model = nn.Sequential(large[0], nn.Conv2d(4, 4, (3, 1)), large[1])
+    value = spatial_coactivation(
+        model,
+        **inputs(),
+        context=LossContext(num_classes=4, epoch=1, total_epochs=2),
+        block_size=block_size,
+        strength=0.5,
+        delay=0.0,
+    )
+    terms = [
+        functional.pad(conv.weight.square().mean(dim=1), (1, 1, 1, 1))
+        .unfold(1, block_size, 1)
+        .unfold(2, block_size, 1)
+        .mean()
+        for conv in large
+    ]
+    assert value.item() == pytest.approx(0.5 * torch.stack(terms).mean().item())
+
+
 def test_spatial_coactivation_of_a_net_without_large_kernels_is_zero() -> None:
     value = spatial_coactivation(
         nn.Conv2d(2, 3, 1),
@@ -119,6 +159,39 @@ def test_spatial_coactivation_of_a_net_without_large_kernels_is_zero() -> None:
         delay=0.0,
     )
     assert value.item() == 0
+
+
+@pytest.mark.parametrize("epoch", [0, 1])
+@pytest.mark.parametrize(
+    "regularizer",
+    [
+        zero,
+        functools.partial(orthogonal, strength=1.0, select=matching("absent")),
+        functools.partial(spatial_coactivation, block_size=3, strength=1.0, delay=0.5),
+    ],
+    ids=["zero", "orthogonal", "spatial_coactivation"],
+)
+def test_a_term_that_reads_no_parameter_is_on_the_logits_device(
+    regularizer: Regularizer,
+    epoch: int,
+) -> None:
+    term = regularizer(
+        nn.Conv2d(2, 3, 1),
+        **(inputs() | {"logits": torch.zeros(2, 4, device="meta")}),
+        context=LossContext(num_classes=4, epoch=epoch, total_epochs=2),
+    )
+    assert term.device.type == "meta"
+
+
+def test_orthogonal_makes_its_tensors_on_the_networks_device() -> None:
+    penalty = orthogonal(
+        nn.Linear(3, 2, device="meta"),
+        **(inputs() | {"logits": torch.zeros(2, 4, device="meta")}),
+        context=CONTEXT,
+        strength=1.0,
+        select=matching("weight"),
+    )
+    assert (penalty.device.type, penalty.shape) == ("meta", ())
 
 
 if __name__ == "__main__":

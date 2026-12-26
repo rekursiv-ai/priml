@@ -160,6 +160,7 @@ def test_passes_reshuffle_and_batches_end_short(tmp_path: Path) -> None:
     assert torch.equal(labels[0], labels[1])
     assert [b["media"].tolist() for b in first] != [b["media"].tolist() for b in second]
     assert [len(b["label"]) for b in data.eval_dataloader("test")] == [3, 1]
+    assert [len(b["label"]) for b in data.eval_dataloader()] == [3, 2]
 
 
 def test_the_generator_state_restores_the_next_pass(tmp_path: Path) -> None:

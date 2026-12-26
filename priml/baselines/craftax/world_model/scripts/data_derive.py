@@ -473,11 +473,7 @@ def _kept_floors(episode: Episode, *, start: int, stop: int) -> list[dict[str, o
     return [
         {**record, "reached": int(count > 0), "decisions": int(count)}
         for record, count in zip(
-            from_plain(
-                episode.summary.get("floors"),
-                list[dict[str, object]],
-                default=list[dict[str, object]](),
-            ),
+            from_plain(episode.summary.get("floors"), list[dict[str, object]]),
             kept,
             strict=True,
         )

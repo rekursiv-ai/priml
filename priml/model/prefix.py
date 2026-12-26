@@ -242,6 +242,7 @@ class SparsePuzzleEmbedding(nn.Module):
                 )
             self.local_weights.zero_()
             self.local_ids.zero_()
+        self.local_weights.grad = None
 
     @override
     def forward(self, batch_size: int, **kwargs: object) -> Tensor:
@@ -289,7 +290,7 @@ class SparsePuzzleEmbedding(nn.Module):
             return rows if config.dtype is None else rows.to(config.dtype)
         with torch.no_grad():
             self.local_weights.copy_(self.weights[identifiers.to(torch.long)])
-            self.local_ids.copy_(identifiers.to(torch.int32))
+            self.local_ids.copy_(identifiers)
         return (
             self.local_weights
             if config.dtype is None

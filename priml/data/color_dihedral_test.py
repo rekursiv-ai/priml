@@ -71,10 +71,15 @@ def test_explicit_view_applies_and_inverts_source_color_slots() -> None:
     mapping = np.array([0, 3, 1, 2, 4, 5, 6, 7, 8, 9], dtype=np.uint8)
     for tid in range(8):
         view = policy.apply_explicit(grid, tid=tid, colorperm_slots=slots)
-        assert np.array_equal(view, dihedral_transform(mapping[grid], tid=tid))
-        assert np.array_equal(
+        np.testing.assert_array_equal(
+            view,
+            dihedral_transform(mapping[grid], tid=tid),
+            strict=True,
+        )
+        np.testing.assert_array_equal(
             policy.inverse_explicit(view, tid=tid, colorperm_slots=slots),
             grid,
+            strict=True,
         )
 
 

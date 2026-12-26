@@ -320,15 +320,11 @@ class PubChemScreen:
         keys: list[str] = []
         output_popularity: list[float] = []
         records = [chemistry.for_smiles(value) for value in smiles]
-        positions = (
-            _partial_rows(
-                records,
-                bits=bits,
-                logits=logits,
-                maximum=self.config.pass_one,
-            )
-            if records
-            else np.zeros(0, np.int64)
+        positions = _partial_rows(
+            records,
+            bits=bits,
+            logits=logits,
+            maximum=self.config.pass_one,
         )
         diagnostics["n_pass1"] = min(
             self.config.pass_one,

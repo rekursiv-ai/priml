@@ -120,17 +120,17 @@ def test_writer_retains_duplicate_invalid_and_unsupported_rows(
     request, output = tmp_path / "input.parquet", tmp_path / "nested" / "output"
     smiles = ["CO", "CO", "invalid", "unsupported", "[Na+]"]
     parquet.write_table(
-        Table.from_pydict({"smiles": smiles, "unrelated": ["unused"] * len(smiles)}),
+        Table.from_pydict({"unrelated": ["unused"] * len(smiles), "smiles": smiles}),
         request,
     )
     fragnet_data.prepare_fragnet(
         request,
         output=output,
         version=IDENTITY_RDKIT,
-        batch_rows=3,
+        batch_rows=1,
     )
     metadata = parquet.ParquetFile(output / "molecules.parquet")
-    assert metadata.num_row_groups == 2
+    assert metadata.num_row_groups == len(smiles)
     rows = metadata.read().to_pylist()
     assert [row["smiles"] for row in rows] == smiles
     assert [(row["parsed"], row["valid"]) for row in rows] == [

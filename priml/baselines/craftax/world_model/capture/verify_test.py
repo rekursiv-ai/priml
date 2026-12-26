@@ -46,6 +46,7 @@ from priml.baselines.craftax.world_model.capture.verify import (
     ReplayMismatchError,
     ReplayVerifier,
     ShardVerdict,
+    verify_shard,
 )
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.index import floor_trace
@@ -175,6 +176,108 @@ def test_a_mutated_token_frame_halts_capture(
     _publish(verifier.config.root, [dataclasses.replace(recorded[2], cells=cells)])
     with pytest.raises(ReplayMismatchError, match=r"\['cells'\] differ"):
         verifier.poll_once()
+
+
+@pytest.mark.parametrize("name", ["aux", "reward", "done"])
+def test_a_shard_whose_stored_frames_replay_differs_names_the_column(
+    verifier: ReplayVerifier,
+    recorded: list[Episode],
+    name: str,
+) -> None:
+    episode = recorded[0]
+    damaged = {
+        "aux": dataclasses.replace(episode, aux=episode.aux + 1),
+        "reward": dataclasses.replace(episode, reward=episode.reward + 1),
+        "done": dataclasses.replace(episode, done=~episode.done),
+    }[name]
+    _publish(verifier.config.root, [recorded[1], damaged])
+    with pytest.raises(ReplayMismatchError, match=name):
+        verifier.poll_once()
+
+
+@pytest.mark.parametrize(("fraction", "sampled"), [(0.01, 1), (0.34, 2), (1.0, 3)])
+def test_a_shards_sample_is_its_fraction_rounded_up(
+    recorded: list[Episode],
+    tmp_path: Path,
+    fraction: float,
+    sampled: int,
+) -> None:
+    directory = _publish(tmp_path, recorded)
+    (line,) = read_manifest(directory)
+    verdict = verify_shard(directory, line, fraction=fraction, seed=0, name="s")
+    assert len(verdict.episodes) == sampled
+    assert verdict.episodes == sorted(verdict.episodes)
+    assert verdict.decisions == sum(
+        len(recorded[index].actions) for index in verdict.episodes
+    )
+
+
+def test_a_shards_sample_depends_on_its_seed_and_its_name_alone(
+    recorded: list[Episode],
+    tmp_path: Path,
+) -> None:
+    directory = _publish(tmp_path, recorded)
+    (line,) = read_manifest(directory)
+
+    def sample(*, seed: int = 0, name: str = "a") -> tuple[int, ...]:
+        verdict = verify_shard(directory, line, fraction=0.01, seed=seed, name=name)
+        return tuple(verdict.episodes)
+
+    samples = [sample(seed=seed) for seed in range(4)]
+    assert samples == [sample(seed=seed) for seed in range(4)]
+    assert len(set(samples)) > 1
+    assert len({sample(name=name) for name in "abcd"}) > 1
+
+
+def test_a_verifier_samples_under_its_own_seed(
+    verifier: ReplayVerifier,
+    recorded: list[Episode],
+) -> None:
+    directory = _publish(verifier.config.root, recorded)
+    (line,) = read_manifest(directory)
+    name = "train/arm0/w0/shard-000000"
+    verifier.config.fraction = 0.01
+    for seed in range(4):
+        verifier.config.seed = seed
+        verifier.verified.clear()
+        (verdict,) = verifier.poll_once()
+        expected = verify_shard(directory, line, fraction=0.01, seed=seed, name=name)
+        assert verdict.episodes == expected.episodes
+
+
+def test_a_verified_shards_verdict_is_logged_whole(
+    verifier: ReplayVerifier,
+    recorded: list[Episode],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _publish(verifier.config.root, recorded)
+    monkeypatch.setattr(verify, "time", _Ticking())
+    (verdict,) = verifier.poll_once()
+    (text,) = verifier.log.read_text().splitlines()
+    assert json_loads(text, ShardVerdict) == verdict
+    assert verdict == ShardVerdict(
+        shard="train/arm0/w0/shard-000000",
+        episodes=[0, 1, 2],
+        decisions=12,
+        seconds=2.0,
+        mismatch="",
+    )
+    assert verifier.log.name == "launch-1.jsonl"
+
+
+def test_an_unreadable_shards_verdict_replays_nothing(
+    recorded: list[Episode],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _publish(tmp_path, recorded)
+    (line,) = read_manifest(directory)
+    (directory / "shard-000000.bin.zst").unlink()
+    monkeypatch.setattr(verify, "time", _Ticking())
+    verdict = verify_shard(directory, line, fraction=1.0, seed=0, name="s")
+    assert (verdict.shard, verdict.episodes, verdict.decisions) == ("s", [], 0)
+    assert verdict.seconds == 2.0
+    assert "FileNotFoundError" in verdict.mismatch
 
 
 @pytest.mark.parametrize(
@@ -326,6 +429,37 @@ def test_an_unreadable_manifest_is_retried_once_then_halts(
     assert not (verifier.config.root / "HALT.json").exists()
     with pytest.raises(ReplayMismatchError, match="MANIFEST"):
         verifier.poll_once()
+    halted = (verifier.config.root / "HALT.json").read_text()
+    shard = json_loads(halted, dict[str, str])["shard"]
+    assert shard == "train/arm0/w0/MANIFEST.jsonl"
+
+
+def test_an_unreadable_manifest_holds_up_no_other_workers_shards(
+    verifier: ReplayVerifier,
+    recorded: list[Episode],
+) -> None:
+    root = verifier.config.root
+    manifest = _publish(root, recorded[:1]) / "MANIFEST.jsonl"
+    for worker in (1, 2):
+        _publish(root, recorded[:1], worker=worker)
+    manifest.write_text('{"shard": "shard-0000\n')
+    assert [verdict.shard for verdict in verifier.poll_once()] == [
+        "train/arm0/w1/shard-000000",
+        "train/arm0/w2/shard-000000",
+    ]
+
+
+def test_a_manifest_read_after_a_retry_has_its_retry_again(
+    verifier: ReplayVerifier,
+    recorded: list[Episode],
+) -> None:
+    root = verifier.config.root
+    manifest = _publish(root, recorded[:1]) / "MANIFEST.jsonl"
+    published = manifest.read_text()
+    for text, shards in (("{\n", 0), (published, 1), ("{\n", 0)):
+        manifest.write_text(text)
+        assert len(verifier.poll_once()) == shards
+    assert not (root / "HALT.json").exists()
 
 
 def test_run_does_not_finish_with_a_manifest_it_could_not_read(
@@ -406,6 +540,45 @@ def test_run_gives_up_when_a_started_worker_is_silent_for_the_longest_episode(
     assert 600 < timeline.now <= 660
 
 
+def test_a_shard_or_a_start_gives_running_workers_a_longest_episode_more(
+    verifier: ReplayVerifier,
+    recorded: list[Episode],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = verifier.config.root
+    timeline = _timeline(
+        verifier,
+        monkeypatch,
+        {100: partial(_start, root, 0), 105: partial(_publish, root, recorded[:1])},
+    )
+    with pytest.raises(TimeoutError, match="0 of 2 workers"):
+        verifier.run()
+    assert 105 * 60 + 600 < timeline.now <= 105 * 60 + 660
+
+
+def test_a_late_start_alone_gives_its_worker_a_longest_episode(
+    verifier: ReplayVerifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeline = _timeline(
+        verifier,
+        monkeypatch,
+        {100: partial(_start, verifier.config.root, 0)},
+    )
+    with pytest.raises(TimeoutError, match="0 of 2 workers"):
+        verifier.run()
+    assert 100 * 60 + 600 < timeline.now <= 100 * 60 + 660
+
+
+def test_a_verifier_creates_its_log_directory(tmp_path: Path) -> None:
+    config = ReplayVerifier.Config()
+    config.base_dir = None
+    config.root = tmp_path
+    config.log_dir = tmp_path / "logs" / "verifier"
+    config.launch = "launch-1"
+    assert config.make().log.parent.is_dir()
+
+
 def test_run_refuses_positional_arguments(verifier: ReplayVerifier) -> None:
     with pytest.raises(ValueError, match="Configgle --override"):
         verifier.run("fraction=1")
@@ -419,6 +592,7 @@ def test_run_refuses_positional_arguments(verifier: ReplayVerifier) -> None:
         ("workers", 0),
         ("slowest_decisions_per_second", 0.0),
         ("fraction", 0.0),
+        ("fraction", 1.5),
     ],
 )
 def test_invalid_settings_are_rejected(name: str, value: object) -> None:
@@ -429,13 +603,24 @@ def test_invalid_settings_are_rejected(name: str, value: object) -> None:
         config.make()
 
 
+class _Ticking:
+    """A clock two seconds later at every reading."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        self.now += 2.0
+        return self.now
+
+
 class _Timeline:
     """Fake clock of the verifier that runs a scripted event right after a poll."""
 
     def __init__(
         self,
         verifier: ReplayVerifier,
-        events: dict[int, Callable[[], None]],
+        events: dict[int, Callable[[], object]],
     ) -> None:
         self.now = 0.0
         self.polls = 0
@@ -459,7 +644,7 @@ class _Timeline:
 def _timeline(
     verifier: ReplayVerifier,
     monkeypatch: pytest.MonkeyPatch,
-    events: dict[int, Callable[[], None]],
+    events: dict[int, Callable[[], object]],
 ) -> _Timeline:
     """Drive ``verifier.run`` by ``events``: polls every 60 s, quiet after 600 s."""
     verifier.config.poll_seconds = 60.0

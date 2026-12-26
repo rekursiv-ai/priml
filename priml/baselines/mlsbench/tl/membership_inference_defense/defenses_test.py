@@ -63,15 +63,21 @@ def test_relaxloss_descends_above_its_level_in_an_odd_epoch() -> None:
     torch.testing.assert_close(loss["loss"], functional.cross_entropy(logits, label))
 
 
-def test_relaxloss_flattens_only_the_wrong_examples_below_its_level() -> None:
+@pytest.mark.parametrize("upper", [1.0, 0.25], ids=["uncapped", "capped"])
+@pytest.mark.parametrize("at_level", [False, True], ids=["below", "at"])
+def test_relaxloss_flattens_only_the_wrong_examples_at_or_below_its_level(
+    upper: float,
+    at_level: bool,
+) -> None:
     logits, label = defense_cases()["low"]
-    loss = relaxloss(logits, label=label, context=context(1), alpha=1.0, upper=1.0)
+    ce = functional.cross_entropy(logits, label, reduction="none")
+    alpha = ce.mean().item() if at_level else 1.0
+    loss = relaxloss(logits, label=label, context=context(1), alpha=alpha, upper=upper)
     probs = functional.softmax(logits, dim=1)
-    kept = probs[torch.arange(3), label]
+    kept = probs[torch.arange(3), label].clamp(max=upper)
     target = ((1 - kept) / 3)[:, None].expand(3, 4).clone()
     target[torch.arange(3), label] = kept
     flattened = -(target * functional.log_softmax(logits, dim=1)).sum(dim=1)
-    ce = functional.cross_entropy(logits, label, reduction="none")
     wrong = torch.tensor([0.0, 0.0, 1.0])
     torch.testing.assert_close(loss["loss"], (wrong * flattened - ce).mean())
 

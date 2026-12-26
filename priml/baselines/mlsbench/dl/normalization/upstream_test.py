@@ -10,7 +10,11 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from pathlib import Path
+from typing import Final, override
+from unittest import mock
+
+from torch import nn
 
 import torch
 
@@ -19,11 +23,15 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
+from priml.baselines.mlsbench.dl.vision.train_step import cosine_annealing
 from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
+from priml.testing.golden import mismatches, read_tensors
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
+_DATA: Final = _CWD / "testdata"
 
 CUSTOM_NORM: Final = (
     "class CustomNorm(nn.Module):\n"
@@ -144,6 +152,60 @@ def test_the_norm_run_records_output_and_every_gradient(tmp_path: Path) -> None:
     )
 
 
+class ScaledInTraining(nn.Module):
+    """Scales each channel by a learned weight while training, and not in evaluation."""
+
+    def __init__(self, num_features: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.arange(num_features) + 2.0)
+
+    @override
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.weight[:, None, None] if self.training else x
+
+
+def test_the_norm_run_is_one_weighted_backward_then_an_evaluation() -> None:
+    features, cotangent = upstream.fixed_features()
+    record = upstream.norm_run(ScaledInTraining, "x")
+    weight = torch.arange(upstream.FEATURES_SHAPE[1]) + 2.0
+    expected = {
+        "norm/x/train": features * weight[:, None, None],
+        "norm/x/grad_input": cotangent * weight[:, None, None],
+        "norm/x/grad_params": (features * cotangent).sum(dim=(0, 2, 3)),
+        "norm/x/eval": features,
+    }
+    assert mismatches(expected, record) == []
+
+
+def test_the_fixed_features_are_the_pattern_the_reference_was_run_on() -> None:
+    features, cotangent = upstream.fixed_features()
+    assert features.shape == cotangent.shape == upstream.FEATURES_SHAPE
+    assert features.flatten()[:5].tolist() == [-1.375, -0.5, 0.375, 1.25, -0.75]
+    assert cotangent.flatten()[:5].tolist() == [-1.5, -0.25, 1.0, -1.0, 0.25]
+
+
+def test_lockstep_builds_the_settings_arch(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["batch_norm"]
+    trace = vision_upstream.trace_main(script)
+    building = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", building):
+        upstream.upstream_lockstep(script, "x", trace, arch="vgg16bn")
+    assert building.calls == [(("vgg16bn", reference.CLASSES), {})]
+
+
+def test_lockstep_trains_on_the_cpu_at_the_annealed_rate(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["batch_norm"]
+    trace = vision_upstream.trace_main(script)
+    training = EpochSpy(vision_upstream.narrowed(script, upstream.Script).train_epoch)
+    with mock.patch.object(script, "train_epoch", training):
+        upstream.upstream_lockstep(script, "x", trace)
+    assert training.devices == [torch.device("cpu")] * reference.STEPS
+    assert training.rates == [
+        cosine_annealing(epoch, base_lr=0.1, total_epochs=reference.EPOCHS)
+        for epoch in range(reference.STEPS)
+    ]
+
+
 def test_lockstep_records_two_updates(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     trace = vision_upstream.trace_main(variants["batch_norm"])
@@ -182,10 +244,15 @@ def test_the_record_holds_every_norm_and_the_recipe(tmp_path: Path) -> None:
         for name, script in variants.items()
     }
     record = upstream.upstream_record(variants, traces, lockstep)
-    assert {k.split("/")[1] for k in record if k.startswith("draws/")} == set(variants)
+    golden = read_tensors(_DATA / "reference.pt")
+    assert {k: v.dtype for k, v in record.items()} == {
+        k: v.dtype for k, v in golden.items()
+    }
     assert record["schedule/lr"].shape == (200,)
     assert record["optimizer/settings"].shape == (len(reference.HYPERPARAMETERS),)
-    assert "lockstep/switchable_norm/loss" in record
+    assert record["best/accuracy"].item() == traces["batch_norm"].best
+    for name, trace in traces.items():
+        assert record[f"draws/{name}"] is trace.draws
 
 
 if __name__ == "__main__":

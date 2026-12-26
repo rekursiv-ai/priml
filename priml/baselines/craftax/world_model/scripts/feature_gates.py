@@ -520,10 +520,7 @@ def attention_gap(
     # Two queries end at each row's length, as the step's do.
     seqused = engine.length.clamp(min=2).to(torch.int32)
     shape = (rows, 2, engine.heads, dim)
-    stats = dict.fromkeys(
-        ["kernel_vs_sdpa", "max_out", "kernel_vs_fp32", "sdpa_vs_fp32"],
-        0.0,
-    )
+    layers: list[Tensor] = []
     for keys, values in zip(engine.keys, engine.values, strict=True):
         q = torch.randn(
             shape,
@@ -534,15 +531,12 @@ def attention_gap(
         kernel = attention(q, keys, values, seqused).float()
         sdpa = masked(q, keys, values, seqused).float()
         exact = masked(q.float(), keys.float(), values.float(), seqused)
-        layer = {
-            "kernel_vs_sdpa": float((kernel - sdpa).abs().max()),
-            "max_out": float(sdpa.abs().max()),
-            "kernel_vs_fp32": float((kernel - exact).abs().max()),
-            "sdpa_vs_fp32": float((sdpa - exact).abs().max()),
-        }
-        for name, value in layer.items():
-            stats[name] = max(stats[name], value)
-    return stats
+        gaps = (kernel - sdpa, sdpa, kernel - exact, sdpa - exact)
+        layers.append(torch.stack([gap.abs().max() for gap in gaps]))
+    # ``max`` of Python floats would drop a NaN, and a broken kernel would pass.
+    worst = torch.stack(layers).amax(0)
+    names = ("kernel_vs_sdpa", "max_out", "kernel_vs_fp32", "sdpa_vs_fp32")
+    return {name: float(value) for name, value in zip(names, worst, strict=True)}
 
 
 def time_step(

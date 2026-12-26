@@ -8,6 +8,7 @@ own init.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -121,8 +122,28 @@ def test_collect_steps_every_environment_one_horizon(policy: MinGRUPolicy) -> No
     evaluation.collect()
 
     assert np.equal(evaluation.env.stats["steps"], _HORIZON).all()
-    assert evaluation.gameplay_seconds > 0
     evaluation.close()
+
+
+@eager(world=tiny_world)
+def test_the_clock_sums_each_collects_seconds_from_zero(
+    policy: MinGRUPolicy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter([10.0, 13.0, 20.0, 24.0])
+    monkeypatch.setattr(
+        "priml.baselines.craftax.evaluation.time",
+        SimpleNamespace(perf_counter=lambda: next(clock)),
+    )
+    evaluation = Evaluation(_config(), policy=policy, device=torch.device("cpu"))
+    try:
+        seconds = [evaluation.gameplay_seconds]
+        for _ in range(2):
+            evaluation.collect()
+            seconds.append(evaluation.gameplay_seconds)
+    finally:
+        evaluation.close()
+    assert seconds == [0.0, 3.0, 7.0]
 
 
 @eager(world=tiny_world)
@@ -196,10 +217,19 @@ def test_play_stops_at_the_first_rollout_reaching_the_episode_count(
     assert again.logs.tobytes() == played.logs.tobytes()
 
 
-def test_an_evaluation_needs_every_part_set(policy: MinGRUPolicy) -> None:
+@pytest.mark.parametrize("unset", ["env", "sampler", "rollout"])
+def test_an_evaluation_needs_every_part_set(policy: MinGRUPolicy, unset: str) -> None:
     """Only a train step's finalize fills the unset parts; built alone, it refuses."""
+    config = _config()
+    setattr(config, unset, None)
     with pytest.raises(ValueError, match="env, sampler and rollout"):
-        Evaluation(Evaluation.Config(), policy=policy, device=torch.device("cpu"))
+        Evaluation(config, policy=policy, device=torch.device("cpu"))
+
+
+def test_an_evaluation_may_play_a_single_episode() -> None:
+    config = _config()
+    config.num_episodes = 1
+    Evaluation.check(config)
 
 
 @pytest.mark.parametrize("num_episodes", [0, -3])

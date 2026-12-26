@@ -7,6 +7,7 @@ the port: the pristine pool, the schedule and the optimizer.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,6 +20,21 @@ from priml.baselines.mlsbench.dl.vision import (
 )
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
+)
+from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
+    after_writing,
+    captured_clone,
+    edited_scripts,
+    network_differs,
+    port_losses,
+    port_record,
+    port_updates,
+    reference_passes,
+    script_record,
+    script_updates,
+    task_settings,
+    traced,
+    write_script,
 )
 from priml.baselines.mlsbench.dl.vision.testing import (
     Returning,
@@ -44,20 +60,38 @@ def stand_in_lockstep(
     return {f"{name}/loss": torch.ones(2)}
 
 
-def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
-    """Every run is a stand-in; the runs themselves are tested elsewhere."""
-    zero = {"w": torch.zeros(2)}
-    lockstep: vision_upstream.Lockstep = (
-        {"settings/s/lockstep/x/loss": torch.zeros(2)},
-        [zero] * vision_reference.STEPS,
-    )
+def zero_lockstep(
+    script: object,
+    name: str,
+    trace: object,
+    *,
+    arch: str = "",
+    prefix: str = "",
+) -> vision_upstream.Lockstep:
+    """Stand in for a script's lockstep: a zero state per update, a loss."""
+    del script, trace, arch
+    states = [{"w": torch.zeros(2)} for _ in range(vision_reference.STEPS)]
+    return {f"{prefix}lockstep/{name}/loss": torch.zeros(2)}, states
+
+
+def setting_losses() -> list[str]:
+    """Return the key of each setting fork's lockstep loss."""
+    return [
+        f"settings/{setting}/lockstep/{name}/loss"
+        for setting in reference.SETTING_POOLS
+        for name in reference.POOLS
+    ]
+
+
+def scripted_sides() -> ScriptedSides:
+    """Return sides whose every run is a stand-in, each script named by its pool."""
     batch = {"media": torch.zeros(2), "label": torch.arange(2)}
     moved = {"media": torch.ones(2), "label": torch.arange(2)}
-    sides = ScriptedSides(
+    return ScriptedSides(
         {
-            upstream.variants: Returning(dict.fromkeys(reference.POOLS, object())),
-            vision_upstream.trace_main: Returning(vision_upstream.MainTrace()),
-            upstream.upstream_lockstep: Returning(lockstep),
+            upstream.variants: Returning({name: name for name in reference.POOLS}),
+            vision_upstream.trace_main: "trace of {}".format,
+            upstream.upstream_lockstep: zero_lockstep,
             upstream.upstream_record: Returning({"pool/x": torch.zeros(2)}),
             vision_upstream.upstream_batches: Returning(([[batch]], [[batch]])),
             vision_capture_reference.compare_full_size: Returning(
@@ -66,7 +100,7 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
             reference.port_record: Returning({"pool/x": torch.ones(2)}),
             reference.lockstep_record: stand_in_lockstep,
             reference.settings_lockstep_record: Returning(
-                {"settings/s/lockstep/x/loss": torch.ones(2)},
+                dict.fromkeys(setting_losses(), torch.ones(2)),
             ),
             reference.setting_lockstep_record: stand_in_lockstep,
             vision_reference.loader_batches: Returning(([[moved]], [[batch]])),
@@ -78,12 +112,12 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
             ),
         },
     )
-    captured = capture_reference.capture(tmp_path, tmp_path, sides=sides)
-    assert set(captured.record) == {
-        "pool/x",
-        "settings/s/lockstep/x/loss",
-        "settings/s/x/train",
-    }
+
+
+def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
+    captured = capture_reference.capture(tmp_path, tmp_path, sides=scripted_sides())
+    assert captured.sites == {}
+    assert set(captured.record) == {"pool/x", *setting_losses(), "settings/s/x/train"}
     assert captured.report == [
         "state: 1 tensors against 2",
         "pool/x: 2/2 differ",
@@ -92,7 +126,7 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
             for name in reference.POOLS
             for step in range(1, vision_reference.STEPS + 1)
         ),
-        "settings/s/lockstep/x/loss: 2/2 differ",
+        *(f"{loss}: 2/2 differ" for loss in sorted(setting_losses())),
         *(
             f"lockstep/{setting}/{name}/{step}: w: 2/2 differ"
             for setting in reference.SETTING_POOLS
@@ -104,20 +138,58 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     ]
 
 
+def pool_updates(
+    script: object,
+    name: str,
+    trace: vision_upstream.MainTrace,
+    *,
+    arch: str = "resnet56",
+    prefix: str = "",
+) -> vision_upstream.Lockstep:
+    """Stand in for a pool's lockstep, keyed under ``prefix`` and its name."""
+    key = f"{prefix}lockstep/{name}/"
+    return script_updates(script, name, trace, arch=arch, prefix=key)
+
+
+def test_a_capture_of_scripts_equal_to_the_port_reports_nothing(tmp_path: Path) -> None:
+    forks = [f"{s}/{n}" for s, names in reference.SETTING_POOLS.items() for n in names]
+    sides = ScriptedSides(
+        {
+            upstream.variants: partial(edited_scripts, names=reference.POOLS),
+            vision_upstream.trace_main: traced,
+            upstream.upstream_lockstep: pool_updates,
+            upstream.upstream_record: script_record,
+            vision_upstream.upstream_batches: reference_passes,
+            vision_capture_reference.compare_full_size: partial(
+                network_differs,
+                port="avg",
+            ),
+            reference.port_record: Returning(port_record(reference.POOLS)),
+            reference.lockstep_record: port_updates,
+            reference.settings_lockstep_record: Returning(port_losses(forks)),
+            reference.setting_lockstep_record: port_updates,
+            vision_reference.loader_batches: partial(
+                after_writing,
+                value=reference_passes("avg"),
+            ),
+            vision_capture_reference.compare_task_settings: task_settings,
+        },
+    )
+    captured = capture_reference.capture(write_script(tmp_path), tmp_path, sides=sides)
+    assert captured.report == []
+    loader = reference_passes("avg")[0][0][0]["label"]
+    assert torch.equal(captured.record["settings/loader"], loader)
+
+
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
-    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
-    sides = ScriptedSides({capture_reference.capture: stand_in})
-    root, out = tmp_path / "root", tmp_path / "out"
-    argv = ["--root", str(root), "--out", str(out)]
+    sides = ScriptedSides({capture_reference.capture: captured_clone})
+    out = tmp_path / "out"
+    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
     assert capture_reference.main(argv, sides=sides) == 0
-    [((given, scratch), keywords)] = stand_in.calls
-    assert "capture-reference-" in str(scratch)
-    assert (given, keywords) == (root, {"sides": sides})
-    assert read_tensors(out / "reference.pt").keys() == {"x"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+    assert read_tensors(out / "reference.pt").keys() == {"clone"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
 
 
 def test_help_describes_this_capture() -> None:

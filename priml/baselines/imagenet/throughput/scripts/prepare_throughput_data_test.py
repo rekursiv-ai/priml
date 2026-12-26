@@ -17,7 +17,10 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.imagenet.throughput.experiments import exp000
 from priml.baselines.imagenet.throughput.scripts import prepare_throughput_data
+from priml.data.pipeline.batching import Batcher
+from priml.data.pipeline.dataset import DataPipeline
 from priml.lib.testing.checks import assert_help_without_docstring
 from priml.testing.golden import assert_tensor_golden
 
@@ -118,6 +121,13 @@ def test_synthetic_pixels_are_pinned_by_the_seed(regenerate_b4b: bool) -> None:
         )
         for i in range(2)
     }
+    # Few seeds draw a 0 in the colour field; 14 does, so the field's low end is pinned.
+    record["grid"] = torch.from_numpy(
+        prepare_throughput_data.synthetic_pixels(
+            np.random.default_rng(14),
+            sides=(16, 16),
+        ),
+    )
 
     assert_tensor_golden(GOLDEN, record, regenerate=regenerate_b4b)
 
@@ -181,18 +191,66 @@ def test_stage_writes_the_synthetic_set(
         "synthetic_pixels",
         partial(_recording_pixels, []),
     )
+    directory = tmp_path / "datasets" / "throughput"
 
     train = prepare_throughput_data.stage(
-        tmp_path,
+        directory,
         source=None,
         num_images=3,
         num_classes=2,
     )
 
-    assert train == tmp_path / "train"
+    assert train == directory / "train"
     assert [len(images) for images in _staged(train).values()] == [2, 1]
-    assert list(tmp_path.iterdir()) == [train]
+    assert list(directory.iterdir()) == [train]
     assert train.stat().st_mode & 0o777 == 0o755
+
+
+def test_stage_accepts_every_synset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        prepare_throughput_data,
+        "synthetic_pixels",
+        partial(_recording_pixels, []),
+    )
+
+    train = prepare_throughput_data.stage(
+        tmp_path,
+        source=None,
+        num_images=1,
+        num_classes=1000,
+    )
+
+    assert [len(images) for images in _staged(train).values()] == [1]
+
+
+def test_stage_builds_on_the_filesystem_it_renames_within(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parents: list[Path] = []
+    monkeypatch.setattr(
+        prepare_throughput_data,
+        "write_synthetic",
+        partial(_record_parent, parents),
+    )
+
+    _stage_synthetic(tmp_path, 1)
+
+    assert parents == [tmp_path]
+
+
+def _record_parent(
+    parents: list[Path],
+    train: Path,
+    *,
+    num_images: int,
+    num_classes: int,
+) -> None:
+    del num_images, num_classes
+    parents.append(train.parent)
 
 
 def _write_one_then_fail(train: Path, *, num_images: int, num_classes: int) -> None:
@@ -420,6 +478,24 @@ def test_main_forwards_every_flag(tmp_path: Path) -> None:
         source=tmp_path / "imagenet",
         num_images=3,
         num_classes=2,
+    )
+
+
+def test_main_defaults_to_sixteen_of_exp000s_batches() -> None:
+    pipeline = exp000().pipeline
+    assert isinstance(pipeline, DataPipeline.Config)
+    (batcher,) = (p for p in pipeline.processors if isinstance(p, Batcher.Config))
+    with (
+        patch.object(sys, "argv", ["prepare_throughput_data"]),
+        patch.object(prepare_throughput_data, "stage") as stage,
+    ):
+        assert prepare_throughput_data.main() == 0
+
+    stage.assert_called_once_with(
+        prepare_throughput_data.default_directory(),
+        source=None,
+        num_images=16 * batcher.size,
+        num_classes=16,
     )
 
 

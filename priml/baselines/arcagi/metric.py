@@ -465,14 +465,14 @@ class CanonicalPassK:
         }
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
-        """Restore ballots produced by :meth:`state_dict`.
+        """Replace everything accumulated with ballots from :meth:`state_dict`.
 
         Args:
           state_dict: Saved ``hmap`` and ``preds``.
 
         """
         state = cast(CanonicalPassK.StateDict, state_dict)
-        self._hmap = {
+        hmap = {
             name: _grid_shape(shape)
             for name, shape in from_plain(
                 state.get("hmap"),
@@ -480,13 +480,16 @@ class CanonicalPassK:
                 default=dict[str, object](),
             ).items()
         }
-        self._preds = {
+        preds = {
             name: {
                 ih: [(str(h), from_plain(q, float)) for h, q in vs]
                 for ih, vs in by_input.items()
             }
             for name, by_input in state.get("preds", {}).items()
         }
+        self.reset()
+        self._hmap = hmap
+        self._preds = preds
 
     def _rule_scores(self, tasks: Sequence[TaskScore]) -> dict[str, float]:
         """Score every configured rule at every K."""
@@ -548,10 +551,7 @@ class CanonicalPassK:
         dist.all_gather(sizes, size)
         max_size = max(int(size_t.item()) for size_t in sizes)
         send = torch.zeros(max_size, dtype=torch.uint8, device=device)
-        send[: len(payload)] = torch.frombuffer(
-            bytearray(payload),
-            dtype=torch.uint8,
-        ).to(device)
+        send[: len(payload)] = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
         recv = [torch.empty_like(send) for _ in sizes]
         dist.all_gather(recv, send)
         merged: _Preds = {}
@@ -1119,7 +1119,7 @@ def _model_output_header_width(*, out_width: int, media_len: int, k_steps: int) 
 
 # An integer token tensor narrows to uint8 by wrapping, as the reference voted on.
 def _uint8_rows(values: Tensor) -> list[NDArray[np.uint8]]:
-    array = values.numpy().astype(np.uint8)
+    array = values.to(torch.uint8).numpy()
     return list(cast("Iterable[NDArray[np.uint8]]", array))
 
 

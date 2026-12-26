@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import TYPE_CHECKING, Final, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hashlib
 import math
@@ -29,6 +30,7 @@ from priml.baselines.casmi2026.dreams import (
     modal_adduct,
     safe_tail,
 )
+from priml.baselines.casmi2026.isolated import adduct_index
 from priml.baselines.casmi2026.model import DreamAttention, DreamsFP, FPNet
 from priml.baselines.casmi2026.model_test import tiny_dreams
 from priml.baselines.casmi2026.peaks import prepare_peaks
@@ -195,9 +197,14 @@ def test_bank_keeps_or_averages_the_model_axis_of_single_and_merged_items(
         assert np.array_equal(mean[0], torch.from_numpy(logits).mean(0).numpy())
         assert np.array_equal(mean[1], torch.from_numpy(elements).mean(0).numpy())
     views = bank.views(spectra, merged_counts=[0, 12, 2, 1])
-    assert np.array_equal(views.single, bank.predict(single, each=True)[0])
-    assert np.array_equal(views.merged_elements, bank.predict(merged, each=True)[1])
+    for actual, expected in zip(
+        (views.single, views.single_elements, views.merged, views.merged_elements),
+        (*bank.predict(single, each=True), *bank.predict(merged, each=True)),
+        strict=True,
+    ):
+        assert np.array_equal(actual, expected)
     assert views.modes.tolist() == [1, -1]
+    assert views.modes.dtype == np.float32
     assert [array.shape for array in bank.predict([], each=True)] == [
         (3, 0, 7),
         (3, 0, 10),
@@ -205,10 +212,82 @@ def test_bank_keeps_or_averages_the_model_axis_of_single_and_merged_items(
     assert [array.shape for array in bank.predict([])] == [(0, 7), (0, 10)]
 
 
+def test_merged_items_pool_the_conditioning_of_one_polarity(tmp_path: Path) -> None:
+    config = save_bank(tmp_path, [0])
+    config.batch_size = 1
+    single, merged = config.make().items(mixed_polarity_spectra())
+    sodium, deprotonated = adduct_index("[M+Na]+"), adduct_index("[M-H]-")
+    negative = (deprotonated, 80.0, 0.0, 0.0, -1.0)
+    assert [
+        (item.adduct, item.precursor, item.energy, item.energy_known, item.mode)
+        for item in (*single, *merged)
+    ] == [
+        (sodium, 100.0, 10.0, 1.0, 1.0),
+        (sodium, 110.0, 30.0, 1.0, 1.0),
+        negative,
+        (sodium, 105.0, 20.0, 1.0, 1.0),
+        negative,
+    ]
+
+
+def test_merged_items_keep_the_stronger_normalized_peak_of_a_near_duplicate(
+    tmp_path: Path,
+) -> None:
+    merged = save_bank(tmp_path, [0]).make().items(mixed_polarity_spectra())[1]
+    assert [item.mass.tolist() for item in merged] == [[20, 30, 40], [10, 20]]
+    assert [item.intensity.tolist() for item in merged] == [[0.5, 1, 1], [0.5, 1]]
+
+
+def mixed_polarity_spectra() -> list[SpectrumRequest]:
+    """Return two positive spectra sharing a peak near 40 Da and a negative one."""
+    return [
+        {
+            "mz": [20.0, 40.0],
+            "it": [1.0, 4.0],
+            "prec": 100.0,
+            "adduct": "[M+Na]+",
+            "mode": "positive",
+            "ce": 10.0,
+        },
+        {
+            "mz": [30.0, 40.001],
+            "it": [2.0, 1.0],
+            "prec": 110.0,
+            "adduct": "[M+Na]+",
+            "mode": "positive",
+            "ce": 30.0,
+        },
+        {
+            "mz": [10.0, 20.0],
+            "it": [4.0, 16.0],
+            "prec": 80.0,
+            "adduct": "[M-H]-",
+            "mode": "negative",
+            "ce": None,
+        },
+    ]
+
+
 def test_merged_adduct_breaks_observation_ties_by_training_frequency() -> None:
     adducts = ["[2M+Na]+", "[M+H]+"]
     assert merged_adduct(adducts) == "[M+H]+"
     assert merged_adduct(adducts[::-1]) == "[M+H]+"
+
+
+def test_tied_adducts_rank_from_most_to_least_frequent_with_unknown_labels_last() -> (
+    None
+):
+    ordered = (
+        *("[M+H]+", "[M-H]-", "[2M+Na]+", "[M+Na]+", "[2M+H]+", "[M+CH2O2-H]-"),
+        *("[2M-H]-", "[M+NH4]+", "[M+Cl]-", "[M-H2O+H]+", "[M+K]+", "[M]+"),
+        *("[M+C2H4O2-H]-", "[M-2H2O+H]+", "[M+2H]2+", "[2M+Na-2H]-"),
+        *("[2M+CH2O2-H]-", "[M-H2O]+", "[M-CH3]-", "[M-2H]-", "[M]-", "[2M+NH4]+"),
+        *("[M-H2O-H]-", "[M-H5O3]+", "[2M+C2H4O2-H]-", "[M+C2H4N]+", "[M+3H]3+"),
+        *("[M+2Na-H]+", "[2M+K]+", "[M-H2]2-", "[M+Ca]2+", "[M+CH5O]+"),
+        *("[M-H2N]+", "[M+HNa]2+", "[M+Li]+", "[2M+unknown]+"),
+    )
+    for frequent, rare in pairwise(ordered):
+        assert merged_adduct([rare, frequent]) == frequent
 
 
 def test_bank_metadata_adduct_and_validation_boundaries(tmp_path: Path) -> None:
@@ -226,8 +305,10 @@ def test_bank_metadata_adduct_and_validation_boundaries(tmp_path: Path) -> None:
     bank = config.make()
     single, merged = bank.items(spectra, merged_counts=[0, 12, 2, 1])
     assert single[0].merged_count == 0
-    assert len(merged) == 2
-    assert len(bank.items([])[1]) == 0
+    assert [item.mode for item in single] == [1, -1, -1, -1]
+    assert [item.mode for item in merged] == [1, -1]
+    assert [item.mode for item in bank.items(spectra[2:])[1]] == [-1]
+    assert bank.items([]) == ([], [])
     config = MainBank.Config()
     with pytest.raises(ValueError, match="at least one"):
         config.make()
@@ -267,7 +348,7 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
     with pytest.raises(ValueError, match="requires its SHA256 pin"):
         wrong.make()
     wrong.sha256, wrong.model = pinned.sha256, tiny_fpnet()
-    with pytest.raises(ValueError, match="Unknown neural checkpoint architecture"):
+    with pytest.raises(ValueError, match=r"architecture 'dreams_fp' for FPNet\.Config"):
         wrong.make()
     declared = pinned.model
     assert isinstance(declared, DreamsFP.Config)
@@ -280,6 +361,7 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
         ("arch", "unknown"),
         ("fcfg", {"cond_target": "all"}),
         ("bcfg", {"graphormer": "direct"}),
+        ("bcfg", {"pad_mode": "causal"}),
     ):
         original = checkpoint[name]
         checkpoint[name] = value
@@ -295,6 +377,81 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
     declared_fpnet.model.channels_hidden = 16
     with pytest.raises(ValueError, match="geometry"):
         declared_fpnet.make()
+
+
+def test_an_fpnet_checkpoint_without_a_head_count_has_eight(tmp_path: Path) -> None:
+    path = tmp_path / "model.pt"
+    checkpoint = source_checkpoint(index=0)
+    del checkpoint["heads"]
+    torch.save(checkpoint, path)
+    config = checkpoint_config(path, index=0)
+    with pytest.raises(ValueError, match="geometry"):
+        config.make()
+    assert isinstance(config.model, FPNet.Config)
+    set_heads(config.model.block.attn, 8)
+    assert isinstance(config.make().model, FPNet)
+
+
+def test_a_dreams_checkpoint_may_omit_the_released_conditioning_and_attention(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "model.pt"
+    checkpoint = source_checkpoint(index=2)
+    fcfg = cast(dict[str, object], checkpoint["fcfg"])
+    bcfg = cast(dict[str, object], checkpoint["bcfg"])
+    del fcfg["cond_target"]
+    for name in ("graphormer", "pad_mode", "attn_fp32"):
+        del bcfg[name]
+    torch.save({**checkpoint, "fcfg": fcfg, "bcfg": bcfg}, path)
+    config = checkpoint_config(path, index=2)
+    config.dtype_autocast = torch.bfloat16
+    assert isinstance(config.make().model, DreamsFP)
+
+
+def test_a_checkpoint_without_polarity_shift_needs_a_model_without_one(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "model.pt"
+    checkpoint = source_checkpoint(index=2)
+    fcfg = cast(dict[str, object], checkpoint["fcfg"])
+    torch.save({**checkpoint, "fcfg": {**fcfg, "neg_shift": False}}, path)
+    config = checkpoint_config(path, index=2)
+    with pytest.raises(ValueError, match="polarity shift"):
+        config.make()
+    assert isinstance(config.model, DreamsFP.Config)
+    config.model.negative_mass_shift = 0.0
+    assert isinstance(config.make().model, DreamsFP)
+
+
+def test_checkpoint_holding_arbitrary_objects_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    path = tmp_path / "model.pt"
+    torch.save({**source_checkpoint(index=0), "extra": tmp_path}, path)
+    with pytest.raises(pickle.UnpicklingError, match="weights_only"):
+        checkpoint_config(path, index=0).make()
+
+
+def test_checkpoint_saved_on_cuda_loads_on_a_host_without_a_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            torch.serialization,
+            "location_tag",
+            Mock(return_value="cuda:0"),
+        )
+        [config] = save_bank(tmp_path, [0]).checkpoints
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    loaded = config.make().model.released_state()
+    saved = cast(dict[str, Tensor], source_checkpoint(index=0)["model"])
+    assert loaded.keys() == saved.keys()
+    for name, tensor in loaded.items():
+        assert tensor.device.type == "cpu"
+        assert torch.equal(tensor, saved[name])
 
 
 def test_checkpoint_path_resolves_beneath_its_base_dir(tmp_path: Path) -> None:
@@ -341,7 +498,7 @@ def test_dreams_precision_recipe_preserves_training_only_under_bfloat16(
     attention = block.attn
     assert isinstance(attention, DreamAttention.Config)
     attention.precision.dtype = torch.float32 if expected else None
-    assert config.make().model is not None
+    assert config.make().dtype_autocast is dtype
     attention.precision.dtype = None if expected else torch.float32
     with pytest.raises(ValueError, match="attention precision"):
         config.make()
@@ -361,9 +518,33 @@ def test_neural_items_consume_source_ce_n_without_an_override(tmp_path: Path) ->
         ):
             assert torch.equal(left, right)
     assert [item.merged_count for item in bank.items(bank_spectra())[0]] == [1] * 4
+    with pytest.raises(ValueError, match="shorter"):
+        bank.items(spectra, merged_counts=[1, 2, 3])
+
+
+def test_bank_places_its_models_and_inputs_on_the_configured_device(
+    tmp_path: Path,
+) -> None:
+    config = save_bank(tmp_path, [0, 2])
+    config.device = "meta"
+    bank = config.make()
+    inputs = collate_main(bank.items(bank_spectra())[0], device=config.device)
+    parameters = [each for model in bank.models for each in model.parameters()]
+    assert {tensor.device.type for tensor in (*inputs, *parameters)} == {"meta"}
 
 
 LIMIT: Final = 25
+
+
+def test_equal_masses_keep_their_stored_order_nearest_mass_first(
+    tmp_path: Path,
+) -> None:
+    np.save(tmp_path / "dreams_np_mass.npy", np.array([99.9995, 100.0002] * 20))
+    np.save(tmp_path / "dreams_np_smiles.npy", np.array(["C"] * 40))
+    store = DreamsStore.load(tmp_path)
+    assert store is not None
+    expected = [*range(1, 40, 2), *range(0, 40, 2)]
+    assert store.select(100.0).rows.tolist() == expected
 
 
 def test_store_selects_the_relative_window_in_distance_order(tmp_path: Path) -> None:
@@ -461,6 +642,21 @@ def test_safe_tail_retains_all_ten_audit_fields_and_original_identity_ranks() ->
             identity=identity,
             limit=LIMIT,
         )
+
+
+def test_a_repeated_candidate_is_promoted_only_past_its_earliest_place() -> None:
+    candidates, audit = safe_tail(
+        "m",
+        ["A", "B", "a"],
+        [],
+        target=100.0,
+        identity=identity,
+        limit=LIMIT,
+    )
+    assert candidates == ["A", "B"]
+    assert audit is not None
+    assert audit["duplicate_count"] == 1
+    assert audit["promoted_original"] == 0
 
 
 def test_missing_store_is_optional_and_present_invalid_store_is_deferred(

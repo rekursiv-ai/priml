@@ -16,7 +16,7 @@ import inspect
 import io
 import logging
 
-from treekle import json_loads
+from treekle import json_dumps, json_loads
 
 import numpy as np
 import pytest
@@ -264,6 +264,43 @@ def test_counts_are_validated_before_the_destination_is_created(
     assert not (tmp_path / "data").exists()
 
 
+@pytest.mark.parametrize("copies_per_puzzle", [0, 2])
+@pytest.mark.parametrize("box_shape", [(3, 1), (3, 9), (3, 2), (3, 0), (-3, -3)])
+def test_a_box_that_does_not_hold_one_rows_cells_is_refused(
+    tmp_path: Path,
+    csv_dir: Path,
+    box_shape: tuple[int, int],
+    copies_per_puzzle: int,
+) -> None:
+    with pytest.raises(ValueError, match="box"):
+        prepare_data.prepare(
+            tmp_path / "data",
+            num_puzzles=2,
+            copies_per_puzzle=copies_per_puzzle,
+            csv_directory=csv_dir,
+            spec=SudokuSpec(box_shape=box_shape),
+        )
+    assert not (tmp_path / "data").exists()
+
+
+def test_a_spec_given_as_lists_reuses_a_standard_corpus(
+    tmp_path: Path,
+    csv_dir: Path,
+) -> None:
+    out = tmp_path / "data"
+    for spec in (
+        SudokuSpec(),
+        SudokuSpec().update(grid_shape=[9, 9], box_shape=[3, 3]),
+    ):
+        assert out == prepare_data.prepare(
+            out,
+            num_puzzles=2,
+            copies_per_puzzle=1,
+            csv_directory=csv_dir,
+            spec=spec,
+        )
+
+
 def test_a_malformed_row_is_reported_by_line(tmp_path: Path) -> None:
     csv_path = tmp_path / "source.csv"
     csv_path.write_text(
@@ -305,6 +342,59 @@ def test_a_rebuild_with_different_parameters_is_refused(
             )
     bounds = read_split_arrays(tmp_path / "data" / "train").group_indices
     assert bounds.tolist() == [0, 2, 4]
+
+
+def test_a_corpus_built_for_other_boxes_is_refused(tmp_path: Path) -> None:
+    built = _prepare_six_by_six(tmp_path, box_shape=(2, 3))
+    files = {path: path.read_bytes() for path in built.glob("*/*")}
+    with pytest.raises(ValueError, match="was built with"):
+        _prepare_six_by_six(tmp_path, box_shape=(3, 2))
+    assert _prepare_six_by_six(tmp_path, box_shape=(2, 3)) == built
+    assert {path: path.read_bytes() for path in built.glob("*/*")} == files
+
+
+def test_a_corpus_that_names_no_box_is_not_reused_for_rectangular_boxes(
+    tmp_path: Path,
+) -> None:
+    built = _prepare_six_by_six(tmp_path, box_shape=(2, 3))
+    marker = built / "train" / "dataset.json"
+    recorded = json_loads(marker.read_text(), dict[str, object])
+    recorded.pop("box_shape", None)
+    marker.write_text(json_dumps(recorded))
+    with pytest.raises(ValueError, match="was built with"):
+        _prepare_six_by_six(tmp_path, box_shape=(2, 3))
+
+
+def _prepare_six_by_six(root: Path, *, box_shape: tuple[int, int]) -> Path:
+    """Prepare one 6x6 puzzle and one copy of it under ``root / "data"``."""
+    answer = "123456456123231564564231312645645312"
+    row = f"s,.{answer[1:]},{answer},1"
+    for split in ("train", "test"):
+        (root / f"{split}.csv").write_text(f"source,question,answer,rating\n{row}\n")
+    return prepare_data.prepare(
+        root / "data",
+        num_puzzles=1,
+        copies_per_puzzle=1,
+        csv_directory=root,
+        spec=SudokuSpec(grid_shape=(6, 6), box_shape=box_shape, vocab_size=8),
+    )
+
+
+def test_a_standard_corpus_keeps_the_marker_that_names_no_box(
+    tmp_path: Path,
+    csv_dir: Path,
+) -> None:
+    out = prepare_data.prepare(
+        tmp_path / "data",
+        num_puzzles=2,
+        copies_per_puzzle=1,
+        csv_directory=csv_dir,
+    )
+    assert (out / "train" / "dataset.json").read_text() == (
+        '{"vocab_size": 11, "seq_len": 81, '
+        f'"revision": "{prepare_data.SOURCE_REVISION}", '
+        '"seed": 42, "num_puzzles": 2, "copies_per_puzzle": 1}'
+    )
 
 
 def test_a_non_default_spec_is_what_the_build_writes(
@@ -476,6 +566,30 @@ def test_transform_applies_the_seeded_permutations(
     assert actual_puzzle.dtype == actual_solution.dtype == np.int64
     assert np.array_equal(actual_puzzle, expected_puzzle)
     assert np.array_equal(actual_solution, expected_solution)
+
+
+def test_transform_keeps_rectangular_boxes_valid() -> None:
+    spec = SudokuSpec(grid_shape=(6, 6), box_shape=(2, 3), vocab_size=8)
+    solution = np.array(
+        [[(c + 3 * (r % 2) + r // 2) % 6 + 1 for c in range(6)] for r in range(6)],
+        dtype=np.int64,
+    )
+    rng = np.random.default_rng(0)
+    digits = set(range(1, 7))
+    for _ in range(8):
+        _, moved = prepare_data._transform(
+            solution,
+            solution=solution,
+            spec=spec,
+            rng=rng,
+        )
+        grid = cast("list[list[int]]", moved.tolist())
+        assert all(set(row) == digits for row in grid)
+        assert all(set(column) == digits for column in zip(*grid, strict=True))
+        for top in range(0, 6, 2):
+            for left in range(0, 6, 3):
+                box = [row[left : left + 3] for row in grid[top : top + 2]]
+                assert {digit for row in box for digit in row} == digits
 
 
 def test_split_creation_handles_nested_output_and_keeps_original(

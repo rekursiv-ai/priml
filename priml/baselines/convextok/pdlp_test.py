@@ -14,9 +14,8 @@ both solves still restart at the 200 check and run past 210.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, NamedTuple, override
 
-import inspect
 import math
 import re
 
@@ -44,6 +43,8 @@ from priml.baselines.convextok.testing import TESTDATA, npz, pdlp_program
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import numpy as np
 
 
@@ -306,14 +307,20 @@ def test_compiles_updates_when_the_program_is_cuda(
     assert compile_calls == [True]
 
 
-def test_compiled_updates_wrap_each_eager_update_once() -> None:
+def test_compiled_updates_wrap_each_eager_update_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The CUDA path compiles the CPU reference updates, built once per process."""
-    compiled = pdlp._compiled_updates()
+    monkeypatch.setattr(torch, "compile", _Compiled)
+    pdlp._compiled_updates.cache_clear()
+    try:
+        compiled = pdlp._compiled_updates()
+        assert pdlp._compiled_updates() is compiled
+    finally:
+        pdlp._compiled_updates.cache_clear()
 
-    assert pdlp._compiled_updates() is compiled
-    assert all(
-        update is not eager and inspect.unwrap(update) is eager
-        for update, eager in zip(compiled, pdlp._UPDATES, strict=True)
+    assert compiled == tuple(
+        _Compiled(update, fullgraph=True) for update in pdlp._UPDATES
     )
 
 
@@ -632,6 +639,13 @@ class _CompiledUpdates:
         return pdlp._UPDATES
 
 
+class _Compiled(NamedTuple):
+    """What ``torch.compile`` was asked to compile."""
+
+    function: Callable[..., object]
+    fullgraph: bool
+
+
 class _CheckIntervals:
     def __call__(self, iteration: int) -> int:
         return {6: 9, 9: 1, 10: 10, 11: 9}.get(iteration, 100)
@@ -752,11 +766,22 @@ def test_invalid_settings_are_rejected_at_construction(
 def test_unit_restart_period_decides_a_restart_every_iteration() -> None:
     config = Pdlp.Config()
     config.restart_period = 1
-    config.iteration_limit = 2
+    config.iteration_limit = 3
 
     result = config.make()(_small_program())
 
-    assert result.iterations == 2
+    assert result.iterations == 3
+    assert not result.optimal
+
+
+def test_a_zero_limit_and_tolerance_check_the_start_alone() -> None:
+    config = Pdlp.Config()
+    config.iteration_limit = 0
+    config.tolerance = 0.0
+
+    result = config.make()(_small_program())
+
+    assert result.iterations == 0
     assert not result.optimal
 
 

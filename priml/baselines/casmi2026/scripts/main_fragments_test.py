@@ -82,9 +82,12 @@ def test_writer_retains_all_rows_bounded_batches_and_empty_arrays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(main_fragments, "FragmentChemistry", _Graphs)
-    request, output = tmp_path / "input.parquet", tmp_path / "output"
+    request, output = tmp_path / "input.parquet", tmp_path / "nested" / "output"
     values = ["CC"] * 257 + ["invalid"]
-    parquet.write_table(Table.from_pydict({"smiles": values}), request)
+    parquet.write_table(
+        Table.from_pydict({"unrelated": list(range(258)), "smiles": values}),
+        request,
+    )
     main_fragments.prepare_main_fragments(
         request,
         output=output,
@@ -127,6 +130,12 @@ def test_writer_retains_all_rows_bounded_batches_and_empty_arrays(
         main_fragments.prepare_main_fragments(
             request,
             output=output,
+            version=IDENTITY_RDKIT,
+        )
+    with pytest.raises(ValueError, match="aliases protected input"):
+        main_fragments.prepare_main_fragments(
+            request,
+            output=request,
             version=IDENTITY_RDKIT,
         )
     parquet.write_table(Table.from_pydict({"smiles": []}), request)

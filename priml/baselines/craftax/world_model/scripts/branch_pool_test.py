@@ -20,6 +20,7 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture.branches import read_pool
 from priml.baselines.craftax.world_model.scripts import branch_pool
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 
 
 def _corpus(root: Path) -> Path:
@@ -63,6 +64,21 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
     return branch_pool.main()
 
 
+@pytest.mark.parametrize("flags", [("--arm", "2"), ("--output", "pool.jsonl")])
+def test_main_needs_an_arm_and_an_output(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "--root", ".", *flags)
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(branch_pool.main)
+    assert "\nExample:\n" in text
+    assert "exec uv" not in text
+
+
 def test_pool_holds_every_point_in_each_copy_shuffled_by_its_seed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -96,7 +112,7 @@ def test_window_limits_how_long_after_an_entry_times_are_taken(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     corpus = _corpus(tmp_path)
-    output = tmp_path / "pool.jsonl"
+    output = tmp_path / "new" / "pools" / "pool.jsonl"
     args = ["--corpus", str(corpus), "--arm", "2", "--floors", "5", "--spacing"]
     args += ["500", "--window", "5=1000", "--output", str(output)]
     assert _run(monkeypatch, *args) == 0

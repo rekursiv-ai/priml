@@ -12,19 +12,24 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Final
+from unittest import mock
 
 import random
 import sys
 import types
 
+from torch import nn
+
+import numpy as np
 import torch
 
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import Returning
 from priml.baselines.mlsbench.tl.membership_inference_defense import reference, upstream
-from priml.testing.golden import read_tensors
+from priml.testing.golden import read_tensors, rng_fingerprint
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -61,6 +66,10 @@ class ResNet(nn.Module):
         return self.fc(torch.relu(self.conv(x)).mean((2, 3)))
 
 
+class VGG(nn.Module):
+    VGG16_CFG = []
+
+
 def build_model(arch, num_classes):
     if arch not in ("resnet20", "vgg16bn", "mobilenetv2"):
         raise ValueError(f"Unknown architecture: {arch}")
@@ -79,12 +88,13 @@ def get_dataset(dataset, data_root, augment=False):
     transform = transforms.Compose(
         [*steps, transforms.ToTensor(), transforms.Normalize(*stats)]
     )
-    train = torchvision.datasets.CIFAR10(
-        root=data_root, train=True, download=False, transform=transform
-    )
-    test = torchvision.datasets.CIFAR10(
-        root=data_root, train=False, download=False, transform=transform
-    )
+    split = {
+        "cifar10": torchvision.datasets.CIFAR10,
+        "cifar100": torchvision.datasets.CIFAR100,
+        "fmnist": torchvision.datasets.FashionMNIST,
+    }[dataset]
+    train = split(root=data_root, train=True, download=False, transform=transform)
+    test = split(root=data_root, train=False, download=False, transform=transform)
     return train, test, 10
 
 
@@ -138,9 +148,10 @@ def main():
             defense.compute_loss(model(x), y, epoch).backward()
             optimizer.step()
         scheduler.step()
-    confidence_scores(model, test, None)
-    m, _ = confidence_scores(model, member_eval, None)
-    n, _ = confidence_scores(model, nonmember_eval, None)
+    device = torch.device("cpu")
+    confidence_scores(model, test, device)
+    m, _ = confidence_scores(model, member_eval, device)
+    n, _ = confidence_scores(model, nonmember_eval, device)
     print(f"TEST_METRICS mia_auc={auc_from_scores(m, n):.4f}")
 '''
 """A stand-in for the driver."""
@@ -159,7 +170,7 @@ EDITED: Final = {
     for name, body in {
         "erm": "F.cross_entropy(logits, labels)",
         "label_smoothing": "F.cross_entropy(logits, labels, label_smoothing=0.1)",
-        "confidence_penalty": "F.cross_entropy(logits, labels) * 2",
+        "confidence_penalty": "F.cross_entropy(logits, labels) * (epoch + 2)",
         "relaxloss": "(F.cross_entropy(logits, labels) - 1).abs()",
     }.items()
 }
@@ -199,31 +210,37 @@ def test_each_variant_imports_its_own_defense(tmp_path: Path) -> None:
     assert list(variants) == ["pristine", *upstream.EDITED]
     logits, label = reference.defense_cases()["low"]
     pristine, _ = upstream.defense_loss(variants["pristine"], logits, label, epoch=0)
-    doubled, _ = upstream.defense_loss(
+    scaled, _ = upstream.defense_loss(
         variants["confidence_penalty"],
         logits,
         label,
-        epoch=0,
+        epoch=2,
     )
-    assert torch.equal(doubled, pristine * 2)
+    assert torch.equal(scaled, pristine * 4)
     assert "custom_membership_defense" not in sys.modules
 
 
 def test_main_is_traced_update_by_update(tmp_path: Path) -> None:
     script = scripts(tmp_path)["pristine"]
+    argv = upstream.lockstep_argv("resnet20-cifar10")
+    argv[argv.index("--schedule-gamma") + 1] = "0.5"
     with vision_reference.seeded(vision_reference.SEED):
         trace = upstream.trace_main(
             script,
-            upstream.lockstep_argv("resnet20-cifar10"),
+            argv,
             build=upstream.linear_model,
             split=vision_reference.synthetic_split(),
         )
     assert trace.epochs == [0, 1]
-    assert trace.rates == [0.1, 0.1 * 0.1]
+    assert trace.rates == [0.1, 0.05]
     assert len(trace.states) == len(trace.losses) == 2
+    assert not torch.equal(trace.states[0]["1.weight"], trace.states[1]["1.weight"])
     indices = list(range(vision_reference.LOADER_IMAGES))
     random.Random(vision_reference.SEED).shuffle(indices)  # noqa: S311 -- The driver's shuffle.
     assert trace.subsets == [indices[:3], indices[:3], indices[3:]]
+    shuffled, members = torch.stack(trace.labels), torch.tensor([indices[:3]] * 2)
+    assert torch.equal(shuffled.sort().values, members.sort().values)
+    assert not torch.equal(shuffled, members)
     assert [len(s) for s, _ in trace.scores] == [7, 3, 4]
     assert trace.loaders[0]["num_workers"] == 4
     assert "TEST_METRICS" in trace.printed
@@ -243,14 +260,76 @@ def test_the_initial_run_stops_before_training(tmp_path: Path) -> None:
     assert list(trace.initial) == list(model.state_dict())
 
 
-def test_the_lockstep_record_has_the_ports_keys(tmp_path: Path) -> None:
-    record, states = upstream.upstream_lockstep(
-        scripts(tmp_path)["relaxloss"],
-        "relaxloss",
-    )
-    stored = read_tensors(DATA / "reference.pt")
-    assert record.keys() == {k for k in stored if k.startswith("lockstep/relaxloss/")}
-    assert len(states) == 2
+def test_the_initial_run_builds_by_architecture_and_notes_the_draws_so_far(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["pristine"]
+    with vision_reference.seeded(0):
+        trace, _ = upstream.initial_main(
+            script,
+            "vgg16bn-cifar100",
+            count=10,
+            build=_norm_named_by_architecture,
+        )
+    assert {name: len(value) for name, value in trace.initial.items()} == {
+        "vgg16bn.weight": 10,
+        "vgg16bn.bias": 10,
+    }
+    with vision_reference.seeded(vision_reference.SEED):
+        assert torch.equal(trace.draws, rng_fingerprint())
+
+
+def _norm_named_by_architecture(
+    script: object,
+    build_model: object,
+    arch: str,
+    classes: int,
+) -> nn.Module:
+    del script, build_model
+    return nn.ModuleDict({arch: nn.LayerNorm(classes)})
+
+
+def test_the_tiny_network_is_the_drivers_of_that_architecture(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["pristine"]
+    build_model = Returning(nn.Identity())
+    upstream.tiny_model(script, build_model, "vgg16bn", 3)
+    assert build_model.calls == [(("vgg16bn", 3), {})]
+
+
+def test_the_lockstep_record_has_the_ports_keys_and_dtypes(tmp_path: Path) -> None:
+    variants = scripts(tmp_path)
+    for name in ("confidence_penalty", "relaxloss"):
+        record, states = upstream.upstream_lockstep(variants[name], name)
+        assert {k: v.dtype for k, v in record.items()} == {
+            k: v.dtype
+            for k, v in read_tensors(DATA / "reference.pt").items()
+            if k.startswith(f"lockstep/{name}/")
+        }
+        assert record[f"lockstep/{name}/lr"].tolist() == [0.1, 0.1 * 0.1]
+        assert len(states) == 2
+
+
+def test_the_lockstep_metrics_are_the_accuracy_the_auc_the_gap_and_the_score(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["erm"]
+    results = [(np.array([0.5]), 0.5), (np.array([0.75]), 0.8), (np.array([0.25]), 0.1)]
+    scoring = mock.Mock(side_effect=results)
+    with (
+        mock.patch.object(script, "confidence_scores", scoring),
+        mock.patch.object(script, "auc_from_scores", Returning(0.75)),
+    ):
+        record, _ = upstream.upstream_lockstep(script, "erm")
+    assert record["lockstep/erm/accuracy"].tolist() == [0.5, 0.8, 0.1]
+    assert record["lockstep/erm/metrics"].tolist() == [
+        0.5,
+        0.75,
+        0.75 - 0.25,
+        0.5 - (0.75 - 0.5),
+    ]
+    assert [call.args[2] for call in scoring.call_args_list] == [
+        torch.device("cpu"),
+    ] * 3
 
 
 def test_the_pipelines_honor_the_augment_flag(tmp_path: Path) -> None:
@@ -279,8 +358,13 @@ def test_importing_a_driver_restores_a_defense_module_already_present(
 def test_the_recipe_arguments_are_the_settings_scripts() -> None:
     argv = upstream.recipe_argv("vgg16bn-cifar100")
     assert argv[:4] == ["--arch", "vgg16bn", "--dataset", "cifar100"]
+    assert argv[argv.index("--epochs") + 1] == str(reference.EPOCHS)
     shrunk = upstream.lockstep_argv("resnet20-cifar10")
     assert shrunk[shrunk.index("--epochs") + 1] == str(reference.LOCKSTEP_EPOCHS)
+    milestones = shrunk[
+        shrunk.index("--schedule-milestones") + 1 : shrunk.index("--schedule-gamma")
+    ]
+    assert milestones == [str(m) for m in reference.LOCKSTEP_MILESTONES]
 
 
 if __name__ == "__main__":

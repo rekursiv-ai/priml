@@ -72,10 +72,11 @@ def test_an_eval_is_one_fresh_evaluation_played_and_closed() -> None:
     assert step.made == []
     batches = list(loader)
 
-    assert len(batches) == len(step.made) == 1
-    assert batches[0]["played"] is step.made[0].played
-    assert batches[0]["metric_only"] is True
-    assert step.made[0].closed
+    (evaluator,) = step.made
+    assert batches == [
+        {"valid_count": 1, "metric_only": True, "played": evaluator.played},
+    ]
+    assert evaluator.closed
 
 
 def test_a_rank_past_zero_plays_no_evaluation_and_yields_one_empty_batch(

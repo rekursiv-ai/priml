@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
+
+import threading
 
 import numpy as np
 import pytest
@@ -83,9 +86,48 @@ def test_a_pool_round_trips_in_order(tmp_path: Path) -> None:
         )
         for episode, decision in ((3, 900), (0, 12), (3, 5))
     ]
-    pool = tmp_path / "pools" / "arm0-w1.jsonl"
+    pool = tmp_path / "branch" / "pools" / "arm0-w1.jsonl"
+    write_pool(pool, points[:1])
     write_pool(pool, points)
     assert read_pool(pool) == points
+
+
+@eager(world=tiny_world)
+def test_the_feeder_computes_each_start_once_and_none_past_its_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin = Mock(return_value=b"")
+    monkeypatch.setattr(replay, "origin", origin)
+    feeder = _feeder(tmp_path, ahead=2)
+    try:
+        assert feeder.start(0) is not None
+        assert feeder.start(1) is not None
+    finally:
+        feeder.close()
+    computed = [cast(int, call.kwargs["decision"]) for call in origin.call_args_list]
+    assert computed in ([1, 2], [1, 2, 3])
+
+
+@eager(world=tiny_world)
+def test_the_feeder_replays_on_its_own_threads_until_closed(tmp_path: Path) -> None:
+    before = set(threading.enumerate())
+    feeder = _feeder(tmp_path, ahead=4)
+    try:
+        assert feeder.start(0) is not None
+        replaying = set(threading.enumerate()) - before
+    finally:
+        feeder.close()
+    assert len(replaying) == 1
+    assert replaying.isdisjoint(threading.enumerate())
+
+
+def _feeder(root: Path, *, ahead: int) -> BranchFeeder:
+    """Return a one-thread feeder of four branches, before decisions 1 to 4."""
+    parent, _ = _parent(world_seed=5)
+    _write_branches(root, parents=(parent,), decisions=((0, 1), (0, 2), (0, 3), (0, 4)))
+    config = BranchFeeder.Config(pools=root / "pools", ahead=ahead, threads=1)
+    return BranchFeeder(config, arm=2, worker=1, first_episode=0)
 
 
 def test_a_parent_missing_from_the_pools_node_is_named(tmp_path: Path) -> None:
@@ -99,7 +141,7 @@ def test_a_parent_missing_from_the_pools_node_is_named(tmp_path: Path) -> None:
     )
     write_pool(tmp_path / "pools" / "arm2-w1.jsonl", [point])
     feeder = BranchFeeder(
-        BranchFeeder.Config(pools=tmp_path / "pools"),
+        BranchFeeder.Config(pools=tmp_path / "pools", ahead=1, threads=1),
         arm=2,
         worker=1,
         first_episode=0,
@@ -165,71 +207,97 @@ def test_a_parent_that_is_itself_a_branch_is_refused(tmp_path: Path) -> None:
 
 
 def test_the_feeder_hands_out_each_parents_state_then_none(tmp_path: Path) -> None:
-    # The parent is built, not played: 258 NOOPs on the tiny world, its state
-    # before decision 256 that world 256 ticks on, stored as its one snapshot.
-    # A start before 256 replays from the reset, one after it from the snapshot.
     with eager(world=tiny_world):
-        states, rng = replay.reset_world(5)
-        start = replay.Snapshot(decision=0, state=replay.save(states, rng))
-        env_state(states, 0).timestep = 256
-        snapshot = replay.Snapshot(decision=256, state=replay.save(states, rng))
-        parent = ReplayEpisode(
-            receipt=Receipt(
-                world_seed=5,
-                sampling_seed=3,
-                initial_state_hash=_hash(start),
-                arm=2,
-                split=0,
-            ),
-            actions=torch.zeros(258, dtype=torch.uint8),
-            hashes=torch.from_numpy(
-                np.array([_hash(start), _hash(snapshot), 0], np.uint64).view(np.int64),
-            ),
-            snapshots=zstd_compat.compress(
-                replay.xor_bytes(snapshot.state, right=start.state),
-            ),
-            floors=FloorTrace(changes=((0, 0),), died=False),
-            summary={},
+        first, snapshots = _parent(world_seed=5)
+        second, _ = _parent(world_seed=6)
+        points = _write_branches(
+            tmp_path,
+            parents=(first, second),
+            decisions=((0, 2), (0, 3), (0, 257), (0, 513), (1, 3)),
         )
-        shard = tmp_path / "train" / "arm2" / "w0"
-        shard.mkdir(parents=True)
-        line = write_replay_shard(
-            shard,
-            index=0,
+        config = BranchFeeder.Config(pools=tmp_path / "pools", ahead=2, threads=2)
+        feeder = BranchFeeder(config, arm=2, worker=1, first_episode=1)
+        try:
+            starts = [feeder.start(ordinal) for ordinal in range(1, 6)]
+        finally:
+            feeder.close()
+        origins = [
+            replay.origin(first, decision=3),
+            replay.origin(first, decision=257, snapshot=snapshots[0]),
+            replay.origin(first, decision=513, snapshot=snapshots[1]),
+            replay.origin(second, decision=3),
+        ]
+    *started, after = starts
+    assert after is None
+    assert [begun.world_seed for begun in started if begun is not None] == [5, 5, 5, 6]
+    for begun, point, origin in zip(started, points[1:], origins, strict=True):
+        assert begun is not None
+        assert begun.point == point.to_json()
+        assert begun.origin == origin
+
+
+def _parent(*, world_seed: int) -> tuple[ReplayEpisode, list[replay.Snapshot]]:
+    """Return an episode of 514 NOOPs and its snapshots before decisions 256 and 512."""
+    states, rng = replay.reset_world(world_seed)
+    start = replay.Snapshot(decision=0, state=replay.save(states, rng))
+    snapshots: list[replay.Snapshot] = []
+    for decision in (256, 512):
+        env_state(states, 0).timestep = decision
+        state = replay.save(states, rng)
+        snapshots.append(replay.Snapshot(decision=decision, state=state))
+    hashes = [*(_hash(snapshot) for snapshot in (start, *snapshots)), 0]
+    parent = ReplayEpisode(
+        receipt=Receipt(
+            world_seed=world_seed,
+            sampling_seed=3,
+            initial_state_hash=_hash(start),
+            arm=2,
+            split=0,
+        ),
+        actions=torch.zeros(514, dtype=torch.uint8),
+        hashes=torch.from_numpy(np.array(hashes, np.uint64).view(np.int64)),
+        snapshots=b"".join(
+            zstd_compat.compress(replay.xor_bytes(snapshot.state, right=start.state))
+            for snapshot in snapshots
+        ),
+        floors=FloorTrace(changes=((0, 0),), died=False),
+        summary={},
+    )
+    return parent, snapshots
+
+
+def _write_branches(
+    root: Path,
+    *,
+    parents: tuple[ReplayEpisode, ...],
+    decisions: tuple[tuple[int, int], ...],
+) -> list[BranchPoint]:
+    """Write each parent to its own shard and the pool of ``(parent, decision)`` points."""
+    directory = root / "train" / "arm2" / "w0"
+    directory.mkdir(parents=True)
+    lines = [
+        write_replay_shard(
+            directory,
+            index=index,
             episodes=[parent],
             stride=256,
             provenance={},
         )
-        decisions = [2, 3, 257]
-        points = [
-            BranchPoint(
-                directory=shard,
-                shard=line.shard,
-                episode=0,
-                decision=decision,
-                floor=0,
-                kind="time",
-            )
-            for decision in decisions
-        ]
-        write_pool(tmp_path / "pools" / "arm2-w1.jsonl", points)
-        config = BranchFeeder.Config(pools=tmp_path / "pools", ahead=2, threads=2)
-        feeder = BranchFeeder(config, arm=2, worker=1, first_episode=1)
-        try:
-            starts = [feeder.start(ordinal) for ordinal in (1, 2, 3)]
-        finally:
-            feeder.close()
-        origins = [
-            replay.origin(parent, decision=3),
-            replay.origin(parent, decision=257, snapshot=snapshot),
-        ]
-    *started, after = starts
-    assert after is None
-    for begun, ordinal, origin in zip(started, (1, 2), origins, strict=True):
-        assert begun is not None
-        assert begun.world_seed == 5
-        assert begun.point == points[ordinal].to_json()
-        assert begun.origin == origin
+        for index, parent in enumerate(parents)
+    ]
+    points = [
+        BranchPoint(
+            directory=directory,
+            shard=lines[parent].shard,
+            episode=0,
+            decision=decision,
+            floor=0,
+            kind="time",
+        )
+        for parent, decision in decisions
+    ]
+    write_pool(root / "pools" / "arm2-w1.jsonl", points)
+    return points
 
 
 def _hash(snapshot: replay.Snapshot) -> int:

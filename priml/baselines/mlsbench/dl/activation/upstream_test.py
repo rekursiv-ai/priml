@@ -12,7 +12,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
+import math
+import sys
+
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.activation import reference, upstream
@@ -20,6 +25,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
 from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
 from priml.testing.golden import read_tensors
 
@@ -133,17 +139,38 @@ def test_each_variant_carries_its_baselines_activation(tmp_path: Path) -> None:
     assert torch.equal(record["activation/silu/grad"], (x > 0).float() * 2)
 
 
-def test_main_is_traced_at_the_resnet20_cifar10_setting(tmp_path: Path) -> None:
-    trace = upstream.trace_setting(scripts(tmp_path)["relu"])
+def test_main_is_traced_at_the_resnet20_cifar10_setting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = scripts(tmp_path)["relu"]
+    original, argv = script.main, list[str]()
+
+    def main() -> None:
+        argv.extend(sys.argv)
+        original()
+
+    monkeypatch.setattr(script, "main", main)
+    trace = upstream.trace_setting(script)
+    assert argv[1:5] == ["--arch", "resnet20", "--dataset", "cifar10"]
     assert len(trace.rates) == 200
     assert trace.settings["momentum"] == 0.9
     assert list(trace.state) == ["conv.weight", "conv.bias", "fc.weight", "fc.bias"]
+    assert len(trace.state["fc.bias"]) == 10
 
 
-def test_lockstep_records_two_updates(tmp_path: Path) -> None:
+def test_lockstep_records_two_updates_annealed_as_main_anneals_them(
+    tmp_path: Path,
+) -> None:
     script = scripts(tmp_path)["gelu"]
     trace = upstream.trace_setting(script)
-    record, states = upstream.upstream_lockstep(script, "gelu", trace)
+    task = vision_upstream.narrowed(script, upstream.Script)
+    spy = EpochSpy(task.train_epoch)
+    with mock.patch.object(task, "train_epoch", spy):
+        record, states = upstream.upstream_lockstep(script, "gelu", trace)
+    annealed = 0.1 * (1 + math.cos(math.pi / vision_reference.EPOCHS)) / 2
+    assert spy.rates == pytest.approx([0.1, annealed])
+    assert spy.devices == [torch.device("cpu")] * vision_reference.STEPS
     assert record["lockstep/gelu/loss"].shape == (vision_reference.STEPS,)
     assert record["lockstep/gelu/probe"].shape == (
         vision_reference.STEPS,
@@ -159,12 +186,15 @@ def test_the_setting_lockstep_runs_every_activation_at_every_setting(
 ) -> None:
     variants = scripts(tmp_path)
     trace = upstream.trace_setting(variants["relu"])
-    lockstep = vision_upstream.setting_lockstep(
-        upstream.upstream_lockstep,
-        variants,
-        ["vgg16bn-cifar100"],
-        trace,
-    )
+    build = Recording(variants["mish"].build_model)
+    with mock.patch.object(variants["mish"], "build_model", build):
+        lockstep = vision_upstream.setting_lockstep(
+            upstream.upstream_lockstep,
+            variants,
+            ["vgg16bn-cifar100"],
+            trace,
+        )
+    assert build.calls == [(("vgg16bn", vision_reference.CLASSES), {})]
     assert set(lockstep) == {f"vgg16bn-cifar100/{name}" for name in variants}
     record, states = lockstep["vgg16bn-cifar100/mish"]
     assert set(record) == {

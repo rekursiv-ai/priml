@@ -382,12 +382,8 @@ def _dilate(mask: NDArray[np.bool], width: int) -> NDArray[np.bool]:
     """Return ``mask`` with every set element's ``width`` neighbours each side set too."""
     if not width:
         return mask.copy()
-    hits = np.convolve(
-        mask.astype(np.int64),
-        np.ones(2 * width + 1, np.int64),
-        mode="same",
-    )
-    return hits > 0
+    hits = np.convolve(mask.astype(np.int64), np.ones(2 * width + 1, np.int64))
+    return hits[width : width + len(mask)] > 0
 
 
 def _spread(gaps: NDArray[np.bool], idle: int) -> NDArray[np.bool]:

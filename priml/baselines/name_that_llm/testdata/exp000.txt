@@ -34,14 +34,7 @@ Benchmark.Config(
             dtype=torch.float16,
             retry_dtype=torch.bfloat16,
             device='cuda',
-            norm=QwenRMSNorm.Config(
-                channels_in=-1,
-                channels_out=-1,
-                eps=1e-06,
-                elementwise_affine=False,
-                device=None,
-                dtype=None
-            ),
+            norm_dtype_autocast=torch.float32,
             rotate=priml.model.attention.rope.rotate_activation_dtype,
             split_qkv_projection=True,
             split_gate_projection=True,

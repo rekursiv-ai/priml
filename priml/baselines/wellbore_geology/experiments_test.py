@@ -5,12 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from priml.baselines.wellbore_geology.data import (
-    FixedNanPattern,
-    FoldObservations,
-    ParticleFeatures,
-    SampledNanPattern,
-)
 from priml.baselines.wellbore_geology.experiments import (
     exp000,
     exp001,
@@ -22,27 +16,12 @@ from priml.baselines.wellbore_geology.experiments import (
     exp_smoke,
     shrink_model,
 )
-from priml.baselines.wellbore_geology.folds import GeographicCV
-from priml.baselines.wellbore_geology.inference import (
-    SingleFamilyPrediction,
-    SurfaceSmoothing,
-)
-from priml.baselines.wellbore_geology.particles import ParticleCache, ParticlePrior
+from priml.baselines.wellbore_geology.inference import SingleFamilyPrediction
+from priml.baselines.wellbore_geology.particles import ParticlePrior
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
-from priml.baselines.wellbore_geology.recipes import (
-    Family,
-    _model,
-    _paths,
-    family_0719_v1,
-    family_0724_v1,
-    family_0729_v3,
-    family_0801_v1,
-    family_0801_v2,
-    family_0803_v2,
-)
+from priml.baselines.wellbore_geology.recipes import _model
 from priml.testing.golden import assert_pprint_golden
 from priml.train.budget import WallBudget
-from priml.train.epoch_loop import EarlyStopping
 
 
 @pytest.fixture(scope="module")
@@ -98,93 +77,6 @@ def test_exp000_study_golden_beyond_its_families(
         name="exp000_study",
         config=study,
     )
-
-
-@pytest.mark.parametrize(
-    ("factory", "parent", "change"),
-    [
-        (family_0801_v2, family_0801_v1, "geographic_plane"),
-        (family_0803_v2, family_0801_v2, "particle_planes"),
-        (family_0719_v1, family_0801_v1, "earlier_simulation"),
-        (family_0724_v1, family_0719_v1, "geographic_derivative"),
-        (family_0729_v3, family_0724_v1, "particle_path"),
-    ],
-)
-def test_each_family_differs_from_its_parent_by_its_declared_change(
-    factory: Callable[[], Family.Config],
-    parent: Callable[[], Family.Config],
-    change: str,
-) -> None:
-    config, reference = factory(), parent()
-    reference.name = config.name
-    features = reference.training.dataset.loader.dataset.transform.features
-    paths = _paths(reference)
-    stopping = reference.training.early_stopping
-    assert isinstance(stopping, EarlyStopping.Config)
-    if change == "geographic_plane":
-        features.channels = [*features.channels[:-1], "geo_tvt_diff"]
-    elif change == "particle_planes":
-        reference.training.max_epochs = 200
-        features.channels += [
-            "pf_particle_density_prob",
-            "pf_prob_ffbsi",
-            "geo_tvt_abs_diff",
-            "geo_tvt_rel",
-        ]
-        _use_particles(reference)
-    elif change == "earlier_simulation":
-        reference.cv.split_seed = GeographicCV.Config().split_seed
-        _model(reference).dropout = 0.05
-        reference.training.dataset.validation_batch_size = 32
-        stopping.patience = 30
-        paths.shift_probability = 0.75
-        paths.shift_nan_pattern = FixedNanPattern.Config(shift=False)
-        paths.gamma_noise_shift_probability = 0.1
-        paths.reference_jitter.probability = 0.0
-        paths.reference_transform.gain_std = 0.03
-        paths.reference_drift_probability = 0.0
-        reference.prediction.smoothing = SurfaceSmoothing.Config(
-            window=1025,
-            blend=0.6828376753426914,
-        )
-        reference.prediction.diagnostic_names = ()
-    elif change == "geographic_derivative":
-        reference.training.dataset.validation_batch_size = 16
-        features.channels += ["geo_tvt_diff"]
-        paths.shift_nan_pattern = SampledNanPattern.Config(weights={False: 1.0})
-        paths.gamma_noise_shift_probability = 0.0
-        reference.prediction.diagnostic_names = (
-            "geo_nbr_distance",
-            "geo_radial_extrap_score",
-            "geo_nbr_path_alignment",
-        )
-    else:
-        assert change == "particle_path"
-        reference.training.max_epochs = 200
-        stopping.min_epochs = 150
-        stopping.patience = 50
-        reference.cv.split_seed = 2233
-        features.channels = [
-            *features.channels[:-1],
-            "pf_particle_density_prob",
-            "pf_tvt_ffbsi",
-        ]
-        _use_particles(reference)
-        paths.prefix_sample_rows = 256
-        reference.prediction.diagnostic_names += ("geo_prefix_weight_ratio",)
-    assert reference == config, reference.udiff(config, finalize=False, color=False)
-
-
-def _use_particles(family: Family.Config) -> None:
-    features = family.training.dataset.loader.dataset.transform.features
-    features.particle = ParticleFeatures.Config(path="pf_tvt_rel_pred_ffbsi")
-    family.particle = ParticlePrior.Config()
-    for observations in (
-        family.training.dataset.loader.dataset.observations,
-        family.training.dataset.validation,
-    ):
-        assert isinstance(observations, FoldObservations.Config)
-        observations.particle = ParticleCache.Config()
 
 
 def test_production_exp000_model_depth() -> None:

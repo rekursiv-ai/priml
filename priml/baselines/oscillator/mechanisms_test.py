@@ -47,6 +47,40 @@ def test_extra_forces_preserve_shape_and_reverse_with_the_state(
         cfg.make()
 
 
+def test_extra_forces_follow_their_closed_forms() -> None:
+    position = torch.tensor([-1.3, 0.0, 0.7], dtype=torch.float64)
+    velocity = torch.tensor([0.4, -0.2, -0.8], dtype=torch.float64)
+    spring = SaturatingForce.Config(axis=0, scale=2.0).make()
+    friction = SaturatingForce.Config(axis=1, scale=2.0).make()
+    sine = SineForce.Config(scale=2.0).make()
+    drag = CoupledDrag.Config(scale=2.0).make()
+    for term, expected in (
+        (spring, -2 * torch.tanh(position / 2)),
+        (friction, -2 * torch.tanh(velocity / 2)),
+        (sine, -2 * torch.sin(position / 2)),
+        (drag, -(position**2) * velocity / (1 + position**2 / 4)),
+    ):
+        torch.testing.assert_close(term(position, velocity=velocity), expected)
+
+
+@pytest.mark.parametrize("scale", [-1.0, float("inf"), float("nan")])
+@pytest.mark.parametrize(
+    "factory",
+    [SaturatingForce.Config, SineForce.Config, CoupledDrag.Config],
+)
+def test_force_scales_must_be_finite_and_positive(
+    factory: Callable[
+        [],
+        SaturatingForce.Config | SineForce.Config | CoupledDrag.Config,
+    ],
+    scale: float,
+) -> None:
+    cfg = factory()
+    cfg.scale = scale
+    with pytest.raises(ValueError, match="scale"):
+        cfg.make()
+
+
 def test_drag_cannot_add_mechanical_energy_and_saturation_is_bounded() -> None:
     position = torch.tensor([-9.0, 0.0, 7.0])
     velocity = torch.tensor([0.4, -0.2, -0.8])
@@ -84,7 +118,52 @@ def test_system_draws_are_repeatable_and_leave_prototypes_and_rng_untouched() ->
             family.draw(index)
 
 
-@pytest.mark.parametrize("bad", ["name", "count", "seed", "bounds", "finite"])
+def test_system_draws_scale_each_coefficient_within_the_declared_range() -> None:
+    cfg = SystemFamily.Config(seed=0, instances=32, coefficient_scale=(0.5, 1.5))
+    cfg.reference.cubic = 2.0
+    cfg.reference.corrections = [
+        WeightedForce.Config(term=SineForce.Config(), coefficient=4.0),
+        WeightedForce.Config(term=CoupledDrag.Config(), coefficient=8.0),
+    ]
+    family = cfg.make()
+    scales = torch.tensor(
+        [
+            (
+                system.cubic / 2,
+                system.corrections[0].coefficient / 4,
+                system.corrections[1].coefficient / 8,
+            )
+            for system in map(family.draw, range(32))
+        ],
+    )
+    assert scales.min() >= 0.5
+    assert scales.max() <= 1.5
+    assert (scales.min(dim=0).values < 0.75).all()
+    assert (scales.max(dim=0).values > 1.25).all()
+    assert (scales[:, 0] != scales[:, 1]).all()
+    assert (scales[:, 1] != scales[:, 2]).all()
+
+
+def test_a_system_depends_only_on_its_seed_plus_its_index() -> None:
+    cfg = SystemFamily.Config(seed=0, instances=6)
+    cfg.reference.cubic = 2.0
+    sixth = cfg.make().draw(5)
+    cfg.seed = 5
+    assert cfg.make().draw(0) == sixth
+
+
+def test_a_fixed_multiplier_scales_every_coefficient_exactly() -> None:
+    cfg = SystemFamily.Config(instances=1, coefficient_scale=(2.0, 2.0))
+    cfg.reference.cubic = 0.5
+    cfg.reference.corrections = [WeightedForce.Config(coefficient=0.25)]
+    system = cfg.make().draw(0)
+    assert (system.cubic, system.corrections[0].coefficient) == (1.0, 0.5)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["name", "count", "seed", "bounds", "finite", "infinite", "zero"],
+)
 def test_invalid_family_settings_are_rejected(bad: str) -> None:
     cfg = SystemFamily.Config()
     if bad == "name":
@@ -95,6 +174,10 @@ def test_invalid_family_settings_are_rejected(bad: str) -> None:
         cfg.seed = -1
     elif bad == "bounds":
         cfg.coefficient_scale = (2.0, 1.0)
+    elif bad == "infinite":
+        cfg.coefficient_scale = (1.0, float("inf"))
+    elif bad == "zero":
+        cfg.coefficient_scale = (0.0, 1.0)
     else:
         cfg.coefficient_scale = (1.0, float("nan"))
     with pytest.raises(ValueError, match=r"Families|Coefficient"):
@@ -104,6 +187,12 @@ def test_invalid_family_settings_are_rejected(bad: str) -> None:
 def test_system_families_require_raw_templates() -> None:
     cfg = SystemFamily.Config()
     cfg.reference.finalize()
+    with pytest.raises(ValueError, match="unfinalized"):
+        cfg.make()
+    cfg = SystemFamily.Config()
+    term = SineForce.Config()
+    cfg.reference.corrections = [WeightedForce.Config(term=term)]
+    term.finalize()
     with pytest.raises(ValueError, match="unfinalized"):
         cfg.make()
 

@@ -20,7 +20,11 @@ import torch.distributed as dist
 
 from priml import hub
 from priml.baselines.tmax import train_step
-from priml.baselines.tmax.scoring import ScoringLinear, ScoringTiedLinear
+from priml.baselines.tmax.scoring import (
+    ScoringLinear,
+    ScoringTiedLinear,
+    response_logprobs,
+)
 from priml.baselines.tmax.train_step import (
     TMaxDPPOTrainStep,
     _cluster_attention,
@@ -37,7 +41,9 @@ from priml.baselines.tmax.train_step import (
 )
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import Sdpa, SdpaNaive
+from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
+from priml.model.special import TiedLinear
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
@@ -55,6 +61,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from priml.baselines.tmax.scoring import LogitModel
     from priml.train.custom_types import TrainStepOutput
 
 
@@ -111,7 +118,9 @@ def test_native_qwen_dppo_update_changes_parameters() -> None:
     assert result["loss"].ndim == 0
     assert step.global_step == 1
     assert torch.isfinite(result["loss"])
-    assert cast(Tensor, _row_metrics(result)["response_tokens"]) == 3.0
+    tokens = cast(Tensor, _row_metrics(result)["response_tokens"])
+    assert tokens == 3.0
+    assert tokens.dtype == result["loss"].dtype
     assert not torch.equal(before, next(step.model.parameters()).detach())
 
 
@@ -210,9 +219,13 @@ def test_the_smoke_model_is_the_hf_parity_fixture() -> None:
     -- which is the model the released trainer runs -- bit for bit on logits and
     gradients, but only for the config it builds there. Asserting the identity
     is what transfers that evidence to this training step, gate/up projection
-    order included, instead of relying on the two merely looking similar.
+    order included, instead of relying on the two merely looking similar. The
+    label-scoring head is the one difference; unscored it projects the same.
     """
-    assert tiny_qwen35_config().pprint() == native_qwen35_config().pprint()
+    expected = native_qwen35_config()
+    assert isinstance(expected.proj_out, Linear.Config)
+    expected.proj_out = ScoringLinear.Config().update(expected.proj_out)
+    assert tiny_qwen35_config().pformat() == expected.pformat()
 
 
 def test_the_hf_projection_order_refuses_a_tree_it_cannot_reach() -> None:
@@ -238,6 +251,14 @@ def test_the_scoring_head_refuses_a_head_it_cannot_score_through() -> None:
     """Only a linear head has the weight chunked fp32 scoring projects with."""
     with pytest.raises(TypeError, match="linear head"):
         _scoring_head(Qwen35.Config())
+
+
+def test_the_scoring_head_borrows_the_module_the_tied_head_named() -> None:
+    config = Qwen35.Config()
+    config.proj_out = TiedLinear.Config(tied="somewhere")
+    head = _scoring_head(config).proj_out
+    assert isinstance(head, ScoringTiedLinear.Config)
+    assert head.tied == "somewhere"
 
 
 def test_temperature_must_be_positive() -> None:
@@ -349,6 +370,13 @@ def test_a_negative_pad_token_id_is_refused() -> None:
         config.make()
 
 
+def test_pad_token_id_zero_may_be_set_explicitly() -> None:
+    config = TMaxDPPOTrainStep.Config()
+    config.parallelism = NoParallel.Config(device="cpu")
+    config.pad_token_id = 0
+    assert config.make().pad_token_id == 0
+
+
 def test_a_staged_checkpoint_owns_the_architecture_and_pad_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -382,6 +410,45 @@ def test_a_declared_architecture_must_match_the_staged_checkpoint(
     config.dtype_autocast = None
     with pytest.raises(ValueError, match=r"does not match step\.model"):
         config.make()
+
+
+def test_a_declared_architecture_that_matches_the_checkpoint_is_accepted(
+    tmp_path: Path,
+) -> None:
+    source = _staged_tiny_checkpoint(tmp_path / "source", hidden_size=8)
+    config = TMaxDPPOTrainStep.Config()
+    config.model_path = source
+    config.model = _cluster_attention(tiny_qwen35_config(hidden_size=8))
+    config.parallelism = NoParallel.Config(device="cpu")
+    config.dtype_autocast = None
+    assert config.make().hf_source == source
+
+
+def test_a_multimodal_checkpoint_drops_its_vision_weights(
+    tmp_path: Path,
+    shared_tiny_checkpoint: Path,
+) -> None:
+    """The released 4B source wraps the text model together with a vision tower."""
+    metadata, weights = hub.load_hf_checkpoint(shared_tiny_checkpoint)
+    source = tmp_path / "multimodal"
+    hub.save_hf_checkpoint(
+        source,
+        metadata,
+        {**weights, "model.visual.proj.weight": torch.ones(2, 3)},
+    )
+    config = TMaxDPPOTrainStep.Config()
+    config.model_path = source
+    config.parallelism = NoParallel.Config(device="cpu")
+    config.dtype_autocast = None
+    assert config.make().hf_state_dict().keys() == weights.keys()
+
+
+def test_an_empty_model_path_means_no_checkpoint() -> None:
+    config = TMaxDPPOTrainStep.Config()
+    config.model_path = ""
+    config.parallelism = NoParallel.Config(device="cpu")
+    config.dtype_autocast = None
+    assert config.make().hf_source is None
 
 
 def _staged_tiny_checkpoint(
@@ -565,6 +632,8 @@ def test_export_refuses_a_wrapper_without_a_text_config(tmp_path: Path) -> None:
     ("tokenizer_config", "match"),
     [
         ("{not json", "could not be read"),
+        ("[]", "could not be read"),
+        ("{}", "no pad token with a resolvable id"),
         ('{"pad_token": {"content": "<pad>"}}', "no pad token with a resolvable id"),
     ],
 )
@@ -735,6 +804,91 @@ def test_eval_loss_is_a_detached_diagnostic() -> None:
     assert torch.isfinite(loss)
 
 
+def test_only_evaluation_scores_with_the_model_in_eval_mode() -> None:
+    step = _step()
+    modes: list[bool] = []
+
+    def record(module: nn.Module, *_: object) -> None:
+        modes.append(module.training)
+
+    step.model.register_forward_pre_hook(record)
+    step.train_loss(**_batch())
+    step.eval_loss(**_batch())
+    assert modes == [True, False]
+
+
+def test_the_scoring_settings_reach_the_model_and_the_objective() -> None:
+    """Temperature, pad id, and divergence are the configured ones."""
+    config = TMaxDPPOTrainStep.Config()
+    config.parallelism = NoParallel.Config(device="cpu")
+    config.dtype_autocast = None
+    config.temperature = 2.0
+    config.pad_token_id = 5
+    config.divergence_fn = _constant_divergence
+    step = config.make()
+    batch = _batch()
+    result = step.eval_loss(**batch)
+    with torch.no_grad():
+        expected = response_logprobs(
+            cast("LogitModel", step.model),
+            tokens=cast(Tensor, batch["query_responses"]),
+            segments=cast(Tensor, batch["attention_mask"]),
+            positions=cast(Tensor, batch["position_ids"]),
+            pad_token_id=5,
+            temperature=2.0,
+        )
+    torch.testing.assert_close(result["model"], expected[0])
+    divergence = cast(Tensor, _row_metrics(result)["divergence_mean"])
+    assert float(divergence) == 0.25
+
+
+def _constant_divergence(rollout: Tensor, policy: Tensor) -> Tensor:
+    del policy
+    return torch.full_like(rollout, 0.25)
+
+
+@pytest.mark.parametrize(("head_chunk_size", "fp32_head"), [(2, False), (None, True)])
+def test_the_configured_head_scoring_needs_a_scoring_head(
+    *,
+    head_chunk_size: int | None,
+    fp32_head: bool,
+) -> None:
+    """Either setting reaches the head, so a plain head refuses it."""
+    config = TMaxDPPOTrainStep.Config()
+    config.model = native_qwen35_config()
+    config.parallelism = NoParallel.Config(device="cpu")
+    config.dtype_autocast = None
+    config.head_chunk_size = head_chunk_size
+    config.fp32_head = fp32_head
+    with pytest.raises(TypeError, match="scoring head"):
+        config.make().train_loss(**_batch())
+
+
+def test_a_wider_world_scales_the_reported_update_and_its_gradient(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FSDP averages over ranks, so each rank multiplies its share by the world."""
+    updates: list[tuple[Tensor, dict[str, float | Tensor], Tensor]] = []
+    for world in (1, 2):
+        monkeypatch.setattr(
+            train_step,
+            "data_parallel_shape",
+            lambda world=world: (0, world),
+        )
+        step = _step()
+        monkeypatch.setattr(step, "step", lambda: None)
+        result = step.train_step(**step.preprocess_batch(_batch()))
+        gradient = next(step.model.parameters()).grad
+        assert gradient is not None
+        updates.append((result["loss"], _row_metrics(result), gradient))
+    (loss, metrics, gradient), (wide_loss, wide_metrics, wide_gradient) = updates
+    assert loss != 0
+    torch.testing.assert_close(wide_loss, 2 * loss)
+    torch.testing.assert_close(wide_gradient, 2 * gradient)
+    for name, value in metrics.items():
+        torch.testing.assert_close(wide_metrics[name], 2 * value)
+
+
 def test_a_row_that_is_not_one_dimensional_is_refused() -> None:
     """Require each packed row to be one-dimensional."""
     row = _row(prompt=2, response=2)
@@ -811,6 +965,40 @@ def test_a_row_result_without_metrics_is_refused() -> None:
     """Require row results to include metrics before merging."""
     with pytest.raises(ValueError, match="must carry its metrics"):
         _row_metrics(cast("TrainStepOutput", {"loss": torch.zeros(())}))
+
+
+def test_the_smallest_update_scores_one_response_token() -> None:
+    assert _global_token_count({"response_token_count": 1}) == 1.0
+    row = {"response_mask": torch.tensor([0, 1, 0, 0])}
+    assert _update_token_count({}, (row,)) == 1.0
+
+
+def test_merging_rows_sums_losses_and_weights_means_by_tokens() -> None:
+    rows: list[TrainStepOutput] = [
+        {
+            "loss": torch.tensor(loss),
+            "model": torch.tensor([[loss]]),
+            "metrics": {
+                "dppo_loss": torch.tensor(loss),
+                "ratio_mean": torch.tensor(ratio),
+                "divergence_mean": torch.tensor(ratio / 2),
+                "response_tokens": torch.tensor(tokens),
+            },
+        }
+        for loss, ratio, tokens in ((1.0, 1.5, 2.0), (3.0, 0.5, 4.0))
+    ]
+    merged = _merge_results(rows, token_count=10.0)
+    assert merged["loss"] == 4.0
+    assert merged["model"].tolist() == [1.0, 3.0]
+    metrics = {name: float(value) for name, value in _row_metrics(merged).items()}
+    assert metrics == pytest.approx(
+        {
+            "dppo_loss": 4.0,
+            "response_tokens": 6.0,
+            "ratio_mean": 0.5,
+            "divergence_mean": 0.25,
+        },
+    )
 
 
 def test_merging_no_rows_is_refused() -> None:

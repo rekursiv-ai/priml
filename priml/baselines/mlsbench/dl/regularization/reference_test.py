@@ -7,8 +7,9 @@ edit produced, written by ``scripts/capture_reference.py``. Equality is exact.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from configgle import PartialConfig
 from torch import Tensor, nn
 
 import pytest
@@ -16,14 +17,20 @@ import torch
 
 from priml.baselines.mlsbench.dl.regularization import reference
 from priml.baselines.mlsbench.dl.regularization.experiments import exp000
+from priml.baselines.mlsbench.dl.regularization.train_step import RegularizedTrainStep
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.testing import Keyed
 from priml.baselines.mlsbench.dl.vision.train_step import LossContext
 from priml.baselines.mlsbench.dl.vision.upstream_test import (
     StoredPart,
     assert_port_record_joins,
 )
 from priml.testing.golden import mismatches, read_tensors
+
+
+if TYPE_CHECKING:
+    from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -84,6 +91,62 @@ def test_a_port_call_hands_on_every_input_and_states_its_context() -> None:
     assert context == LossContext(num_classes=4, epoch=3, total_epochs=5)
 
 
+def media_and_label_sum(
+    model: nn.Module,
+    /,
+    *,
+    media: Tensor,
+    logits: Tensor,
+    label: Tensor,
+    context: LossContext,
+) -> Tensor:
+    """Return a term that reads the batch, which no baseline's regularizer does."""
+    del model, logits, context
+    return media.sum() + label.sum()
+
+
+def batch_reading_experiment() -> VisionTrainLoop:
+    """Return ``exp000`` with :func:`media_and_label_sum` for its regularizer."""
+    cfg = exp000()
+    assert isinstance(cfg.step, RegularizedTrainStep.Config)
+    cfg.step.regularization = PartialConfig(media_and_label_sum)
+    return cfg
+
+
+def test_a_lockstep_hands_the_regularizer_each_updates_batch() -> None:
+    record = reference.lockstep_run(batch_reading_experiment, prefix="")
+    batches = [
+        vision_reference.fixed_media(index).sum()
+        + vision_reference.fixed_label(index).sum()
+        for index in range(vision_reference.STEPS)
+    ]
+    assert torch.equal(record["regularization"], torch.stack(batches))
+
+
+def probe_sum(
+    model: nn.Module,
+    *,
+    media: Tensor,
+    logits: Tensor,
+    label: Tensor,
+    config: dict[str, int],
+) -> Tensor:
+    """Return a term that reads everything a probed regularizer is given."""
+    del model
+    return logits.sum() + media.sum() + label.sum() + sum(config.values())
+
+
+def test_a_regularizer_run_gives_the_fixed_batch_at_each_probe_epoch() -> None:
+    logits, label = vision_reference.fixed_logits()
+    batch = logits.sum() + vision_reference.fixed_media(0).sum() + label.sum()
+    record = reference.regularizer_run("x", probe_sum)
+    classes, total_epochs = logits.shape[-1], 5
+    assert record["regularizer/x/value"].tolist() == [
+        batch.item() + classes + epoch + total_epochs
+        for epoch in reference.PROBE_EPOCHS
+    ]
+
+
 def test_the_schedule_and_optimizer_match_the_setting() -> None:
     assert_exact(
         stored("schedule/") | stored("optimizer/"),
@@ -114,7 +177,8 @@ def test_two_updates_with_each_regularizer_match_the_script(name: str) -> None:
         stored(f"lockstep/{name}/"),
         reference.lockstep_record(name, states=states),
     )
-    assert len(states) == vision_reference.STEPS
+    first, second = states
+    assert mismatches(first, second)
 
 
 def test_the_golden_bites_on_one_ulp() -> None:
@@ -166,10 +230,12 @@ def test_the_vgg_setting_warms_up_as_the_script_does() -> None:
 )
 def test_two_updates_at_each_setting_match_the_script(key: str) -> None:
     setting, name = key.split("/")
+    states: list[dict[str, torch.Tensor]] = []
     assert_exact(
         stored_settings(f"settings/{setting}/lockstep/{name}/"),
-        reference.setting_lockstep_record(key),
+        reference.setting_lockstep_record(key, states=states),
     )
+    assert len(states) == vision_reference.STEPS
 
 
 @pytest.mark.parametrize("setting", list(reference.SETTING_REGULARIZERS))
@@ -183,6 +249,11 @@ def test_each_regularizer_on_each_settings_network_matches_the_script(
         reference.tiny_network(setting),
     )
     assert_exact(expected, {k: v for k, v in record.items() if k in expected})
+    assert record.keys() - expected.keys() == {
+        f"settings/{setting}/regularizer/{name}/parameters_grad"
+        for name in reference.REGULARIZERS
+        if name != "zero"
+    }
 
 
 @pytest.mark.parametrize(
@@ -281,15 +352,13 @@ def test_the_settings_record_joins_each_settings_recipe_terms_and_locksteps(
         "setting_lockstep_record",
         StoredPart(golden, "settings/{}/lockstep/{}/"),
     )
-    monkeypatch.setattr(reference, "tiny_network", nn.Identity)
-    monkeypatch.setattr(reference, "setting_regularizer_record", _no_terms)
-    assert_exact(golden, reference.settings_record())
-
-
-def _no_terms(setting: str, model: nn.Module) -> dict[str, Tensor]:
-    """Stand in for a setting's regularizer terms, tested above, with none."""
-    del setting, model
-    return {}
+    monkeypatch.setattr(reference, "tiny_network", "network of {}".format)
+    monkeypatch.setattr(reference, "setting_regularizer_record", Keyed("terms"))
+    terms = {
+        f"terms/{setting}/network of {setting}": torch.zeros(2)
+        for setting in reference.SETTING_REGULARIZERS
+    }
+    assert_exact(golden | terms, reference.settings_record())
 
 
 if __name__ == "__main__":

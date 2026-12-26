@@ -157,6 +157,38 @@ def test_pooled_ridge_learns_affine_history_mapping_without_validation_targets()
     assert torch.equal(first.predict(unseen), second.predict(unseen))
 
 
+def test_ridge_minimizes_the_penalized_error_of_standardized_histories() -> None:
+    generator = torch.Generator().manual_seed(23)
+    # Each coordinate has its own spread, so the penalty tells how it was scaled.
+    spread = torch.tensor([[0.01, 3.0], [0.2, 0.5], [7.0, 0.04]], dtype=torch.float64)
+    media = 5 + spread * torch.randn(9, 3, 2, generator=generator, dtype=torch.float64)
+    label = torch.randn(9, 4, 2, generator=generator, dtype=torch.float64)
+    windows = ObservedWindows(media=media, label=label)
+    model = ObservedRidge.Config(penalty=0.3).make()
+    model.fit(windows, validation=windows, dynamics=RegimeDynamics.Config().make())
+
+    raw, target = media.flatten(1), label.flatten(1)
+    center = raw.mean(0)
+    deviation = (raw - center).square().mean(0).sqrt()
+    # Ridge is least squares on the design augmented by sqrt(penalty) * identity.
+    weights = torch.linalg.lstsq(
+        torch.cat(
+            ((raw - center) / deviation, 0.3**0.5 * torch.eye(6, dtype=torch.float64)),
+        ),
+        torch.cat((target - target.mean(0), torch.zeros(6, 8, dtype=torch.float64))),
+    )[0]
+    unseen = 5 + spread * torch.randn(7, 3, 2, generator=generator, dtype=torch.float64)
+    expected = ((unseen.flatten(1) - center) / deviation) @ weights + target.mean(0)
+    prediction = model.predict(unseen)
+    torch.testing.assert_close(
+        prediction,
+        expected.reshape(7, 4, 2),
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    assert model.predict(unseen.float()).dtype == torch.float32
+
+
 @pytest.mark.parametrize("position_only", [False, True])
 def test_recent_physics_identifies_a_solvable_observed_change(
     position_only: bool,
@@ -184,7 +216,10 @@ def test_recent_physics_identifies_a_solvable_observed_change(
 
 
 def test_fixed_physics_uses_no_parameter_identification_solve() -> None:
-    data = RegimeData.Config(seq_len=11, pred_len=5).make()
+    cfg = RegimeData.Config(seq_len=7, pred_len=5)
+    # Off the defaults: the control must roll out on the data's own time grid.
+    cfg.dynamics = RegimeDynamics.Config(step_size=0.1, substeps=3)
+    data = cfg.make()
     windows = data.sample(count=3, seed=43).windows
     method = FixedPhysics.Config().make()
     method.fit(windows, validation=windows, dynamics=data.dynamics)
@@ -210,6 +245,25 @@ def test_persistence_uses_the_newest_observation_without_storage_aliasing() -> N
     assert torch.equal(prediction, windows.media[:, -1:].expand(-1, 5, -1))
     prediction.zero_()
     assert windows.media.any()
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        ObservedRidge.Config,
+        RecentPhysics.Config,
+        FixedPhysics.Config,
+        LastObservation.Config,
+    ],
+)
+def test_controls_without_gradient_training_report_no_updates(
+    factory: Callable[[], Makeable[ObservedForecaster]],
+) -> None:
+    data = RegimeData.Config(seq_len=7, pred_len=3).make()
+    windows = data.sample(count=3, seed=41).windows
+    method = factory().make()
+    fit = method.fit(windows, validation=windows, dynamics=data.dynamics)
+    assert fit == {"attempted_updates": 0}
 
 
 @pytest.mark.parametrize(
@@ -404,10 +458,47 @@ def test_physics_rejects_invalid_history_and_parameter_bounds() -> None:
             method.observed_state(media)
     with pytest.raises(ValueError, match="seven"):
         RecentPhysics.Config(visible_steps=6).make()
+    shortest = RecentPhysics.Config(visible_steps=7).make()
+    shortest.fit(windows, validation=windows, dynamics=data.dynamics)
+    assert shortest.predict(windows.media[:, -7:]).shape == windows.label.shape
+
+
+@pytest.mark.parametrize(
+    ("lower", "upper"),
+    [
+        ((0.1, -0.2, 0.0), (4.0, 1.0, 2.0)),
+        ((0.1, 0.5, 0.0), (4.0, 0.5, 2.0)),
+        ((0.1, 0.5, 0.0), (4.0, 0.2, 2.0)),
+        ((0.1, 0.0, 0.0), (4.0, 1.0, math.inf)),
+        ((0.1, math.nan, 0.0), (4.0, 1.0, 2.0)),
+    ],
+)
+def test_identification_bounds_must_be_finite_and_ordered(
+    lower: tuple[float, float, float],
+    upper: tuple[float, float, float],
+) -> None:
     with pytest.raises(ValueError, match="bounds"):
-        RecentPhysics.Config(lower=(0.1, -0.2, 0.0)).make()
+        RecentPhysics.Config(lower=lower, upper=upper).make()
+
+
+@pytest.mark.parametrize("field", ["lower", "upper"])
+def test_identification_needs_both_bounds_of_every_coefficient(field: str) -> None:
+    cfg = RecentPhysics.Config()
+    # An override can carry a length the annotation forbids.
+    setattr(cfg, field, (0.1, 0.5))
+    with pytest.raises(ValueError, match="argument 2 is"):
+        cfg.make()
+
+
+@pytest.mark.parametrize(
+    "coefficients",
+    [(0.0, 0.1, 0.0), (1.0, -0.1, 0.0), (1.0, 0.1, math.nan), (math.inf, 0.1, 0.0)],
+)
+def test_the_approximate_force_law_must_be_physical(
+    coefficients: tuple[float, float, float],
+) -> None:
     with pytest.raises(ValueError, match="physical"):
-        FixedPhysics.Config(coefficients=(0.0, 0.1, 0.0)).make()
+        FixedPhysics.Config(coefficients=coefficients).make()
 
 
 if __name__ == "__main__":

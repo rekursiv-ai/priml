@@ -9,6 +9,7 @@ own round trip.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, override
 
@@ -36,6 +37,11 @@ from priml.model.ae.rae import (
     Encoder,
     remap_decoder_state_dict,
     remap_encoder_state_dict,
+)
+from priml.model.attention.kernel import (
+    SdpaNaive,
+    divide_by_root,
+    multiply_by_inverse_root,
 )
 from priml.testing.bfb import assert_bfb_against_golden, host_agnostic_numerics
 from priml.testing.eager_dispatch import EagerDispatchMode
@@ -130,8 +136,8 @@ def test_matches_the_reference_implementation() -> None:
     model = tiny().make()
     assert model.encoder is not None
     assert model.decoder is not None
-    model.encoder.load_state_dict(remap_encoder_state_dict(encoder))
-    model.decoder.load_state_dict(remap_decoder_state_dict(decoder))
+    model.encoder.load_state_dict(remap_encoder_state_dict(encoder, heads=2))
+    model.decoder.load_state_dict(remap_decoder_state_dict(decoder, heads=2))
     with host_agnostic_numerics():
         latent = model.encode(reference["image"]).mode()
         decoded = model.decode(latent)
@@ -171,13 +177,13 @@ def test_published_halves_load_exactly_the_published_tensors() -> None:
     for module, remap, listing, count in (
         (
             model.encoder,
-            remap_encoder_state_dict,
+            partial(remap_encoder_state_dict, heads=12),
             (_TESTDATA / "dinov2_with_registers_base_keys.txt").read_text(),
             224,
         ),
         (
             model.decoder,
-            remap_decoder_state_dict,
+            partial(remap_decoder_state_dict, heads=16),
             (_TESTDATA / "rae_vitxl_n08_keys.txt").read_text(),
             456,
         ),
@@ -197,13 +203,14 @@ def test_published_halves_load_exactly_the_published_tensors() -> None:
 
 def test_encoder_remap_refuses_an_unknown_tensor() -> None:
     with pytest.raises(KeyError, match=r"pooler\.dense\.weight"):
-        remap_encoder_state_dict({"pooler.dense.weight": torch.zeros(2, 3)})
+        remap_encoder_state_dict({"pooler.dense.weight": torch.zeros(2, 3)}, heads=2)
 
 
 def test_encoder_remap_drops_the_final_norm_and_keeps_what_follows() -> None:
     tensor = torch.zeros(2, 3)
     remapped = remap_encoder_state_dict(
         {"layernorm.weight": tensor, "embeddings.cls_token": tensor},
+        heads=2,
     )
     assert list(remapped) == ["cls_token"]
     assert remapped["cls_token"] is tensor
@@ -211,7 +218,10 @@ def test_encoder_remap_drops_the_final_norm_and_keeps_what_follows() -> None:
 
 def test_decoder_remap_refuses_an_unknown_layer_tensor() -> None:
     with pytest.raises(KeyError, match=r"decoder_layers\.0\.unknown\.weight"):
-        remap_decoder_state_dict({"decoder_layers.0.unknown.weight": torch.zeros(2)})
+        remap_decoder_state_dict(
+            {"decoder_layers.0.unknown.weight": torch.zeros(2)},
+            heads=2,
+        )
 
 
 def test_the_published_checkpoints_are_pinned() -> None:
@@ -317,21 +327,20 @@ def test_decoder_position_table_is_frozen() -> None:
 def test_decoder_attention_divides_by_the_root_and_the_encoder_multiplies() -> None:
     """The decoder's reference divides by ``sqrt(d)``; DINOv2 multiplies by its inverse."""
     model = tiny().make()
-    assert model.encoder is not None
-    assert model.decoder is not None
-    encoder_layer, decoder_layer = (
-        model.encoder.layers[0],
-        model.decoder.decoder_layers[0],
-    )
-    assert encoder_layer.attention.divide is False
-    assert decoder_layer.attention.divide is True
+    for half, expected in (
+        (model.encoder, multiply_by_inverse_root),
+        (model.decoder, divide_by_root),
+    ):
+        assert half is not None
+        kernels = [m for m in half.modules() if isinstance(m, SdpaNaive)]
+        assert [kernel.scale_logits for kernel in kernels] == [expected]
 
 
 def test_attention_refuses_heads_that_do_not_divide_the_width() -> None:
     config = tiny().encoder
     assert config is not None
     config.heads = 3
-    with pytest.raises(ValueError, match="3 heads do not divide width 8"):
+    with pytest.raises(ValueError, match="channels_in=8 not divisible by num_heads=3"):
         config.make()
 
 
@@ -665,6 +674,32 @@ def test_halves_load_their_checkpoints_and_load_reads_local_directories(
     assert built.decoder.checkpoint == LocalFile.Config(path=decoder_file)
 
 
+def test_load_reads_each_hub_repository_at_its_own_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources: list[object] = []
+    monkeypatch.setattr(
+        "priml.model.ae.rae.read_json",
+        partial(_published_encoder_config, sources),
+    )
+    monkeypatch.setattr(RAE.Config, "make", _built_config)
+    built = RAE.load(
+        "owner/encoder",
+        "owner/decoder",
+        encoder_revision="a" * 40,
+        decoder_revision="b" * 40,
+    )
+    assert isinstance(built, RAE.Config)
+    assert built.encoder is not None
+    assert built.decoder is not None
+    sources += [built.encoder.checkpoint, built.decoder.checkpoint]
+    assert [
+        (source.repo_id, source.revision)
+        for source in sources
+        if isinstance(source, HubFile.Config)
+    ] == [("owner/encoder", "a" * 40)] * 2 + [("owner/decoder", "b" * 40)]
+
+
 def test_encoder_refuses_a_final_norm_tensor_it_has_no_place_for(
     tmp_path: Path,
 ) -> None:
@@ -691,7 +726,7 @@ def _published_encoder(state: dict[str, Tensor]) -> dict[str, Tensor]:
     inverse = {v: k for k, v in _ENCODER_NAMES.items()}
     layer = {v: k for k, v in _ENCODER_LAYER_NAMES.items() if "_proj" not in k}
     out: dict[str, Tensor] = {}
-    for key, tensor in state.items():
+    for key, tensor in _separate_projections(state).items():
         if key in inverse:
             out[inverse[key]] = tensor
             continue
@@ -704,7 +739,7 @@ def _published_decoder(state: dict[str, Tensor]) -> dict[str, Tensor]:
     """Rename a :class:`Decoder` state to the published ViTMAE names."""
     layer = {v: k for k, v in _DECODER_LAYER_NAMES.items()}
     out: dict[str, Tensor] = {}
-    for key, tensor in state.items():
+    for key, tensor in _separate_projections(state).items():
         name = key
         if key.startswith("decoder_layers."):
             _, index, rest = key.split(".", 2)
@@ -713,9 +748,30 @@ def _published_decoder(state: dict[str, Tensor]) -> dict[str, Tensor]:
     return out
 
 
+def _separate_projections(state: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Split each fused projection of a :func:`tiny` half, which has two heads."""
+    out: dict[str, Tensor] = {}
+    for key, tensor in state.items():
+        if ".proj_qkv." not in key:
+            out[key] = tensor
+            continue
+        for role, part in zip(("query", "key", "value"), tensor.split(2), strict=True):
+            out[key.replace("proj_qkv", role)] = part.flatten(0, 1).contiguous()
+    return out
+
+
 def _built_config(config: RAE.Config) -> RAE.Config:
     """Stand in for ``make``: return the config ``load`` built."""
     return config
+
+
+def _published_encoder_config(
+    sources: list[object],
+    source: object,
+) -> dict[str, object]:
+    """Stand in for ``read_json``: record the source, return DINOv2's ``config.json``."""
+    sources.append(source)
+    return _json("dinov2_with_registers_base_config.json")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Self
 from unittest.mock import Mock
 
-from treekle import json_dumps
+from treekle import ReadError, json_dumps
 
 import pytest
 import torch
@@ -97,6 +97,12 @@ def test_an_architecture_priml_lacks_loads_nothing(
     loaders = _Loaders().patched(monkeypatch)
     assert load_sampled_transformer(tmp_path, devices=[torch.device("cpu")]) is None
     assert loaders.calls == []
+
+
+def test_a_config_that_is_no_object_is_refused_as_it_is_read(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text("[1, 2]")
+    with pytest.raises(ReadError):
+        load_sampled_transformer(tmp_path, devices=[torch.device("cpu")])
 
 
 def test_a_repo_id_loads_from_its_snapshot_and_a_directory_in_place(

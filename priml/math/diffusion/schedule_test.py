@@ -83,6 +83,22 @@ def test_a_schedule_bounds_a_cuda_tensor_by_python_numbers(
 @pytest.mark.parametrize(
     "f",
     [
+        log_snr_from_log_time_per_logtan,
+        log_snr_from_log_time_per_truncnormicdf,
+        log_time_from_log_snr_per_logtan,
+        log_time_from_log_snr_per_truncnormicdf,
+    ],
+)
+def test_a_schedule_takes_a_shift_tensor_on_cuda(f: Callable[..., Tensor]) -> None:
+    with fake_accelerator("a schedule") as device:
+        log_t = torch.full((2, 3), -0.5, device=device)
+        shift = torch.zeros(3, device=device)
+        assert f(log_t, shift=shift).device.type == "cuda"
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
         log_snr_from_log_time_per_logit,
         log_snr_from_log_time_per_logtan,
         log_snr_from_log_time_per_truncnormicdf,
@@ -251,6 +267,117 @@ def test_log_time_from_log_snr_per_linear_roundtrip() -> None:
     log_t = torch.linspace(0.01, 0.99, 10).log()
     log_snr = log_snr_from_log_time_per_linear(log_t)
     torch.testing.assert_close(log_time_from_log_snr_per_linear(log_snr), log_t)
+
+
+@pytest.mark.parametrize(
+    ("forward", "low", "high"),
+    [
+        (log_snr_from_log_time_per_linear, -10.0, 6.0),
+        (log_snr_from_log_time_per_logit, -20.0, 20.0),
+        (log_snr_from_log_time_per_logtan, -20.0, 20.0),
+        (log_snr_from_log_time_per_truncnormicdf, -20.0, 20.0),
+    ],
+)
+def test_default_schedules_span_their_documented_bounds(
+    forward: Callable[..., Tensor],
+    low: float,
+    high: float,
+) -> None:
+    ends = torch.tensor([0.0, -math.inf], dtype=torch.float64)
+    torch.testing.assert_close(
+        forward(ends),
+        torch.tensor([low, high], dtype=torch.float64),
+    )
+
+
+@pytest.mark.parametrize(
+    ("inverse", "low", "high"),
+    [
+        (log_time_from_log_snr_per_linear, -10.0, 6.0),
+        (log_time_from_log_snr_per_logtan, -20.0, 20.0),
+        (log_time_from_log_snr_per_truncnormicdf, -20.0, 20.0),
+    ],
+)
+def test_default_inverses_map_the_forward_bounds_to_the_unit_interval(
+    inverse: Callable[..., Tensor],
+    low: float,
+    high: float,
+) -> None:
+    ends = torch.tensor([low, high], dtype=torch.float64)
+    torch.testing.assert_close(
+        inverse(ends).exp(),
+        torch.tensor([1.0, 0.0], dtype=torch.float64),
+        rtol=0,
+        atol=1e-12,
+    )
+    assert inverse(ends)[1].isneginf()
+
+
+@pytest.mark.parametrize(
+    ("forward", "inverse"),
+    [
+        (log_snr_from_log_time_per_logtan, log_time_from_log_snr_per_logtan),
+        (
+            log_snr_from_log_time_per_truncnormicdf,
+            log_time_from_log_snr_per_truncnormicdf,
+        ),
+    ],
+)
+@pytest.mark.parametrize("shift", [-5.0, -1.5, 0.0, 5.0])
+def test_a_shifted_bounded_schedule_inverts(
+    forward: Callable[..., Tensor],
+    inverse: Callable[..., Tensor],
+    shift: float,
+) -> None:
+    log_t = torch.tensor([0.9, 0.5, 0.2], dtype=torch.float64).log()
+    bounds = {"shift": shift, "low": -3.0, "high": 4.0}
+    torch.testing.assert_close(inverse(forward(log_t, **bounds), **bounds), log_t)
+
+
+def test_cosine_schedule_never_rounds_past_its_bounds() -> None:
+    bounds = torch.linspace(1, 20, 50)
+    ends = torch.tensor([[0.0], [-math.inf]])
+    log_snr = log_snr_from_log_time_per_logtan(ends, low=-bounds, high=bounds)
+    assert bool((log_snr[0] >= -bounds).all())
+    assert bool((log_snr[1] <= bounds).all())
+
+
+def test_cosine_schedule_matches_its_closed_form() -> None:
+    t = torch.tensor([0.75, 0.5, 0.25], dtype=torch.float64)
+    log_snr = log_snr_from_log_time_per_logtan(t.log(), low=-100, high=100, shift=1.5)
+    torch.testing.assert_close(log_snr, -2 * torch.tan(t * math.pi / 2).log() + 1.5)
+
+
+def test_logistic_normal_schedule_defaults_to_scale_two() -> None:
+    log_snr = torch.tensor([2.0, 0.0, -2.0], dtype=torch.float64)
+    log_t = torch.distributions.Normal(0.0, 1.0).cdf(-log_snr / 2).log()
+    torch.testing.assert_close(log_snr_from_log_time_per_truncnormicdf(log_t), log_snr)
+    torch.testing.assert_close(log_time_from_log_snr_per_truncnormicdf(log_snr), log_t)
+
+
+def test_noise_levels_convert_to_known_log_snr() -> None:
+    sigma = torch.tensor([0.5, 0.25], dtype=torch.float64)
+    preserving = ((1 - sigma.square()) / sigma.square()).log()
+    flow = ((1 - sigma) / sigma).square().log()
+    for name, noise in (("sigma", sigma), ("log_sigma", sigma.log())):
+        torch.testing.assert_close(
+            log_snr_from_log_sigma_per_variance_preserving(**{name: noise}),
+            preserving,
+        )
+        torch.testing.assert_close(
+            log_snr_from_log_sigma_per_rectified_flow(**{name: noise}),
+            flow,
+        )
+
+
+def test_rectified_flow_conditioning_gives_unit_variance() -> None:
+    alpha, sigma = 0.75, 0.25
+    log_snr = torch.tensor(2 * math.log(alpha / sigma), dtype=torch.float64)
+    x = torch.tensor([1.0, -2.0], dtype=torch.float64)
+    torch.testing.assert_close(
+        input_conditioning_rectified_flow(x, log_snr),
+        x / math.hypot(alpha, sigma),
+    )
 
 
 def test_log_time_from_log_snr_per_logtan_roundtrip() -> None:

@@ -11,6 +11,7 @@ import torch
 
 from priml.baselines.speedrundit.model import ModelOutput
 from priml.baselines.speedrundit.sampling import sample_latents, score_from_velocity
+from priml.math.diffusion.euler_maruyama import euler_maruyama_grid
 
 
 def test_score_from_linear_velocity_is_exact() -> None:
@@ -85,6 +86,56 @@ def test_sampler_shifts_times_by_the_latent_dimension_ratio() -> None:
     )
 
 
+def test_guidance_includes_both_ends_of_its_interval() -> None:
+    second = euler_maruyama_grid(3, device=torch.device("cpu"))[1].item()
+    model = _ZeroModel()
+    sample_latents(
+        model,
+        latents=torch.zeros(2, 3, 4),
+        cls_latents=torch.zeros(2, 5),
+        labels=torch.tensor([0, 2]),
+        num_steps=3,
+        cfg_scale=2.0,
+        shift_time=False,
+        guidance_low=second,
+        guidance_high=second,
+    )
+    unconditional = [bool((seen == 3).all()) for seen in model.seen_labels]
+    assert unconditional == [False, False, True, False]
+
+
+def test_half_cls_guidance_samples_halfway_between_its_branches() -> None:
+    conditional = _sampled_cls(label=1, cfg_scale=1.0, cls_cfg_scale=1.0)
+    unconditional = _sampled_cls(label=3, cfg_scale=1.0, cls_cfg_scale=1.0)
+    assert not torch.allclose(conditional, unconditional)
+    torch.testing.assert_close(
+        _sampled_cls(label=1, cfg_scale=2.0, cls_cfg_scale=0.5),
+        (conditional + unconditional) / 2,
+    )
+
+
+def test_zero_cls_guidance_samples_the_conditional_branch() -> None:
+    assert torch.equal(
+        _sampled_cls(label=1, cfg_scale=2.0, cls_cfg_scale=0.0),
+        _sampled_cls(label=1, cfg_scale=1.0, cls_cfg_scale=1.0),
+    )
+
+
+def _sampled_cls(*, label: int, cfg_scale: float, cls_cfg_scale: float) -> Tensor:
+    torch.manual_seed(0)
+    _, cls = sample_latents(
+        _LabelledModel(),
+        latents=torch.zeros(2, 3, 4),
+        cls_latents=torch.zeros(2, 5),
+        labels=torch.full((2,), label),
+        num_steps=2,
+        cfg_scale=cfg_scale,
+        cls_cfg_scale=cls_cfg_scale,
+        shift_time=False,
+    )
+    return cls
+
+
 def test_sampler_rejects_one_step_before_changing_model_mode() -> None:
     model = _ZeroModel().train()
     with pytest.raises(ValueError, match="num_steps must be at least two"):
@@ -129,6 +180,28 @@ class _ZeroModel(nn.Module):
         return ModelOutput(
             velocity=torch.zeros_like(x),
             cls_velocity=torch.zeros_like(cls_token),
+            projections=(),
+        )
+
+
+class _LabelledModel(_ZeroModel):
+    """Return each sample's label as its CLS velocity."""
+
+    @override
+    def forward(
+        self,
+        x: Tensor,
+        t: Tensor,
+        y: Tensor,
+        cls_token: Tensor,
+        *,
+        drop_sparse_path: bool,
+        route_tokens: bool,
+    ) -> ModelOutput:
+        del t, drop_sparse_path, route_tokens
+        return ModelOutput(
+            velocity=torch.zeros_like(x),
+            cls_velocity=y[:, None].to(cls_token.dtype).expand_as(cls_token),
             projections=(),
         )
 

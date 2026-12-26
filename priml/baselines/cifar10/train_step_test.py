@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from pickle import UnpicklingError
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal, cast, override
+from unittest.mock import Mock
 
 from configgle import InlineConfig, Makeable, PartialConfig
-from torch import Tensor, nn
+from torch import Tensor, nn, serialization
 
 import pytest
 import torch
@@ -180,6 +182,19 @@ def test_schedule_warms_up_then_decays() -> None:
     assert rates[-1] < rates[2] < rates[1]
 
 
+def test_warmup_ramps_the_scheduled_rate_and_ends_at_it() -> None:
+    config = tiny_step()
+    config.warmup_fraction = 0.5
+    config.schedule = PartialConfig(_constant_half)
+    step = config.make()
+    rates: list[float] = []
+    for _ in range(3):
+        step.train_step(**tiny_batch())
+        rates.append(learning_rate(step.optimizer))
+    peak = 0.5 * 1e-3
+    assert rates == pytest.approx([peak / 2, peak, peak])
+
+
 def test_the_injected_schedule_drives_the_learning_rate() -> None:
     def trace(schedule: PartialConfig[float]) -> list[float]:
         config = tiny_step()
@@ -200,12 +215,7 @@ def test_an_arbitrary_callable_serves_as_a_schedule() -> None:
     """A schedule is injected, so it need not come from the library at all."""
     config = tiny_step()
     config.warmup_fraction = 0.0
-
-    def constant_half(progress: float) -> float:
-        del progress
-        return 0.5
-
-    config.schedule = PartialConfig(constant_half)
+    config.schedule = PartialConfig(_constant_half)
     step = config.make()
     step.train_step(**tiny_batch())
     group = cast(dict[str, float], step.optimizer.param_groups[0])
@@ -222,15 +232,55 @@ def test_whitening_is_fitted_from_the_first_batch_only() -> None:
     assert torch.equal(fitted, _whitening_weight(step))
 
 
-def test_whitening_weights_survive_a_cache_round_trip(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder", [".", "caches/cifar10"], ids=["existing", "new"])
+def test_whitening_weights_survive_a_cache_round_trip(
+    tmp_path: Path,
+    folder: str,
+) -> None:
     config = tiny_step(model_kind="speednet")
-    config.whiten_cache_path = tmp_path / "whiten.pt"
+    config.whiten_cache_path = tmp_path / folder / "whiten.pt"
     first = config.make()
     first.train_step(**tiny_batch(image=32))
 
     second = config.make()
     second.train_step(**tiny_batch(image=32, seed=7))
     assert torch.equal(_whitening_weight(first), _whitening_weight(second))
+
+
+def test_whitening_weights_cached_on_a_gpu_load_on_the_steps_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tiny_step(model_kind="speednet")
+    config.whiten_cache_path = tmp_path / "whiten.pt"
+    step = config.make()
+    weight = weyl_randn(*_whitening_weight(step).shape)
+    monkeypatch.setattr(serialization, "location_tag", Mock(return_value="cuda:0"))
+    torch.save(weight, config.whiten_cache_path)
+    step.train_step(**tiny_batch(image=32))
+    assert torch.equal(_whitening_weight(step), weight)
+
+
+def test_a_whitening_cache_holding_code_is_refused(tmp_path: Path) -> None:
+    config = tiny_step(model_kind="speednet")
+    config.whiten_cache_path = tmp_path / "whiten.pt"
+    torch.save(SimpleNamespace(weight=torch.ones(2)), config.whiten_cache_path)
+    step = config.make()
+    with pytest.raises(UnpicklingError):
+        step.train_step(**tiny_batch(image=32))
+
+
+def test_whitening_uses_the_injected_decomposition() -> None:
+    def identity(centered: Tensor) -> tuple[Tensor, Tensor]:
+        width = centered.shape[1]
+        return torch.ones(width), torch.eye(width)
+
+    config = tiny_step(model_kind="speednet")
+    config.whiten_decompose = identity
+    step = config.make()
+    step.train_step(**tiny_batch(image=32))
+    coordinates_read = _whitening_weight(step).flatten(1).count_nonzero(dim=1)
+    assert coordinates_read.eq(1).all()
 
 
 def test_augmentation_preserves_the_image_shape() -> None:
@@ -250,9 +300,10 @@ def test_derandomized_flip_alternates_with_the_step() -> None:
     # counter is derived, so a test that could assign it would be pinning the
     # flip against a position training cannot actually reach.
     assert step.global_step == 0
-    assert torch.equal(step._augment(media), media)
-    step.timer_step.global_count = 1
-    assert torch.equal(step._augment(media), media.flip(-1))
+    for position in range(4):
+        step.timer_step.global_count = position
+        expected = media.flip(-1) if position in (1, 3) else media
+        assert torch.equal(step._augment(media), expected)
 
 
 def test_cutout_zeroes_part_of_the_image() -> None:
@@ -572,6 +623,11 @@ class _TrainStepModule(nn.Module):
             self.step.train_step(media=media, label=label)["loss"] for _ in range(3)
         ]
         return torch.stack(losses)
+
+
+def _constant_half(progress: float) -> float:
+    del progress
+    return 0.5
 
 
 def _model(step: Cifar10TrainStep) -> ResNet | SpeedNet:

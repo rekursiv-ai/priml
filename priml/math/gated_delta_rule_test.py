@@ -135,13 +135,16 @@ def test_recurrent_reference_and_state_ownership(
     assert torch.equal(state, original)
 
 
-def test_recurrent_state_uses_input_device() -> None:
+@pytest.mark.parametrize("rule", [chunk_gated_delta_rule, recurrent_gated_delta_rule])
+def test_state_uses_input_device(
+    rule: Callable[..., tuple[Tensor, Tensor | None]],
+) -> None:
     with torch.device("meta"):
         query = torch.empty(2, 3, 4, 5)
         key = torch.empty_like(query)
         value = torch.empty(2, 3, 4, 6)
         decay = torch.empty(2, 3, 4)
-        output, state = recurrent_gated_delta_rule(
+        output, state = rule(
             query=query,
             key=key,
             value=value,
@@ -155,14 +158,17 @@ def test_recurrent_state_uses_input_device() -> None:
     assert state.device.type == "meta"
 
 
-def test_recurrent_state_uses_fp32_despite_default_dtype() -> None:
+@pytest.mark.parametrize("rule", [chunk_gated_delta_rule, recurrent_gated_delta_rule])
+def test_state_uses_fp32_despite_default_dtype(
+    rule: Callable[..., tuple[Tensor, Tensor | None]],
+) -> None:
     query = torch.zeros(2, 3, 4, 5)
     initial_state = torch.arange(2 * 4 * 5 * 6, dtype=torch.float64).reshape(2, 4, 5, 6)
 
     default_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float64)
     try:
-        _, state = recurrent_gated_delta_rule(
+        _, state = rule(
             query=query,
             key=query,
             value=torch.zeros(2, 3, 4, 6),
@@ -171,7 +177,7 @@ def test_recurrent_state_uses_fp32_despite_default_dtype() -> None:
             initial_state=initial_state,
             output_final_state=True,
         )
-        _, zero_state = recurrent_gated_delta_rule(
+        _, zero_state = rule(
             query=query,
             key=query,
             value=torch.zeros(2, 3, 4, 6),
@@ -189,13 +195,16 @@ def test_recurrent_state_uses_fp32_despite_default_dtype() -> None:
     assert zero_state.dtype == torch.float32
 
 
-def test_recurrent_state_uses_input_device_with_different_default() -> None:
+@pytest.mark.parametrize("rule", [chunk_gated_delta_rule, recurrent_gated_delta_rule])
+def test_state_uses_input_device_with_different_default(
+    rule: Callable[..., tuple[Tensor, Tensor | None]],
+) -> None:
     query = torch.zeros(2, 3, 4, 5)
     value = torch.zeros(2, 3, 4, 6)
     decay = torch.zeros(2, 3, 4)
 
     with torch.device("meta"):
-        _, state = recurrent_gated_delta_rule(
+        _, state = rule(
             query=query,
             key=query,
             value=value,

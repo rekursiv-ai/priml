@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
+from unittest.mock import Mock
 
 import logging
 import sys
 
 import pytest
 
+from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.baselines.wellbore_geology.scripts import prepare_data
 from priml.lib.testing.checks import assert_help_without_docstring
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_prepare_command_stages_the_release_at_the_named_directory(
@@ -35,6 +33,25 @@ def test_prepare_command_stages_the_release_at_the_named_directory(
         f"Staged 2 training wells and 1 visible test wells at {destination}.",
     ]
     assert destination.is_dir()
+
+
+def test_an_omitted_directory_is_where_the_study_reads_its_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = Path(WellboreStudy.Config().finalized().dataset_directory)
+    staged = prepare_data.StagedData(directory=directory, train_wells=(), test_wells=())
+    stage = Mock(return_value=staged)
+    monkeypatch.setattr(prepare_data, "stage_data", stage)
+    monkeypatch.setattr(sys, "argv", ["prepare_data", "--source", str(tmp_path)])
+    prepare_data.main()
+    stage.assert_called_once_with(tmp_path, destination=directory)
+
+
+def test_prepare_command_requires_a_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["prepare_data"])
+    with pytest.raises(SystemExit, match="2"):
+        prepare_data.main()
 
 
 def test_prepare_help_contains_description(
@@ -70,7 +87,7 @@ def _release(root: Path, *, horizontal: str = "X,Y,MD\n1,10,0\n3,,1\n") -> Path:
 def test_staging_copies_each_pair_and_maps_each_training_well(tmp_path: Path) -> None:
     source = _release(tmp_path / "release")
 
-    staged = prepare_data.stage_data(source, destination=tmp_path / "staged")
+    staged = prepare_data.stage_data(source, destination=tmp_path / "new" / "staged")
 
     assert (staged.train_wells, staged.test_wells) == (("w1", "w2"), ("t1",))
     assert sorted(
@@ -86,11 +103,22 @@ def test_staging_copies_each_pair_and_maps_each_training_well(tmp_path: Path) ->
         "train/w2__typewell.csv",
         "train_png_typewell_map.csv",
     ]
-    assert (staged.directory / "train_png_typewell_map.csv").read_text() == (
-        "well_id,horizontal_avg_X,horizontal_avg_Y\n"
-        "w1,2.000000,10.000000\n"
-        "w2,2.000000,10.000000\n"
+    assert (staged.directory / "train_png_typewell_map.csv").read_bytes() == (
+        b"well_id,horizontal_avg_X,horizontal_avg_Y\n"
+        b"w1,2.000000,10.000000\n"
+        b"w2,2.000000,10.000000\n"
     )
+
+
+def test_staging_refuses_a_destination_that_already_exists(tmp_path: Path) -> None:
+    source = _release(tmp_path / "release")
+    destination = tmp_path / "staged"
+    destination.mkdir()
+
+    with pytest.raises(FileExistsError):
+        _ = prepare_data.stage_data(source, destination=destination)
+
+    assert not list(destination.iterdir())
 
 
 def test_staging_refuses_a_destination_inside_its_source(tmp_path: Path) -> None:

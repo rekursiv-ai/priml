@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager
+from priml.baselines.craftax.game import rules
 from priml.baselines.craftax.game.state import (
     DEFAULT_MAX_TIMESTEPS,
     BlockType,
@@ -37,6 +38,8 @@ def test_the_world_pens_the_cow_and_leaves_the_player_tired() -> None:
     cows = state.passive_mobs[0]
     assert (int(cows.mask[0]), int(cows.type_id[0])) == (1, 0)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
     assert (int(cows.position[0, 0]), int(cows.position[0, 1])) == testing.COW  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    assert rules.mob_at_numba(state, 0, row, col)
+    assert np.bitwise_count(state.mob_bits).sum() == 1
     assert int(state.player_energy) == 8  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
     assert float(state.player_fatigue) == testing.SLEEP_TICKS - 13
     expected_tick = DEFAULT_MAX_TIMESTEPS - (

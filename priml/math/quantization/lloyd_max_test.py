@@ -45,6 +45,17 @@ def test_gaussian_levels_reproduce_max_1960_table_for_four_levels() -> None:
     assert midpoints(levels)[2].item() == pytest.approx(0.9816, abs=5e-4)
 
 
+def test_gaussian_levels_are_fitted_on_float64_quantiles() -> None:
+    """With a level for every point, the levels are the points."""
+    quantiles = torch.tensor([1 / 6, 1 / 2, 5 / 6], dtype=torch.float64)
+    torch.testing.assert_close(
+        gaussian_levels(3, num_points=3),
+        torch.special.ndtri(quantiles),
+        rtol=1e-14,
+        atol=1e-15,
+    )
+
+
 def test_gaussian_levels_reproduce_max_1960_table_for_eight_levels() -> None:
     """Max (1960), Table I, N = 8: outputs 0.2451, 0.7560, 1.344, 2.152."""
     levels = gaussian_levels(8, num_points=1 << 16)
@@ -107,6 +118,91 @@ def test_empty_cells_are_moved_into_the_data() -> None:
     assert bool((levels[1:] >= levels[:-1]).all())
 
 
+@pytest.mark.parametrize("scale", [1.0, -1.0, 2.0**-10])
+def test_an_empty_cell_splits_the_worst_cell_at_its_median(scale: float) -> None:
+    """The worst cell is the most spread out, not the one of largest values."""
+    values = torch.tensor([30.0, 40.0, 50.0, 90.0, 1_000.0, 1_001.0, 1_002.0])
+    init = torch.tensor([45.0, 1_001.0, 5_000.0])
+    levels = lloyd_max(values * scale, init=init * scale, max_iterations=1)
+    expected = sorted(level * scale for level in (35.0, 70.0, 1_001.0))
+    assert levels.tolist() == pytest.approx(expected, rel=1e-12)
+
+
+def test_an_empty_cell_splits_a_cell_of_two_values() -> None:
+    values = torch.tensor([0.0, 8.0, 100.0, 101.0])
+    levels = lloyd_max(values, init=torch.tensor([4.0, 100.5, 5_000.0]))
+    assert levels.tolist() == [0.0, 8.0, 100.5]
+
+
+@pytest.mark.parametrize(
+    ("lower", "upper", "init"),
+    [
+        pytest.param([0.0, 1.0, 2.0], [3.0, 9.0], [0.0, 4.0], id="boundary_value"),
+        pytest.param([0.0, 1.0, 2.0], [50.0], [1.0, 40.0], id="lone_value"),
+    ],
+)
+def test_one_iteration_moves_each_level_to_the_mean_of_its_cell(
+    lower: list[float],
+    upper: list[float],
+    init: list[float],
+) -> None:
+    levels = lloyd_max(
+        torch.tensor(lower + upper),
+        init=torch.tensor(init),
+        max_iterations=1,
+    )
+    assert levels.tolist() == [sum(lower) / len(lower), sum(upper) / len(upper)]
+
+
+def test_one_level_is_the_mean() -> None:
+    values = torch.tensor([1.0, 2.0, 6.0])
+    assert lloyd_max(values, init=torch.zeros(1)).tolist() == [3.0]
+
+
+def test_the_fit_stops_once_an_iteration_gains_less_than_the_tolerance() -> None:
+    values = torch.randn(4_096, generator=torch.Generator().manual_seed(4))
+    init = torch.linspace(-3, 3, 32)
+    stopped = lloyd_max(values, init=init, tolerance=1.0)
+    assert torch.equal(stopped, lloyd_max(values, init=init, max_iterations=1))
+    assert not torch.equal(stopped, lloyd_max(values, init=init))
+
+
+def test_a_float32_sample_is_fitted_in_float64() -> None:
+    values = torch.randn(1_000, generator=torch.Generator().manual_seed(5))
+    init = torch.linspace(-2, 2, 8)
+    for iterations in (0, 20):
+        levels = lloyd_max(values, init=init, max_iterations=iterations)
+        assert levels.dtype == torch.float64
+        exact = lloyd_max(
+            values.double(),
+            init=init.double(),
+            max_iterations=iterations,
+        )
+        assert torch.equal(levels, exact)
+
+
+def test_high_resolution_levels_of_a_float32_sample_are_computed_in_float64() -> None:
+    values = torch.randn(1_000, generator=torch.Generator().manual_seed(5))
+    assert torch.equal(
+        high_resolution_levels(values, num_levels=8),
+        high_resolution_levels(values.double(), num_levels=8),
+    )
+
+
+def test_high_resolution_levels_follow_the_cube_root_of_each_bins_count() -> None:
+    """Eight samples in the first bin and one in the second weigh 2 to 1."""
+    values = torch.arange(8, dtype=torch.float64) / 100
+    values = torch.cat([values, torch.tensor([0.2], dtype=torch.float64)])
+    levels = high_resolution_levels(values, num_levels=3, bins=2)
+    first, second = 2 / 3, 1 / 3
+    expected = [
+        0.1 * (1 / 6) / first,
+        0.1 * (1 / 2) / first,
+        0.1 + 0.1 * (5 / 6 - first) / second,
+    ]
+    assert levels.tolist() == pytest.approx(expected, rel=1e-12)
+
+
 def test_a_sample_far_from_zero_fits_as_its_shift_does() -> None:
     """Prefix sums of raw values cancel in float64 far from zero.
 
@@ -129,12 +225,26 @@ def test_fewer_distinct_values_than_levels_returns_the_values() -> None:
     assert lloyd_max(values, init=torch.zeros(4)).tolist() == [1.0, 2.0, 3.0, 3.0]
 
 
+@pytest.mark.parametrize("num_levels", [3, 4], ids=["exact", "padded"])
+def test_a_level_for_every_distinct_value_returns_the_values(num_levels: int) -> None:
+    """Exactly: a fit would round 0.1 away, for it centres the sample on 1e16."""
+    values = torch.tensor([3e16, 0.1, 1e16, 0.1, 3e16], dtype=torch.float64)
+    levels = lloyd_max(values, init=torch.zeros(num_levels))
+    assert levels.tolist() == [0.1, 1e16, 3e16, 3e16][:num_levels]
+
+
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
-def test_non_finite_samples_are_refused(bad: float) -> None:
-    """Many distinct values, so the refusal is not the few-values early return."""
-    values = torch.cat([torch.arange(100, dtype=torch.float64), torch.tensor([bad])])
-    with pytest.raises(ValueError, match="finite"):
+@pytest.mark.parametrize("distinct", [3, 4, 100], ids=["padded", "exact", "fitted"])
+def test_non_finite_samples_are_refused(distinct: int, bad: float) -> None:
+    values = torch.arange(distinct, dtype=torch.float64)
+    values[1] = bad
+    with pytest.raises(ValueError, match="finite sample and finite initial levels"):
         _ = lloyd_max(values, init=torch.linspace(0, 99, 4))
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_high_resolution_levels_refuse_a_non_finite_sample(bad: float) -> None:
+    values = torch.tensor([0.0, bad, 1.0])
     with pytest.raises(ValueError, match="finite"):
         _ = high_resolution_levels(values, num_levels=4)
 
@@ -144,18 +254,17 @@ def test_samples_and_levels_must_be_nonempty_and_one_dimensional() -> None:
         _ = lloyd_max(torch.zeros(2, 3), init=torch.zeros(2))
     with pytest.raises(ValueError, match="nonempty"):
         _ = lloyd_max(torch.zeros(0), init=torch.zeros(2))
+    with pytest.raises(ValueError, match="at least one level"):
+        _ = lloyd_max(torch.zeros(3), init=torch.zeros(0))
     with pytest.raises(ValueError, match="nonempty 1-D"):
         _ = high_resolution_levels(torch.zeros(0), num_levels=2)
 
 
-def test_an_empty_cell_stays_put_when_no_cell_holds_two_values() -> None:
-    """Each of five levels already holds one distinct value; the sixth cannot split."""
-    values = torch.arange(5, dtype=torch.float64).repeat_interleave(2)
-    init = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 50.0], dtype=torch.float64)
-    values = torch.cat([values, torch.tensor([4.0, 4.5])])
+def test_an_empty_cell_stays_put_when_every_squared_error_underflows() -> None:
+    values = torch.tensor([0.0, 1e-170, 2e-170], dtype=torch.float64)
+    init = torch.tensor([0.0, 1.0], dtype=torch.float64)
     levels = lloyd_max(values, init=init, max_iterations=1)
-    assert levels[:4].tolist() == [0.0, 1.0, 2.0, 3.0]
-    assert levels[-1] < 50
+    assert levels.tolist() == pytest.approx([1e-170, 1.0], rel=1e-12, abs=0)
 
 
 def test_no_iterations_returns_the_sorted_start() -> None:
@@ -172,10 +281,26 @@ def test_a_budget_too_small_to_converge_stops_after_its_iterations() -> None:
     assert one.tolist() != two.tolist()
 
 
-def test_non_finite_initial_levels_are_refused() -> None:
-    values = torch.arange(100, dtype=torch.float64)
-    with pytest.raises(ValueError, match="finite initial"):
-        _ = lloyd_max(values, init=torch.tensor([0.0, math.nan, 50.0, 99.0]))
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("distinct", [3, 4, 100], ids=["padded", "exact", "fitted"])
+def test_non_finite_initial_levels_are_refused(distinct: int, bad: float) -> None:
+    values = torch.arange(distinct, dtype=torch.float64)
+    with pytest.raises(ValueError, match="finite sample and finite initial levels"):
+        _ = lloyd_max(values, init=torch.tensor([0.0, bad, 50.0, 99.0]))
+
+
+def test_levels_carry_no_gradient_of_the_sample() -> None:
+    values = torch.arange(8.0, requires_grad=True)
+    start = high_resolution_levels(values, num_levels=3)
+    levels = lloyd_max(values, init=start.clone().requires_grad_())
+    assert not start.requires_grad
+    assert not levels.requires_grad
+
+
+def test_a_sample_whose_squared_error_overflows_is_refused() -> None:
+    values = torch.arange(5, dtype=torch.float64) * 1e200
+    with pytest.raises(ValueError, match="finite sample"):
+        _ = lloyd_max(values, init=torch.zeros(2))
 
 
 def test_high_resolution_start_puts_levels_inside_the_sample() -> None:

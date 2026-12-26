@@ -10,7 +10,7 @@ Equality is exact; there is no tolerance.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import Final, cast
 from unittest import mock
 
 import warnings
@@ -21,18 +21,15 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference
-from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
+from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize, resized
 from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop, exp000
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import BasicBlock, GlobalAvgPool, ResNet
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.testing import Keyed
 from priml.baselines.mlsbench.dl.vision.train_step import LossContext
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.testing.golden import mismatches, read_tensors
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -159,13 +156,15 @@ def test_each_settings_loader_shuffles_and_augments_like_the_reference(
     assert_exact(expected, reference.setting_loader_record(tmp_path, name))
 
 
-def test_a_setting_record_can_build_a_tasks_own_experiment_under_its_own_key() -> None:
-    def resnet110_with_instance_norm() -> VisionTrainLoop:
-        cfg = reference.SETTINGS["resnet110-cifar100"].experiment()
-        assert isinstance(cfg.step.model, ResNet.Config)
-        cfg.step.model.norm = torch.nn.InstanceNorm2d
-        return cfg
+def resnet110_with_instance_norm() -> VisionTrainLoop:
+    """Return a task's fork of the ``resnet110-cifar100`` setting: another norm."""
+    cfg = reference.SETTINGS["resnet110-cifar100"].experiment()
+    assert isinstance(cfg.step.model, ResNet.Config)
+    cfg.step.model.norm = torch.nn.InstanceNorm2d
+    return cfg
 
+
+def test_a_setting_record_can_build_a_tasks_own_experiment_under_its_own_key() -> None:
     record = reference.setting_record(
         "resnet110-cifar100",
         resnet110_with_instance_norm,
@@ -204,7 +203,7 @@ def test_a_task_settings_record_holds_each_variant_and_each_non_cifar100_loader(
     )
 
 
-def test_a_task_settings_record_loads_nothing_for_a_cifar100_setting(
+def test_a_task_settings_record_builds_each_variant_and_loads_no_cifar100(
     tmp_path: Path,
 ) -> None:
     # ResNet-110 is the cheapest CIFAR-100 setting to build.
@@ -212,13 +211,18 @@ def test_a_task_settings_record_loads_nothing_for_a_cifar100_setting(
         {
             "resnet110-cifar100": {
                 "a": reference.SETTINGS["resnet110-cifar100"].experiment,
+                "b": resnet110_with_instance_norm,
             },
         },
         tmp_path,
     )
+    prefix = "settings/resnet110-cifar100/"
     assert set(record) == {
-        f"settings/resnet110-cifar100/a/{part}" for part in ("draws", "train", "eval")
+        f"{prefix}{variant}/{part}"
+        for variant in ("a", "b")
+        for part in ("draws", "train", "eval")
     }
+    assert not torch.equal(record[f"{prefix}a/train"], record[f"{prefix}b/train"])
 
 
 @pytest.mark.parametrize("name", ["vgg16bn-cifar100", "mobilenetv2-fmnist"])
@@ -420,6 +424,22 @@ def test_decoding_rejects_an_image_that_is_no_crop_of_its_source() -> None:
         )
 
 
+def test_decoding_rejects_a_batch_with_more_images_than_labels() -> None:
+    source, label = reference.synthetic_split()
+    config = Cifar100Data.Config()
+    media = normalize(
+        source[:3],
+        mean=torch.tensor(config.mean),
+        std=torch.tensor(config.std),
+    )
+    with pytest.raises(ValueError, match=r"zip\(\)"):
+        reference.decode_batches(
+            [[{"media": media, "label": label[:2]}]],
+            config=config,
+            source=source,
+        )
+
+
 class _WidthKeyedBlock(BasicBlock.Config):
     """A basic block template that keys on one of the reference's widths."""
 
@@ -536,16 +556,25 @@ def test_the_tiny_network_is_built_on_the_cpu_whatever_the_default_device(
     assert {p.device.type for p in step.model.parameters()} == {"cpu"}
 
 
+def test_the_full_network_is_built_on_the_cpu_whatever_the_default_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("meta"))
+    step = reference.full_step(narrowed_exp000)
+    assert {p.device.type for p in step.model.parameters()} == {"cpu"}
+
+
+def narrowed_exp000() -> VisionTrainLoop:
+    """Return ``exp000`` at the test widths, to build in milliseconds."""
+    experiment = exp000()
+    reference.tiny_model(experiment.step.model)
+    return experiment
+
+
 def test_the_record_joins_every_component(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    def fake(name: str) -> Callable[..., dict[str, torch.Tensor]]:
-        def record(*_args: object) -> dict[str, torch.Tensor]:
-            return {name: torch.zeros(1)}
-
-        return record
-
     components = (
         "schedule_record",
         "optimizer_record",
@@ -553,11 +582,13 @@ def test_the_record_joins_every_component(
         "draws_record",
         "best_record",
         "transform_record",
-        "loader_record",
     )
-    for name in components:
-        monkeypatch.setattr(reference, name, fake(name))
-    assert set(reference.port_record(tmp_path)) == set(components)
+    for name in (*components, "loader_record"):
+        monkeypatch.setattr(reference, name, Keyed(name))
+    assert set(reference.port_record(tmp_path)) == {
+        *components,
+        f"loader_record/{tmp_path}",
+    }
 
 
 def test_fixed_inputs_are_the_patterns_the_reference_was_run_on() -> None:
@@ -590,6 +621,24 @@ def test_the_synthetic_split_names_the_position_of_every_pixel() -> None:
         torch.arange(1, 33).expand(reference.LOADER_IMAGES, 32),
     )
     assert (media[2, 2] == 3).all()
+
+
+def test_no_pixel_of_the_gray_split_equals_its_neighbour() -> None:
+    media, label = reference.synthetic_gray_split()
+    assert media.shape == (reference.LOADER_IMAGES, 1, 28, 28)
+    assert media.dtype == torch.uint8
+    assert label.tolist() == list(range(reference.LOADER_IMAGES))
+    assert (media[..., 1:] != media[..., :-1]).all()
+    assert (media[..., 1:, :] != media[..., :-1, :]).all()
+    assert len(media.unique(dim=0)) == reference.LOADER_IMAGES
+
+
+def test_the_prepared_gray_split_is_resized_as_prepare_caches_it() -> None:
+    media, label = reference.synthetic_gray_split()
+    prepared, prepared_label = reference.prepared_gray_split()
+    assert prepared.shape == (reference.LOADER_IMAGES, 1, 32, 32)
+    assert torch.equal(prepared, resized(media, size=32))
+    assert torch.equal(prepared_label, label)
 
 
 def test_scripted_evaluations_are_not_monotone() -> None:

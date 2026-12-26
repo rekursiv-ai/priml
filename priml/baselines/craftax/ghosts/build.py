@@ -20,7 +20,8 @@ Every tier has two sets (``sets.py``): ``all``, the main capture's episodes by
 ordinal, and ``short``, the episodes that end within --short-decisions plus
 enough longer wins for wins' natural share; a tier that wins has a third,
 ``wins``, every win of its captures, each with a time map that compresses it to
-at most --win-steps decisions. Each set is written in nested groups (the first
+at most --win-steps decisions unless its always-kept ones alone are more. Each
+set is written in nested groups (the first
 100, 250, 500 and 1,000 episodes, then the rest of ``wins``), with a
 quiet-stretch timeline per count, or a time map file per group for ``wins``. The site holds the shared world once and a manifest of
 provenance, statistics and every file's SHA-256. FORMAT.md beside this file
@@ -38,6 +39,7 @@ Examples:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
@@ -110,7 +112,7 @@ from priml.paths import validated_output_path
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from numpy.typing import NDArray
 
@@ -306,6 +308,11 @@ def write_site(
       FileExistsError: ``out`` exists.
 
     """
+    if len(counts) == 0 or stride <= 0 or window <= 0:
+        raise ValueError(
+            f"Expected counts, a positive stride and a positive window, not {counts}, "
+            f"{stride} and {window}.",
+        )
     seeds = {
         ghost.world_seed
         for tier in tiers
@@ -328,47 +335,52 @@ def write_site(
         )
     (world_seed,) = seeds
     out = validated_output_path(out)
-    out.mkdir(parents=True)
-    states, _ = replay.reset_world(world_seed)
-    state = env_state(states, 0)
-    files = {
-        "world.bin.gz": _gzip(
-            world_bytes(
-                World(
-                    block=typed(np.asarray(state.map), np.uint8),
-                    item=typed(np.asarray(state.item_map), np.uint8),
-                    light=typed(np.asarray(state.light_map), np.uint8),
-                    down_ladders=typed(np.asarray(state.down_ladders), np.int32),
-                    up_ladders=typed(np.asarray(state.up_ladders), np.int32),
+    with _new_directory(out):
+        states, _ = replay.reset_world(world_seed)
+        state = env_state(states, 0)
+        files = {
+            "world.bin.gz": _gzip(
+                world_bytes(
+                    World(
+                        block=typed(np.asarray(state.map), np.uint8),
+                        item=typed(np.asarray(state.item_map), np.uint8),
+                        light=typed(np.asarray(state.light_map), np.uint8),
+                        down_ladders=typed(np.asarray(state.down_ladders), np.int32),
+                        up_ladders=typed(np.asarray(state.up_ladders), np.int32),
+                    ),
                 ),
             ),
-        ),
-    }
-    layout = _Layout(counts=tuple(counts), stride=stride, window=window, quiet=quiet)
-    entries = [
-        Tier(
-            name=tier.name,
-            arm=tier.arm,
-            sources=tuple(
-                Source(
-                    root=pool.root,
-                    capped=pool.capped,
-                    episodes=len(pool.ghosts),
-                    provenance=pool.provenance,
-                )
-                for pool in tier.pools
-            ),
-            sets=_write_sets(
-                files,
-                tier=tier,
-                layout=layout,
-                short_decisions=short_decisions,
-                time_rule=time_rule,
-                whole_wins=whole_wins,
-            ),
+        }
+        layout = _Layout(
+            counts=tuple(counts),
+            stride=stride,
+            window=window,
+            quiet=quiet,
         )
-        for tier in tiers
-    ]
+        entries = [
+            Tier(
+                name=tier.name,
+                arm=tier.arm,
+                sources=tuple(
+                    Source(
+                        root=pool.root,
+                        capped=pool.capped,
+                        episodes=len(pool.ghosts),
+                        provenance=pool.provenance,
+                    )
+                    for pool in tier.pools
+                ),
+                sets=_write_sets(
+                    files,
+                    tier=tier,
+                    layout=layout,
+                    short_decisions=short_decisions,
+                    time_rule=time_rule,
+                    whole_wins=whole_wins,
+                ),
+            )
+            for tier in tiers
+        ]
     for path, data in files.items():
         (out / path).parent.mkdir(parents=True, exist_ok=True)
         (out / path).write_bytes(data)
@@ -495,7 +507,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "--win-steps",
         type=int,
         default=TimeRule().steps,
-        help="Decisions a win's time map keeps at most, in the wins set.",
+        help="Decisions a win's time map keeps at most, in the wins set, unless its "
+        "always-kept ones alone are more.",
     )
     parser.add_argument(
         "--unbroken",
@@ -518,6 +531,18 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Take only this world's episodes, of a capture over several; repeatable.",
     )
+
+
+@contextmanager
+def _new_directory(out: Path) -> Generator[None]:
+    """Make ``out``; if the block fails, remove it again unless something is in it."""
+    out.mkdir(parents=True)
+    try:
+        yield
+    except BaseException:
+        with suppress(OSError):
+            out.rmdir()
+        raise
 
 
 def _ordinal(summary: EpisodeSummary) -> int:

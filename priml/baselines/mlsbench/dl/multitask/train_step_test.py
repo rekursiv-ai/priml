@@ -127,20 +127,20 @@ def test_an_update_moves_the_network_and_the_combination() -> None:
     assert made.global_step == 1
 
 
-def test_the_combination_is_told_the_epoch() -> None:
+def test_the_combination_is_told_the_epoch_and_the_horizon() -> None:
     made = step(DynamicWeightAverage.Config())
-    epochs: list[int] = []
+    epochs: list[tuple[object, ...]] = []
     inner = made.mtl_loss
 
     def record_epoch(module: nn.Module, args: tuple[object, ...]) -> None:
         del module
-        epochs.append(cast(int, args[2]))
+        epochs.append(args[2:])
 
     made.mtl_loss.register_forward_pre_hook(record_epoch)
     for epoch in (0, 1):
         made.timer_epoch.global_count = epoch
         made.train_step(**batch())
-    assert epochs == [0, 1]
+    assert epochs == [(0, 4), (1, 4)]
     assert made.mtl_loss is inner
     assert prev_losses(made).shape == (2,)
 

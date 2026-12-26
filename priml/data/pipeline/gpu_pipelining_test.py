@@ -805,6 +805,24 @@ def test_spec_stops_descending_at_an_attribute_step(
     assert inner == {"value": 3}
 
 
+def test_spec_leaves_the_items_of_immutable_containers_untouched(
+    gpu_processor_class: type[
+        PipelinedGPUProcessor2Stream | PipelinedGPUProcessor3Stream
+    ],
+) -> None:
+    config = gpu_processor_class.Config()
+    config.input_spec = {"**": lambda x: x * 10 if isinstance(x, int) else x}
+    config.input_require_tensor = False
+
+    with patch("torch.cuda.is_available", return_value=False):
+        processor = _make(gpu_processor_class, config)
+        result = list(
+            processor(iter([{"tuple": (3, 4), "set": {5}, "nested": {(6,)}, "n": 7}])),
+        )
+
+    assert result == [{"tuple": (3, 4), "set": {5}, "nested": {(6,)}, "n": 70}]
+
+
 def test_3stream_enters_each_phase_on_its_own_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

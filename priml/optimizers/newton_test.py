@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from priml.metrics.binary_accuracy import BinaryAccuracy
-from priml.optimizers.newton import Newton
+from priml.optimizers.newton import Newton, compute_hessian
 from priml.train.parallelism import NoParallel
 from priml.train.train_step import TrainStep
 
@@ -150,6 +150,83 @@ def test_step_returns_the_loss_it_differentiated() -> None:
     loss = Newton([param], lr=1.0).step(closure)
     assert isinstance(loss, Tensor)
     assert loss.item() == pytest.approx(4.0)
+
+
+def test_step_returns_the_last_groups_loss() -> None:
+    first, second = (nn.Parameter(torch.tensor([value])) for value in (2.0, 3.0))
+    optimizer = Newton([{"params": [first]}, {"params": [second]}], damping=0.0)
+
+    loss = optimizer.step(lambda: first.square().sum() + second.square().sum())
+
+    # The first group has reached its minimum when the second's loss is taken.
+    assert isinstance(loss, Tensor)
+    assert loss.item() == pytest.approx(9.0)
+
+
+def test_a_parameter_the_loss_reads_linearly_has_no_curvature() -> None:
+    a = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float64, requires_grad=True)
+    b = torch.zeros(2, dtype=torch.float64, requires_grad=True)
+    slope = torch.tensor([0.7, -0.6], dtype=torch.float64)
+
+    gradient, hessian = compute_hessian(
+        a.pow(3).sum() + (b * slope).sum(),
+        params=[a, b],
+    )
+
+    torch.testing.assert_close(gradient, torch.cat([3 * a.square(), slope]))
+    torch.testing.assert_close(hessian, torch.diag(torch.cat([6 * a, 0 * slope])))
+
+
+def test_a_wholly_linear_loss_has_a_zero_hessian() -> None:
+    param = nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float64))
+    slope = torch.tensor([0.7, -0.6], dtype=torch.float64)
+
+    gradient, hessian = compute_hessian(param.dot(slope), params=[param])
+
+    assert torch.equal(gradient, slope)
+    # compute_hessian returns a square: every parameter against every parameter.
+    assert torch.equal(hessian, torch.zeros(2, 2, dtype=torch.float64))
+
+
+def test_a_wholly_linear_loss_falls_back_to_gradient_descent() -> None:
+    param = nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float64))
+    slope = torch.tensor([0.7, -0.6], dtype=torch.float64)
+
+    Newton([param], lr=0.5, damping=0.0).step(lambda: param.dot(slope))
+
+    torch.testing.assert_close(
+        param.detach(),
+        torch.tensor([0.65, -1.7], dtype=torch.float64),
+    )
+
+
+def test_the_hessian_stays_on_the_parameters_device() -> None:
+    parameter = torch.zeros(2, device="meta", requires_grad=True)
+    _, hessian = compute_hessian(parameter.pow(3).sum(), params=[parameter])
+    assert hessian.device.type == "meta"
+
+
+def test_the_constructor_defaults_are_the_configs() -> None:
+    parameters = [nn.Parameter(torch.zeros(2))]
+    assert Newton(parameters).defaults == Newton.Config().make()(parameters).defaults
+
+
+def test_one_undamped_step_minimizes_a_coupled_quadratic() -> None:
+    """The weight's gradient comes back transposed, so not contiguous."""
+    weight = nn.Parameter(torch.zeros(2, 3, dtype=torch.float64))
+    bias = nn.Parameter(torch.ones(3, dtype=torch.float64))
+    scale = torch.arange(1.0, 7.0, dtype=torch.float64).view(3, 2)
+    target = torch.tensor([[1.0, -2.0], [3.0, 0.5], [-1.0, 4.0]], dtype=torch.float64)
+
+    def closure() -> Tensor:
+        fit = (scale * weight.mT - target).square().sum()
+        return fit + (bias + weight.sum(dim=0)).square().sum()
+
+    Newton([weight, bias], damping=0.0).step(closure)
+
+    minimum = (target / scale).mT
+    torch.testing.assert_close(weight.detach(), minimum)
+    torch.testing.assert_close(bias.detach(), -minimum.sum(dim=0))
 
 
 def test_step_with_no_parameter_groups_raises() -> None:

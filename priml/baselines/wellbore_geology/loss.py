@@ -165,7 +165,9 @@ def masked_huber(
     if scale is None:
         difference = (prediction[mask] - target[mask]).float()
         if difference.numel() == 0:
-            return prediction.float().sum() * 0.0
+            # Summing `difference` would give the target a zero gradient as well, and an
+            # optimizer decays a trained target that has one.
+            return (prediction.float().sum() * 0.0).nan_to_num()
     else:
         difference = (prediction - target).float()
     magnitude = difference.abs()
@@ -203,7 +205,7 @@ def masked_expectation(
 def _masked_mean(values: Tensor, *, mask: Tensor, scale: Tensor | None) -> Tensor:
     selected = values[mask]
     if selected.numel() == 0:
-        return selected.sum() * 0.0
+        return selected.sum()
     if scale is None:
         return selected.mean()
     return (selected * scale[mask].to(selected.dtype)).sum() / selected.new_tensor(

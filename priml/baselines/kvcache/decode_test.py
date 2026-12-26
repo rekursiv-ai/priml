@@ -13,6 +13,7 @@ from torch import Tensor, nn
 import pytest
 import torch
 
+from priml.baselines.kvcache import decode
 from priml.baselines.kvcache.decode import (
     DecodeBenchmark,
     DecodeReport,
@@ -129,11 +130,99 @@ def test_every_decode_step_and_prefill_is_timed_once_per_repeat() -> None:
     assert report.batch_size == len(PROMPTS)
 
 
+def test_the_prefill_and_each_step_are_timed_from_their_own_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(decode, "time", _SlowingClock())
+    cfg = tiny_benchmark()
+    cfg.num_warmup = 1
+    report = cfg.make().measure()
+
+    calls = 1 + NUM_DECODE_STEPS
+    second_pass = [*range(calls + 1, 2 * calls + 1)]
+    assert [*report.prefill_sec, *report.step_sec] == second_pass
+
+
+class _SlowingClock:
+    """Stand in for ``time``: the ``n``-th start and stop read are ``n`` s apart."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def perf_counter(self) -> float:
+        self.reads += 1
+        call, stops = (self.reads + 1) // 2, self.reads % 2 == 0
+        return 100.0 * call + (call if stops else 0)
+
+
+def test_measure_asks_for_caches_on_the_models_device_at_each_context() -> None:
+    cfg = tiny_benchmark()
+    asked: list[dict[str, object]] = []
+    cfg.allocate_cache = partial(_recorded_caches, asked, [])
+    cfg.make().measure()
+
+    timed = PROMPT_LEN + NUM_DECODE_STEPS
+    assert asked == [
+        {"batch": len(PROMPTS), "max_seq": max_seq, "device": torch.device("cpu")}
+        for max_seq in (timed, PROMPT_LEN + 1, PROMPT_LEN + 2)
+    ]
+
+
+def test_a_timed_pass_fills_the_cache_it_allocated() -> None:
+    cfg = tiny_benchmark()
+    caches: list[dict[DepthIndex, object]] = []
+    cfg.allocate_cache = partial(_recorded_caches, [], caches)
+    cfg.make().measure()
+
+    for state in caches[0].values():
+        assert isinstance(state, KVCache)
+        assert state.length == PROMPT_LEN + NUM_DECODE_STEPS
+
+
+def _recorded_caches(
+    asked: list[dict[str, object]],
+    caches: list[dict[DepthIndex, object]],
+    model: HasModules,
+    *,
+    batch: int,
+    max_seq: int,
+    device: torch.device,
+) -> dict[DepthIndex, object]:
+    asked.append({"batch": batch, "max_seq": max_seq, "device": device})
+    caches.append(alloc_layer_cache(model, batch=batch, max_seq=max_seq, device=device))
+    return caches[-1]
+
+
+@pytest.mark.parametrize("prompt_len", [1, len(PROMPTS[0])])
+def test_one_step_from_any_part_of_a_prompt_is_enough(prompt_len: int) -> None:
+    cfg = tiny_benchmark()
+    cfg.num_decode_steps, cfg.prompt_len = 1, prompt_len
+    tokens = cfg.make().measure().tokens
+    assert tokens.shape == (len(PROMPTS), prompt_len + 2)
+
+
+def test_the_model_and_prompt_take_the_configured_device_and_dtype() -> None:
+    cfg = tiny_benchmark()
+    cfg.device, cfg.dtype = "meta", torch.float16
+    bench = cfg.make()
+
+    placed = {(p.device.type, p.dtype) for p in bench.model.parameters()}
+    assert placed == {("meta", torch.float16)}
+    assert bench.prompt.device.type == "meta"
+
+
+def test_a_decode_step_casts_its_model() -> None:
+    cfg = DecodeStep.Config(model=tiny_benchmark().model, dtype=torch.float16)
+    assert {p.dtype for p in cfg.make().parameters()} == {torch.float16}
+
+
 def test_decode_cost_traces_each_step_at_its_context() -> None:
-    """The report extrapolates two traced contexts; a third traced one matches."""
-    bench = tiny_benchmark().make()
+    """The report extrapolates from two traced contexts, in the model's dtype."""
+    cfg = tiny_benchmark()
+    cfg.num_decode_steps, cfg.dtype = 4, torch.bfloat16
+    bench = cfg.make()
     report = bench.measure()
-    step = DecodeStep.Config(model=bench.config.model, dtype=torch.float32)
+    step = DecodeStep.Config(model=bench.config.model, dtype=torch.bfloat16)
     token = report.tokens[:, -1:]
     traced = [
         cost(
@@ -147,7 +236,7 @@ def test_decode_cost_traces_each_step_at_its_context() -> None:
                 device=token.device,
             ),
         )
-        for offset in range(NUM_DECODE_STEPS)
+        for offset in range(cfg.num_decode_steps)
     ]
     assert report.decode_cost == sum((one.only("primal") for one in traced), Cost())
     assert report.decode_cost["adjoint"].sum() == 0

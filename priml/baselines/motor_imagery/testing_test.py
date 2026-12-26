@@ -147,6 +147,7 @@ def test_small_network_sets_every_width_apart(
 ) -> None:
     cfg = small_network(model_type)
     assert type(cfg) is model_type.Config
+    assert (cfg.channels_in, cfg.channels_out) == (3, 2)
     assert (cfg.num_samples, cfg.channels_hidden) == (100, 5)
     if isinstance(cfg, MultiScaleEEGNet.Config | AttentionEEGNet.Config):
         assert cfg.channels_projection == 6

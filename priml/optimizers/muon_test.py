@@ -648,6 +648,41 @@ def test_muon_sharded_matches_replicated_multirank(warm_pools: WarmPoolGetter) -
     assert results == {"rank_0": "ok", "rank_1": "ok"}, results
 
 
+@pytest.mark.parametrize(
+    ("nesterov", "direction"),
+    [(False, [2.0, 6.0]), (True, [2.0, 7.0])],
+)
+def test_momentum_add_update_looks_ahead_only_when_asked(
+    *,
+    nesterov: bool,
+    direction: list[float],
+) -> None:
+    buffer = torch.tensor([2.0, 4.0])
+    gradient = torch.tensor([1.0, 4.0])
+    actual = momentum_add_update(buffer, gradient, 0.5, nesterov)
+    assert buffer.tolist() == [2.0, 6.0]
+    assert gradient.tolist() == [1.0, 4.0]
+    assert actual.tolist() == direction
+
+
+def test_one_newton_schulz_step_takes_the_polynomial_once() -> None:
+    """``a·x + b·x³ + c·x⁵`` on the diagonal, ``x`` being ``1 / ‖I‖`` = 1/2 exactly."""
+    parameter = nn.Parameter(torch.zeros(4, 6))
+    parameter.grad = torch.eye(4, 6)
+    coefficients = (0.5, 0.25, 0.125)
+    Muon(
+        [parameter],
+        lr=1.0,
+        weight_decay=None,
+        momentum=0.0,
+        nesterov=False,
+        ns_steps=1,
+        ns_coefficients=coefficients,
+    ).step()
+    expected = coefficients[0] / 2 + coefficients[1] / 8 + coefficients[2] / 32
+    torch.testing.assert_close(parameter.detach(), -expected * torch.eye(4, 6))
+
+
 def test_step_runs_the_closure_with_gradients_and_returns_its_loss() -> None:
     parameter = nn.Parameter(torch.ones(2, 3))
     optimizer = Muon([parameter], lr=0.0, weight_decay=0.0)

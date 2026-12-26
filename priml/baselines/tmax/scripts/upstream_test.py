@@ -31,6 +31,15 @@ def test_resolve_checkout_requires_open_instruct(tmp_path: Path) -> None:
         upstream.resolve_checkout(root)
 
 
+def test_no_path_resolves_the_staged_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _checkout(tmp_path)
+    monkeypatch.setattr(upstream, "DEFAULT_CHECKOUT", root)
+    assert upstream.resolve_checkout() == root
+
+
 def test_verify_checkout_accepts_only_the_pinned_commit(tmp_path: Path) -> None:
     root = _checkout(tmp_path)
     assert (

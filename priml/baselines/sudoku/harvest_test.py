@@ -3,7 +3,10 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Final, override
 
+import hashlib
+
 from torch import Tensor
+from torch._inductor import config as inductor_config
 from treekle import json_loads
 
 import numpy as np
@@ -19,9 +22,12 @@ from priml.baselines.sudoku.harvest import (
     make_random_unstuck_starts,
     rows_per_view,
     select_harvest_views,
+    write_npz,
 )
 from priml.baselines.sudoku.rollout import LearnedCheckpointRollout
+from priml.baselines.sudoku.runner import open_npz
 from priml.baselines.sudoku.testing import Harness, write_dataset
+from priml.data.arrays import load_array
 from priml.testing.bfb import host_agnostic_numerics
 
 
@@ -97,17 +103,85 @@ def test_harvest_plan_helpers_count_select_and_corrupt() -> None:
         )
 
 
+def test_view_selection_follows_the_documented_draws() -> None:
+    """Group ``g`` keeps the head of one permutation seeded ``seed + g * 1_000_003``."""
+    sizes = (5, 4, 6)
+    selected = select_harvest_views(
+        torch.tensor([0, 5, 9, 15]),
+        group_count=2,
+        views_per_group=3,
+        seed=7,
+    )
+    views = [
+        torch.randperm(
+            size,
+            generator=torch.Generator().manual_seed(7 + group * 1_000_003),
+        )[:3]
+        for group, size in enumerate(sizes[:2])
+    ]
+    assert torch.equal(selected.view_id, torch.cat(views))
+    assert torch.equal(selected.flat_view_id, torch.cat([views[0], 5 + views[1]]))
+    assert selected.base_group_id.tolist() == [0, 0, 0, 1, 1, 1]
+    assert {
+        field.dtype
+        for field in (selected.view_id, selected.flat_view_id, selected.base_group_id)
+    } == {torch.int64}
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int64])
+def test_unstuck_starts_redraw_blank_cells_of_the_clamped_root(
+    dtype: torch.dtype,
+) -> None:
+    originals = torch.tensor([[1, 4, 1, 1, 9], [1, 1, 1, 3, 1]], dtype=dtype)
+    roots = torch.tensor([[0, 7, 10, 2, 5], [6, 1, 10, 8, 3]], dtype=dtype)
+    starts = make_random_unstuck_starts(
+        originals,
+        roots,
+        base_group_ids=torch.tensor([2, 5]),
+        view_ids=torch.tensor([3, 1]),
+        seed=11,
+        corruption_strengths=(2, 9),
+        starts_per_strength=2,
+    )
+    assert starts.puzzle_rows.tolist() == [0] * 4 + [1] * 4
+    assert starts.start_index.tolist() == [0, 1, 2, 3] * 2
+    assert starts.corruption_strength.tolist() == [2, 2, 9, 9] * 2
+    assert starts.start_seed.tolist() == [
+        11 + group * 10_000_019 + view * 10_007 + start
+        for group, view in ((2, 3), (5, 1))
+        for start in range(4)
+    ]
+    assert starts.current_state.dtype == dtype
+    clamped = torch.where(originals == 1, roots, originals)[starts.puzzle_rows]
+    redrawn = starts.current_state != clamped
+    assert redrawn.sum(dim=-1).tolist() == [2, 2, 3, 3, 2, 2, 4, 4]
+    assert not redrawn[originals[starts.puzzle_rows] != 1].any()
+    assert starts.current_state[redrawn].aminmax() == (2, 10)
+
+
 def test_harvest_plan_helpers_reject_malformed_plans() -> None:
     bounds = torch.tensor([0, 2, 3])
     select = partial(select_harvest_views, group_count=2, views_per_group=1, seed=0)
-    with pytest.raises(ValueError, match="nonempty boundary vector"):
-        select(torch.tensor([0]))
-    with pytest.raises(ValueError, match="views_per_group must be positive"):
-        select(bounds, views_per_group=0)
-    with pytest.raises(ValueError, match=r"must lie in \[1, 2\]"):
-        select(bounds, group_count=3)
+    for malformed in (torch.tensor([0]), torch.tensor([[0, 2], [2, 3]])):
+        with pytest.raises(ValueError, match="nonempty boundary vector"):
+            select(malformed)
+    for overrides in ({"views_per_group": 0}, {"seed": -1}):
+        with pytest.raises(ValueError, match="views_per_group must be positive"):
+            select(bounds, **overrides)
+    for group_count in (0, 3):
+        with pytest.raises(ValueError, match=r"must lie in \[1, 2\]"):
+            select(bounds, group_count=group_count)
     with pytest.raises(ValueError, match="base group 1 has 1 views"):
         select(bounds, views_per_group=2)
+    assert select(torch.tensor([0, 2]), group_count=1).base_group_id.tolist() == [0]
+    with pytest.raises(ValueError, match="nonempty"):
+        rows_per_view(
+            search_depth=2,
+            search_candidates=2,
+            search_cell_attempts=2,
+            random_corruption_strengths=(1,),
+            random_starts_per_strength=0,
+        )
 
 
 def test_unstuck_starts_reject_a_malformed_plan() -> None:
@@ -122,10 +196,18 @@ def test_unstuck_starts_reject_a_malformed_plan() -> None:
     )
     with pytest.raises(ValueError, match="aligned grids"):
         starts(grid, grid[:1], view_ids=ids)
+    with pytest.raises(ValueError, match="aligned grids"):
+        starts(grid[0], grid[0], view_ids=ids)
     with pytest.raises(ValueError, match="align with puzzle rows"):
         starts(grid, grid, view_ids=ids[:1])
+    with pytest.raises(ValueError, match="align with puzzle rows"):
+        starts(grid, grid, view_ids=ids, base_group_ids=ids[:1])
     with pytest.raises(ValueError, match="count positive"):
         starts(grid, grid, view_ids=ids, starts_per_strength=0)
+    with pytest.raises(ValueError, match="count positive"):
+        starts(grid, grid, view_ids=ids, seed=-1)
+    with pytest.raises(ValueError, match="positive and nonempty"):
+        starts(grid, grid, view_ids=ids, corruption_strengths=())
     with pytest.raises(ValueError, match="positive and nonempty"):
         starts(grid, grid, view_ids=ids, corruption_strengths=(0,))
 
@@ -224,15 +306,25 @@ def test_pin_trace_rejects_a_rollout_with_the_wrong_checkpoint_count() -> None:
 class _FixedShardHarvest(Harvest):
     """A harvest whose every shard is one fixed array set; no model is built."""
 
-    def __init__(self, tmp_path: Path, shard: dict[str, np.ndarray]) -> None:
-        self.config = Harvest.Config(group_count=3, views_per_group=1)
+    def __init__(
+        self,
+        tmp_path: Path,
+        shard: dict[str, np.ndarray],
+        *,
+        group_count: int = 3,
+        views_per_group: int = 1,
+    ) -> None:
+        self.config = Harvest.Config(
+            group_count=group_count,
+            views_per_group=views_per_group,
+        )
         self.run_dir = tmp_path / "harvest"
         self.checkpoint_path = tmp_path / "source.pt"
         self._rows_per_view = 2
         self._selected = select_harvest_views(
-            torch.tensor([0, 1, 2, 3]),
-            group_count=3,
-            views_per_group=1,
+            torch.arange(group_count + 1) * views_per_group,
+            group_count=group_count,
+            views_per_group=views_per_group,
             seed=0,
         )
         self._shard = shard
@@ -259,6 +351,37 @@ def _shard(*, solved: bool) -> dict[str, np.ndarray]:
     }
 
 
+def test_harvest_writes_a_shard_per_eight_groups_and_sums_them(tmp_path: Path) -> None:
+    shard = _shard(solved=True)
+    shard["q_halt"] = np.array([[-1.0, 1.0], [-1.0, 0.0]], dtype=np.float32)
+    out = _FixedShardHarvest(tmp_path, shard, group_count=9, views_per_group=2).run()
+    digest = hashlib.sha256((out / "shard-00000.npz").read_bytes()).hexdigest()
+    assert json_loads((out / "manifest.json").read_text(), dict[str, object]) == {
+        "schema_version": 1,
+        "source_checkpoint": str(tmp_path / "source.pt"),
+        "checkpoints": [1, 2, 4, 8, 16, 24, 32],
+        "group_count": 9,
+        "views_per_group": 2,
+        "groups_per_shard": 8,
+        "rows_per_view": 2,
+        "seed": 0,
+        "row_count": 4,
+        "shard_count": 2,
+        "solved_count": 2,
+        "high_q_wrong_count": 2,
+        "source_counts": {"0": 2, "2": 2},
+        "replay_semantics": {
+            "0": "input=original; initial_feedback=original",
+            "1": "input=current_state; initial_feedback=current_state",
+            "2": "input=original; initial_feedback=current_state",
+        },
+        "shards": [
+            {"file": "shard-00000.npz", "rows": 2, "sha256": digest},
+            {"file": "shard-00001.npz", "rows": 2, "sha256": digest},
+        ],
+    }
+
+
 def test_harvest_resumes_only_onto_a_matching_shard(tmp_path: Path) -> None:
     out = _FixedShardHarvest(tmp_path, _shard(solved=True)).run()
     manifest = out / "manifest.json"
@@ -273,8 +396,151 @@ def test_harvest_resumes_only_onto_a_matching_shard(tmp_path: Path) -> None:
     _FixedShardHarvest(tmp_path, _shard(solved=True)).run()
     assert json_loads(manifest.read_text(), dict[str, object]) == first
     manifest.unlink()
-    with pytest.raises(ValueError, match="does not match the deterministic"):
-        _FixedShardHarvest(tmp_path, _shard(solved=False)).run()
+    fewer = _shard(solved=True)
+    del fewer["original"]
+    for other in (_shard(solved=False), fewer):
+        with pytest.raises(ValueError, match="does not match the deterministic"):
+            _FixedShardHarvest(tmp_path, other).run()
+
+
+def test_harvested_rows_keep_their_views_whatever_the_rollout_batch(
+    tmp_path: Path,
+) -> None:
+    config = _generator_config(tmp_path)
+    rows = _harvested_rows(config)
+    assert rows["candidate_index"].tolist() == [*range(7)] * 4
+    assert rows["source_kind"].tolist() == [0, 1, 1, 2, 2, 2, 2] * 4
+    assert rows["corruption_strength"].tolist() == [0, 0, 0, 1, 1, 3, 3] * 4
+    assert rows["base_group_id"].tolist() == [0] * 14 + [1] * 14
+    inputs = load_array(tmp_path / "data/train/all__inputs.npy", np.uint8)
+    assert np.array_equal(rows["original"], inputs[rows["flat_view_id"]])
+    assert rows["q_halt"].shape == (28, 2)
+    assert rows["checkpoints"].tolist() == [1, 2]
+
+    chunked = _harvested_rows(config.update(search_max_rows=3, run_dir="/chunked"))
+    assert chunked.keys() == rows.keys()
+    for name in rows.keys() - {"q_halt"}:
+        assert np.array_equal(chunked[name], rows[name]), name
+    np.testing.assert_allclose(chunked["q_halt"], rows["q_halt"], rtol=1e-5)
+
+
+def test_each_shard_numbers_its_groups_from_zero(tmp_path: Path) -> None:
+    config = _generator_config(tmp_path)
+    config.group_count, config.views_per_group = 9, 1
+    np.save(tmp_path / "data/train/all__group_indices.npy", np.arange(10))
+    with open_npz(config.make().run() / "shard-00001.npz") as shard:
+        assert shard["base_group_id"].tolist() == [0] * 7
+        assert shard["flat_view_id"].tolist() == [8] * 7
+
+
+def test_an_object_array_is_refused_before_the_shard_appears(tmp_path: Path) -> None:
+    path = tmp_path / "shard.npz"
+    with pytest.raises(ValueError, match="allow_pickle=False"):
+        write_npz(path, {"rows": np.array([None, None])})
+    assert not path.exists()
+
+
+def test_a_harvested_row_is_solved_when_its_candidate_is_the_solution(
+    tmp_path: Path,
+) -> None:
+    config = _generator_config(tmp_path)
+    rows = _harvested_rows(config)
+    path = tmp_path / "data/train/all__labels.npy"
+    labels = load_array(path, np.uint8)
+    labels[rows["flat_view_id"][0]] = rows["candidate"][0]
+    np.save(path, labels)
+    rescored = _harvested_rows(config.update(run_dir="/rescored"))
+    candidates = torch.from_numpy(rows["candidate"])
+    solutions = torch.from_numpy(labels[rows["flat_view_id"]])
+    solved = (candidates == solutions).all(dim=-1)
+    assert bool(solved[0])
+    assert torch.equal(torch.from_numpy(rescored["exact_solved"]), solved)
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float16])
+def test_harvest_rolls_out_under_its_autocast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype | None,
+) -> None:
+    monkeypatch.setattr(
+        harvest,
+        "learned_checkpoint_rollout_rows",
+        partial(_require_autocast, dtype),
+    )
+    config = _generator_config(tmp_path)
+    config.dtype_autocast = dtype
+    with pytest.raises(_RolloutReachedError):
+        config.make().run()
+
+
+@pytest.mark.parametrize("emulate", [True, False])
+def test_building_a_harvest_sets_inductors_cast_flag(
+    tmp_path: Path,
+    emulate: bool,
+) -> None:
+    config = _generator_config(tmp_path)
+    config.emulate_precision_casts = emulate
+    with inductor_config.patch(emulate_precision_casts=not emulate):
+        config.make()
+        assert inductor_config.emulate_precision_casts is emulate
+
+
+def test_a_harvest_freezes_its_generator_and_resolves_its_paths(tmp_path: Path) -> None:
+    config = _generator_config(tmp_path)
+    job = config.make()
+    assert not job.model.training
+    assert not any(p.requires_grad for p in job.model.parameters())
+    assert job.run_dir == tmp_path / "runs/harvest/harvest"
+    literal = tmp_path / "elsewhere.pt"
+    job.checkpoint_path.rename(literal)
+    config.harvest_source_checkpoint = literal
+    assert config.make().checkpoint_path == literal
+
+
+def _generator_config(tmp_path: Path) -> Harvest.Config:
+    """Return a two-group, two-view harvest over the stored tiny generator."""
+    stored = Harness(tmp_path, train=False)
+    write_dataset(stored.data)
+    return Harvest.Config(
+        harvest_source_checkpoint=stored.generator("gen_a", seed=0),
+        model=stored.model(),
+        base_dir=tmp_path,
+        working_dir="/data",
+        group_count=2,
+        max_act_steps=2,
+        checkpoints=(1, 2),
+        search_depth=1,
+        search_candidates=2,
+        search_cell_attempts=1,
+        search_budget=2,
+        random_corruption_strengths=(1, 3),
+        random_starts_per_strength=2,
+        dtype_autocast=None,
+        device="cpu",
+    )
+
+
+def _harvested_rows(config: Harvest.Config) -> dict[str, np.ndarray]:
+    """Run ``config`` and return its one shard's arrays."""
+    with open_npz(config.make().run() / "shard-00000.npz") as shard:
+        return {name: np.array(shard[name]) for name in shard.files}
+
+
+def _require_autocast(
+    dtype: torch.dtype | None,
+    *args: object,
+    **kwargs: object,
+) -> None:
+    del args, kwargs
+    assert torch.is_autocast_enabled("cpu") is (dtype is not None)
+    assert dtype is None or torch.get_autocast_dtype("cpu") is dtype
+    assert not torch.is_autocast_cache_enabled()
+    raise _RolloutReachedError
+
+
+class _RolloutReachedError(Exception):
+    """Raised by a stub rollout, so a test stops once the harvest reaches it."""
 
 
 def test_harvest_publishes_the_corpus_training_froze(tmp_path: Path) -> None:
@@ -363,9 +629,15 @@ def test_harvest_needs_a_source_checkpoint() -> None:
 def test_harvest_rejects_an_invalid_plan_before_loading() -> None:
     plans: tuple[tuple[dict[str, object], str], ...] = (
         ({"group_count": 0}, "group_count"),
+        ({"views_per_group": 0}, "group_count"),
+        ({"seed": -1}, "group_count"),
         ({"search_max_rows": 0}, "search_max_rows"),
         ({"checkpoints": ()}, "strictly increasing"),
-        ({"search_budget": 1}, "cannot exhaust"),
+        ({"checkpoints": (2, 1)}, "strictly increasing"),
+        ({"checkpoints": (0, 1)}, "strictly increasing"),
+        ({"checkpoints": (1, 33)}, "strictly increasing"),
+        ({"search_budget": 2 * (5 + 5**2) - 1}, "cannot exhaust 60"),
+        ({"random_corruption_strengths": ()}, "random-start"),
     )
     for overrides, message in plans:
         cfg = Harvest.Config()

@@ -1,0 +1,8 @@
+[{"det_gate_exact": 1, "gate_open": 0}, 2, "screen/"]
+[{"det_gate_exact": 2, "gate_open": 1}, 4, "screen/"]
+[{"exact": 2, "of": 2, "seconds": 1.0}, 4, "screen/"]
+[{"first_dev_perfect_step": 4}, 4, "trigger/"]
+[{"eval/n_correct": 1}, 4, "full/"]
+[{"exact": 2, "of": 2, "seconds": 1.0}, 6, "screen/"]
+[{"eval/n_correct": 2}, 6, "full/"]
+[{"first_dev_perfect_step": 4, "first_fullset_perfect_step": 6, "final_exact": 2}, 6, "summary/"]

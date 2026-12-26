@@ -5,10 +5,11 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 from typing import Final, override
+from unittest.mock import Mock
 
 import math
 
-from configgle import Fig
+from configgle import Fig, Makes
 from torch import Tensor, nn
 from torch.distributed._composable.replicate import replicate
 
@@ -19,7 +20,7 @@ import torch.distributed as dist
 from priml.baselines.speedrundit.experiments import exp_smoke
 from priml.baselines.speedrundit.model import ModelOutput
 from priml.baselines.speedrundit.model_test import tiny_model
-from priml.baselines.speedrundit.objective import LossTerms
+from priml.baselines.speedrundit.objective import LossTerms, SpeedrunObjective
 from priml.baselines.speedrundit.train_step import SpeedrunTrainStep
 from priml.model.ae.latent_norm import ScaleLatents
 from priml.optimizers.newton import Newton
@@ -215,6 +216,74 @@ def test_a_teacher_must_return_its_feature_maps() -> None:
         step.train_step(**_small_batch(step))
 
 
+def test_the_objective_is_the_one_the_step_declares() -> None:
+    config = _small_step_config()
+    config.projection_coeff = 0.7
+    config.cls_coeff = 0.2
+    config.cfm_coeff = 0.1
+    config.cfm_weighting = "linear"
+    config.time_shifting = False
+    config.shift_base = 8
+    assert config.make().objective == SpeedrunObjective(
+        projection_coeff=0.7,
+        cls_coeff=0.2,
+        cfm_coeff=0.1,
+        cfm_weighting="linear",
+        shift_time=False,
+        shift_base=8,
+    )
+
+
+def test_the_teacher_is_frozen_on_the_step_s_device() -> None:
+    config = _small_step_config()
+    config.teacher = _WeightedTeacher.Config()
+    config.parallelism = NoParallel.Config(device="meta")
+    teacher = config.make().teacher
+    assert isinstance(teacher, _WeightedTeacher)
+    assert teacher.weight.device.type == "meta"
+    assert not teacher.weight.requires_grad
+    assert not teacher.training
+
+
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16, torch.float16])
+def test_the_teacher_runs_under_the_step_s_autocast(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype | None,
+) -> None:
+    config = _small_step_config()
+    config.teacher = _WeightedTeacher.Config()
+    config.dtype_autocast = dtype
+    step = config.make()
+    terms = _squared_error(
+        {"target": torch.zeros(5)},
+        evaluate=False,
+        parameter=next(step.model.parameters()),
+    )
+    monkeypatch.setattr(step, "objective", Mock(return_value=terms))
+    step.train_loss(**_small_batch(step))
+    teacher = step.teacher
+    assert isinstance(teacher, _WeightedTeacher)
+    assert teacher.autocast == [dtype]
+
+
+class _WeightedTeacher(FakeTeacher):
+    """A teacher with a weight, recording the autocast dtype of each call."""
+
+    class Config(Makes["_WeightedTeacher"], FakeTeacher.Config):
+        """The same feature width."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.weight = nn.Parameter(torch.zeros(2))
+        self.autocast: list[torch.dtype | None] = []
+
+    @override
+    def forward(self, image: Tensor) -> tuple[Tensor, ...]:
+        enabled = torch.is_autocast_enabled("cpu")
+        self.autocast.append(torch.get_autocast_dtype("cpu") if enabled else None)
+        return super().forward(image)
+
+
 class _TensorTeacher(nn.Module):
     class Config(Fig["_TensorTeacher"]):
         """No parameters."""
@@ -234,6 +303,7 @@ def test_train_and_eval_losses_report_every_term_without_updating() -> None:
     before = [p.detach().clone() for p in step.model.parameters()]
     for result in (step.train_loss(**batch), step.eval_loss(**batch)):
         assert result["loss"].shape == (5,)
+        assert result["model"].shape == (5, 2, 4, 4)
         assert set(result.get("metrics", {})) == {
             "velocity_loss",
             "cls_loss",

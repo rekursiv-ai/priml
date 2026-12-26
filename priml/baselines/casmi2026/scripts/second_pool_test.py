@@ -114,7 +114,7 @@ def test_fingerprints_pack_selected_bits_and_mark_failed_rows_invalid(
 ) -> None:
     source = _smiles_file(tmp_path, column, ["A", None, "bad", "B", "A", "boom"])
     bits = _bits_file(tmp_path, _SELECTED)
-    output = tmp_path / "out"
+    output = tmp_path / "nested" / "out"
     prepare_second_fingerprints(
         source,
         bits=bits,
@@ -254,7 +254,7 @@ def test_pool_merges_sources_skips_known_and_invalid_and_sorts_by_mass(
     tmp_path: Path,
 ) -> None:
     staged = _stage(tmp_path)
-    output = tmp_path / "out"
+    output = tmp_path / "nested" / "out"
     _assemble(staged, output)
     np.testing.assert_array_equal(
         cast("NDArray[np.float64]", np.load(output / "pool_mass.npy")),
@@ -348,6 +348,15 @@ def test_pool_refuses_to_overwrite_an_input(tmp_path: Path) -> None:
     staged = _stage(tmp_path)
     with pytest.raises(ValueError, match="aliases protected input artifact"):
         _assemble(staged, staged.training)
+    bits = _bits_file(tmp_path, _SELECTED)
+    for output in (staged.training, bits):
+        with pytest.raises(ValueError, match="aliases protected input artifact"):
+            prepare_second_fingerprints(
+                staged.training,
+                bits=bits,
+                output=output,
+                version=IDENTITY_RDKIT,
+            )
 
 
 if __name__ == "__main__":

@@ -111,8 +111,8 @@ def test_the_loss_masks_its_steps_on_its_logits_device() -> None:
 def test_ingest_archives_the_legal_restored_branches_to_their_first_terminal() -> None:
     """Rows 0-3 are read; row 4 is not, though restored.
 
-    Row 0 ends at its terminal on step 2, and an illegal action after it does
-    not count. Row 1's terminal on step 0 belongs to the episode before the
+    Row 0 ends at its terminal on step 2, and an illegal action from there on
+    does not count. Row 1's terminal on step 0 belongs to the episode before the
     branch, so the branch runs the horizon. Row 2 was not restored, and row 3
     took an illegal action.
     """
@@ -122,7 +122,7 @@ def test_ingest_archives_the_legal_restored_branches_to_their_first_terminal() -
             epoch=1,
             starts=(0, 1, 3, 4),
             terminals=((0, 2), (1, 0)),
-            illegal=((0, 3), (3, 1)),
+            illegal=((0, 2), (0, 3), (3, 1)),
         ),
     )
     state = imitation.state_dict()
@@ -148,6 +148,49 @@ def test_the_archive_keeps_the_newest_branches_in_completion_order() -> None:
     assert _replayed(imitation, policy, times=3) == [10, 12, 10]
     imitation.ingest(_rollout(epoch=2, starts=(1,), terminals=((1, 3),)))
     assert _replayed(imitation, policy, times=2) == [21, 12]
+
+
+def test_a_part_filled_archive_replays_what_it_holds_round_robin() -> None:
+    imitation = _imitation(rows=3, capacity=3)
+    policy = _RecordingPolicy()
+    imitation.ingest(_rollout(epoch=1, starts=(1,)))
+    assert _replayed(imitation, policy, times=2) == [11, 11]
+    assert int(imitation.state_dict()["cursor"]) == 2
+    imitation.ingest(_rollout(epoch=2, starts=(0,)))
+    assert _replayed(imitation, policy, times=2) == [11, 20]
+
+
+def test_the_archive_lives_where_its_rollouts_do() -> None:
+    meta = torch.device("meta")
+    with meta:
+        rollout = _rollout(epoch=1, starts=(0, 1))
+    imitation = _imitation(rows=3, capacity=2)
+    imitation.ingest(rollout)
+    loss, _ = imitation.loss(_RecordingPolicy().to(meta))
+    assert loss.device == meta
+    assert {value.device for value in imitation.state_dict().values()} == {meta}
+
+
+def test_a_loaded_archive_leaves_the_state_it_came_from_alone() -> None:
+    imitation = _imitation(rows=3, capacity=2)
+    imitation.ingest(_rollout(epoch=1, starts=(0, 1)))
+    saved = imitation.state_dict()
+    before = {name: value.clone() for name, value in saved.items()}
+    restored = _imitation(rows=3, capacity=2)
+    restored.load_state_dict(saved)
+    restored.ingest(_rollout(epoch=2, starts=(0, 1)))
+    assert all(torch.equal(saved[name], value) for name, value in before.items())
+
+
+def test_an_archive_loads_onto_the_steps_device() -> None:
+    imitation = _imitation(rows=3, capacity=2)
+    imitation.ingest(_rollout(epoch=1, starts=(0, 1)))
+    config = tiny_train_step()
+    config.parallelism = NoParallel.Config(device="meta")
+    restored = _imitation(rows=3, capacity=2)
+    restored.prepare(config)
+    restored.load_state_dict(imitation.state_dict())
+    assert {v.device.type for v in restored.state_dict().values()} == {"meta"}
 
 
 def test_the_cursor_waits_while_the_archive_is_empty_and_replays_the_carry() -> None:
@@ -278,8 +321,8 @@ def test_a_feature_policy_relearns_a_branch_on_the_features_its_actor_read() -> 
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        ("rows", 0, "rows"),
-        ("capacity", -1, "capacity"),
+        ("rows", 0, r"^rows must be positive"),
+        ("capacity", -1, r"^capacity must be positive"),
         ("coefficient", 0.0, "coefficient"),
         ("coefficient", math.nan, "coefficient"),
         ("coefficient", math.inf, "coefficient"),
@@ -294,6 +337,14 @@ def test_a_bad_geometry_or_weight_is_refused(
     setattr(config, field, value)
     with pytest.raises(ValueError, match=match):
         config.make()
+
+
+def test_one_row_and_a_capacity_of_one_are_enough() -> None:
+    imitation = _imitation(rows=1, capacity=1)
+    policy = _RecordingPolicy()
+    for epoch in (1, 2):
+        imitation.ingest(_rollout(epoch=epoch, starts=(0, 1)))
+        assert _replayed(imitation, policy, times=1) == [10 * epoch]
 
 
 def test_rows_past_the_environments_are_refused_before_anything_is_built() -> None:

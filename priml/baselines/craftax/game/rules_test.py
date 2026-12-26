@@ -17,18 +17,31 @@ from priml.baselines.craftax.game.rules import (
     _DAYLIGHT_ARRAY,
     DAYLIGHT_TIMESTEPS,
     _daylight_table_signature,
+    block_table,
     daylight_numba,
     refresh_spawn_cell_numba,
     set_block_numba,
     tick_numba,
 )
-from priml.baselines.craftax.game.state import Action, BlockType, env_state, new_states
+from priml.baselines.craftax.game.state import (
+    NUM_BLOCK_TYPES,
+    Action,
+    BlockType,
+    env_state,
+    new_states,
+)
 from priml.baselines.craftax.game.testing import ir_builder
 from priml.baselines.craftax.scripts import mint_goldens
 
 
 if TYPE_CHECKING:
     import numba.core.types as nbtypes
+
+
+def test_a_block_table_is_set_at_its_blocks_alone() -> None:
+    table = np.asarray(block_table(BlockType.WATER, BlockType.STONE))
+    assert (table.dtype, table.shape) == (np.bool_, (NUM_BLOCK_TYPES,))
+    assert np.flatnonzero(table).tolist() == sorted((BlockType.WATER, BlockType.STONE))
 
 
 def test_set_block_keeps_every_spawn_bitset_in_step_with_the_map() -> None:
@@ -117,7 +130,7 @@ def test_the_daylight_table_lowers_to_a_constant_of_every_timestep(
     assert signature == _DAYLIGHT_ARRAY()
     builder, args = ir_builder()
     constants: list[np.ndarray] = []
-    context = _RecordingConstants(constants)
+    context = _RecordingConstants(constants, builder=builder)
     assert emit(context, builder, signature, args) is context.emitted
     (table,) = constants
     assert table.dtype == np.float32
@@ -127,8 +140,9 @@ def test_the_daylight_table_lowers_to_a_constant_of_every_timestep(
 class _RecordingConstants:
     """A lowering context that keeps each constant array it is asked to emit."""
 
-    def __init__(self, constants: list[np.ndarray]) -> None:
+    def __init__(self, constants: list[np.ndarray], *, builder: ir.IRBuilder) -> None:
         self.constants = constants
+        self.builder = builder
         self.emitted = ir.Constant(ir.IntType(8), 0)
 
     def make_constant_array(
@@ -138,7 +152,7 @@ class _RecordingConstants:
         ary: np.ndarray,
     ) -> ir.Value:
         """Keep ``ary`` and stand in for the global holding it."""
-        del builder
+        assert builder is self.builder
         assert typ is _DAYLIGHT_ARRAY
         self.constants.append(ary)
         return self.emitted

@@ -14,6 +14,7 @@ import inspect
 import pytest
 import torch
 
+from priml.baselines.mlsbench.dl.vision import experiments as vision_experiments
 from priml.baselines.mlsbench.dl.vision.experiments_test import (
     changed_fields,
     write_dataset,
@@ -21,6 +22,7 @@ from priml.baselines.mlsbench.dl.vision.experiments_test import (
 from priml.baselines.mlsbench.dl.vision.metrics import BestAccuracy
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.opt.gradient_compression import experiments
+from priml.baselines.mlsbench.opt.gradient_compression.compressors import qsgd, top_k
 from priml.baselines.mlsbench.opt.gradient_compression.experiments import (
     exp000,
     exp001,
@@ -118,6 +120,23 @@ def test_a_baseline_changes_only_the_compressor(
     assert changed_fields(exp000(), factory()) == {"experiment_name", *changed}
 
 
+def test_exp001_keeps_one_percent_of_the_entries() -> None:
+    grad = torch.arange(200.0).reshape(8, 25)
+    feedback = exp001().step.compressor.make()
+    assert torch.equal(feedback(grad, name="w"), top_k(grad, name="w", ratio=0.01))
+
+
+def test_exp002_quantizes_to_256_levels_after_clipping_to_one() -> None:
+    grad = torch.arange(6.0).reshape(2, 3)
+    quantize = exp002().step.compressor.make()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        quantized = quantize(grad, name="w")
+        torch.manual_seed(0)
+        expected = qsgd(grad, name="w", levels=256, clip_norm=1.0)
+    assert torch.equal(quantized, expected)
+
+
 def test_exp004_changes_only_the_network_data_and_rate() -> None:
     changed = changed_fields(exp000(), exp004())
     assert {f for f in changed if not f.startswith("step.model")} == {
@@ -127,9 +146,20 @@ def test_exp004_changes_only_the_network_data_and_rate() -> None:
         *(f"dataset.{name}[{i}]" for name in ("mean", "std") for i in range(3)),
     }
     assert "step.model" in changed
+    cfg = exp004()
+    assert isinstance(cfg.step.model, VGG.Config)
+    assert (cfg.step.model.channels_in, cfg.step.model.channels_out) == (3, 100)
+    sgd = cfg.step.optimizer.make()(torch.nn.Linear(2, 3).parameters())
+    assert sgd.param_groups[0]["lr"] == 0.05
+    cifar100 = vision_experiments.exp000().dataset
+    assert cfg.dataset.working_dir == cifar100.working_dir
+    assert (cfg.dataset.mean, cfg.dataset.std) == (cifar100.mean, cifar100.std)
 
 
 def test_exp005_changes_only_the_depth() -> None:
+    model = exp005().step.model
+    assert isinstance(model, ResNet.Config)
+    assert model.blocks_per_stage == (9, 9, 9)
     assert changed_fields(exp000(), exp005()) == {
         "experiment_name",
         *(f"step.model.blocks_per_stage[{i}]" for i in range(3)),

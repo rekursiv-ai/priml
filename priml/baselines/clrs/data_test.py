@@ -59,6 +59,11 @@ def test_a_validation_pass_reads_at_least_the_split_in_whole_batches() -> None:
     assert sizes == [5] * 13
 
 
+def test_an_unknown_split_is_refused() -> None:
+    with pytest.raises(ValueError, match="not 'Test'"):
+        next(_data().eval_dataloader("Test"))
+
+
 def test_generators_differ_by_seed_and_repeat_by_seed() -> None:
     first, again, other = _data(), _data(), _data(seed=0)
     a, b, c = (d.next_train().features.inputs for d in (first, again, other))

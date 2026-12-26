@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, override
+from unittest.mock import Mock
 
 import argparse
 import math
@@ -24,7 +25,11 @@ from priml.baselines.speedrundit.latent_codec import (
     ScaleGroups,
 )
 from priml.baselines.speedrundit.scripts import benchmark_codec, prepare_data
-from priml.baselines.speedrundit.scripts.prepare_data_test import _imagenet, _source
+from priml.baselines.speedrundit.scripts.prepare_data_test import (
+    _imagenet,
+    _RecordingAutoencoder,
+    _source,
+)
 from priml.model.ae.latent_norm import ScaleLatents
 
 
@@ -44,6 +49,40 @@ def test_identical_latents_score_zero_error() -> None:
     assert metrics["nmse"] == 0.0
     assert metrics["snr_db"] == math.inf
     assert metrics["max_abs_error"] == 0.0
+
+
+def test_constant_channels_score_their_closed_form() -> None:
+    signal = torch.tensor([1.0, 3.0, -4.0], dtype=torch.float64)
+    offset = torch.tensor([0.1, -0.1, 0.25], dtype=torch.float64)
+    latents = signal[:, None, None].expand(2, 3, 4, 5)
+    metrics = benchmark_codec.latent_metrics(
+        latents,
+        decoded=latents + offset[:, None, None],
+        normalizer=ScaleLatents.Config().make(),
+    )
+    nmse = (0.1**2 + 0.1**2 + 0.25**2) / (1 + 9 + 16)
+    worst, middle = 10 * math.log10(1 / 0.1**2), 10 * math.log10(16 / 0.25**2)
+    assert metrics == pytest.approx(
+        {
+            "nmse": nmse,
+            "snr_db": -10 * math.log10(nmse),
+            "channel_snr_db_min": worst,
+            "channel_snr_db_p1": worst + 0.01 * (3 - 1) * (middle - worst),
+            "channel_snr_db_median": middle,
+            "tail_rmse": 0.25,
+            "max_abs_error": 0.25,
+        },
+    )
+
+
+def test_latents_without_a_tail_have_no_tail_error() -> None:
+    latents = torch.full((2, 3, 4, 5), 2.0)
+    metrics = benchmark_codec.latent_metrics(
+        latents,
+        decoded=latents + 0.5,
+        normalizer=ScaleLatents.Config().make(),
+    )
+    assert metrics["tail_rmse"] == 0.0
 
 
 def test_error_is_measured_after_normalization() -> None:
@@ -82,7 +121,7 @@ def test_evaluate_fits_on_one_sample_and_scores_on_the_other() -> None:
     )
     assert report["float16"]["bits_per_scalar"] == 16
     assert report["lloyd"]["bits_per_scalar"] == 8
-    assert "index_entropy_bits" in report["lloyd"]
+    assert 0 < report["lloyd"]["index_entropy_bits"] <= 8
     assert report["float16"]["snr_db"] > report["lloyd"]["snr_db"]
 
 
@@ -198,6 +237,83 @@ class _FakeLpips(nn.Module):
         return (right - left).abs().mean(dim=(1, 2, 3), keepdim=True)
 
 
+@pytest.mark.parametrize("stage", ["encode", "decode"])
+def test_run_autoencodes_on_the_named_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    autoencoder = _RecordingAutoencoder()
+    _run_on_meta(
+        tmp_path,
+        monkeypatch=monkeypatch,
+        autoencoder=autoencoder,
+        network=_RecordingLpips(),
+    )
+    assert autoencoder.devices[stage] == {"meta"}
+
+
+def test_run_scores_lpips_on_the_named_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network = _RecordingLpips()
+    _run_on_meta(
+        tmp_path,
+        monkeypatch=monkeypatch,
+        autoencoder=_RecordingAutoencoder(),
+        network=network,
+    )
+    assert network.devices == {"meta"}
+
+
+def _run_on_meta(
+    root: Path,
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    autoencoder: _RecordingAutoencoder,
+    network: _RecordingLpips,
+) -> None:
+    """Benchmark one lossless codec's images on ``meta`` with the given networks."""
+    config = _source(root)
+    lossless = {"float32": FloatCodec.Config()}
+    monkeypatch.setattr(
+        type(config.autoencoder),
+        "make",
+        Mock(return_value=autoencoder),
+    )
+    monkeypatch.setattr(benchmark_codec, "dataset_config", partial(_config, config))
+    monkeypatch.setattr(benchmark_codec, "candidates", Mock(return_value=lossless))
+    monkeypatch.setattr(
+        benchmark_codec,
+        "lpips",
+        SimpleNamespace(LPIPS=Mock(return_value=network)),
+    )
+    benchmark_codec.run(
+        "test",
+        imagenet=_imagenet(root, count=2),
+        num_fit_images=1,
+        num_eval_images=1,
+        device="meta",
+        batch_size=2,
+        decode_images=True,
+    )
+
+
+class _RecordingLpips(nn.Module):
+    """Returns a host score per image, recording where it ran."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(2))
+        self.devices: set[str] = set()
+
+    @override
+    def forward(self, left: Tensor, right: Tensor) -> Tensor:
+        self.devices |= {x.device.type for x in (self.weight, left, right)}
+        return torch.zeros(left.shape[0])
+
+
 def test_main_writes_the_report_where_output_names(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -268,7 +384,13 @@ def test_unequal_fit_and_eval_requests_get_the_requested_counts(
         batch_size=2,
         decode_images=False,
     )
-    assert (report["fit_images"], report["eval_images"]) == (6, 2)
+    assert report == {
+        "experiment": "test",
+        "fit_images": 6,
+        "eval_images": 2,
+        "codecs": {},
+        "fit_stability_nmse": {},
+    }
 
 
 def _config(config: object, experiment: str) -> object:
@@ -300,6 +422,143 @@ def test_the_fit_and_eval_split_ignores_source_order(
         decode_images=False,
     )
     assert sorted(encoded[1]) != [f"{index:08d}" for index in range(4, 8)]
+
+
+def test_every_run_scores_the_same_split(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoded: list[list[str]] = []
+    monkeypatch.setattr(
+        benchmark_codec,
+        "dataset_config",
+        partial(_config, _source(tmp_path)),
+    )
+    monkeypatch.setattr(benchmark_codec, "candidates", dict)
+    monkeypatch.setattr(
+        benchmark_codec,
+        "encode_records",
+        partial(_record_stems, encoded=encoded),
+    )
+    raw = _imagenet(tmp_path, count=8)
+    for _ in range(2):
+        benchmark_codec.run(
+            "test",
+            imagenet=raw,
+            num_fit_images=4,
+            num_eval_images=4,
+            device="cpu",
+            batch_size=2,
+            decode_images=False,
+        )
+    assert encoded[:2] == encoded[2:]
+
+
+def test_codecs_learn_from_one_sample_and_are_scored_on_the_other(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fit, held_out = _latents(3, seed=0), _latents(2, seed=1)
+    evaluate = Mock(return_value={})
+    monkeypatch.setattr(
+        benchmark_codec,
+        "dataset_config",
+        partial(_config, _source(tmp_path)),
+    )
+    monkeypatch.setattr(
+        benchmark_codec,
+        "encode_records",
+        Mock(side_effect=[fit, held_out]),
+    )
+    monkeypatch.setattr(benchmark_codec, "evaluate", evaluate)
+    benchmark_codec.run(
+        "test",
+        imagenet=_imagenet(tmp_path, count=5),
+        num_fit_images=3,
+        num_eval_images=2,
+        device="cpu",
+        batch_size=2,
+        decode_images=False,
+    )
+    assert evaluate.call_args.kwargs["fit_sample"] is fit
+    assert evaluate.call_args.kwargs["eval_sample"] is held_out
+
+
+def test_the_fitting_curve_tries_every_size_the_sample_supplies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fit, held_out = _latents(256, seed=0), _latents(2, seed=1)
+    record = prepare_data.Record(source=str(tmp_path / "a"), label=0, stem="00000000")
+    config = _source(tmp_path)
+    monkeypatch.setattr(benchmark_codec, "dataset_config", {"test": config}.__getitem__)
+    monkeypatch.setattr(benchmark_codec, "candidates", dict)
+    monkeypatch.setattr(benchmark_codec, "records", Mock(return_value=[record] * 258))
+    monkeypatch.setattr(
+        benchmark_codec,
+        "encode_records",
+        Mock(side_effect=[fit, held_out]),
+    )
+    report = benchmark_codec.run(
+        "test",
+        imagenet=tmp_path,
+        num_fit_images=256,
+        num_eval_images=2,
+        device="cpu",
+        batch_size=2,
+        decode_images=False,
+    )
+    assert report["fit_stability_nmse"] == benchmark_codec.fit_stability(
+        fit,
+        eval_sample=held_out,
+        normalizer=ScaleLatents.Config().make(),
+        sizes=[256],
+    )
+
+
+@pytest.mark.parametrize("sample", [True, False])
+def test_run_encodes_draws_or_modes_as_the_corpus_does(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sample: bool,
+) -> None:
+    encode = Mock(return_value=_latents(2, seed=0))
+    config = _source(tmp_path, sample=sample)
+    monkeypatch.setattr(benchmark_codec, "dataset_config", {"test": config}.__getitem__)
+    monkeypatch.setattr(benchmark_codec, "candidates", dict)
+    monkeypatch.setattr(benchmark_codec, "encode_records", encode)
+    benchmark_codec.run(
+        "test",
+        imagenet=_imagenet(tmp_path, count=4),
+        num_fit_images=2,
+        num_eval_images=2,
+        device="cpu",
+        batch_size=2,
+        decode_images=False,
+    )
+    assert encode.call_args.kwargs["sample"] is sample
+
+
+def test_a_named_directory_receives_the_crops_instead_of_the_corpus(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _source(tmp_path)
+    monkeypatch.setattr(benchmark_codec, "dataset_config", partial(_config, config))
+    monkeypatch.setattr(benchmark_codec, "candidates", dict)
+    benchmark_codec.run(
+        "test",
+        imagenet=_imagenet(tmp_path, count=2),
+        num_fit_images=1,
+        num_eval_images=1,
+        device="cpu",
+        batch_size=2,
+        decode_images=False,
+        directory=tmp_path / "elsewhere",
+    )
+    assert len(list((tmp_path / "elsewhere/images").rglob("*.png"))) == 2
+    assert not Path(config.working_dir).exists()
 
 
 def _record_stems(
@@ -398,17 +657,39 @@ def test_preparation_refuses_crops_from_another_benchmarks_source(
         prepare_data.prepare(config, imagenet=second, device="cpu")
 
 
+def test_preparation_accepts_a_benchmark_s_crops_of_its_own_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = _imagenet(tmp_path, count=2)
+    config = _source(tmp_path)
+    monkeypatch.setattr(benchmark_codec, "dataset_config", partial(_config, config))
+    monkeypatch.setattr(benchmark_codec, "candidates", dict)
+    benchmark_codec.run(
+        "test",
+        imagenet=raw,
+        num_fit_images=1,
+        num_eval_images=1,
+        device="cpu",
+        batch_size=2,
+        decode_images=False,
+    )
+    assert prepare_data.prepare(config, imagenet=raw, device="cpu") == 2
+
+
+@pytest.mark.parametrize("inside", ["raw/train", "corpus"])
 def test_output_inside_an_input_is_refused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    inside: str,
 ) -> None:
     raw = _imagenet(tmp_path, count=2)
     monkeypatch.setattr(
         benchmark_codec,
         "dataset_config",
-        partial(_config, _source(tmp_path)),
+        {"exp003": _source(tmp_path)}.__getitem__,
     )
-    target = raw / "train" / "report.json"
+    target = tmp_path / inside / "report.json"
     monkeypatch.setattr(
         "sys.argv",
         ["benchmark_codec", "--source", str(raw), "--output", str(target)],

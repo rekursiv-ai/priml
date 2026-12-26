@@ -93,6 +93,34 @@ def test_sigmoid_rescales_scores_whose_magnitude_reaches_the_threshold() -> None
     assert (rescaled.a_, rescaled.b_) == (unscaled.a_ / scale, unscaled.b_)
 
 
+def test_sigmoid_fits_scores_below_the_threshold_as_given() -> None:
+    scores = np.array([-0.5, 0.25, -0.125, 0.5])
+    targets = np.array([0, 1, 0, 1], dtype=np.int64)
+    config = SigmoidCalibration.Config()
+    config.optimizer.max_iter = 1
+    given = config.make().fit(scores, targets=targets)
+    config.max_magnitude = 0.5
+    rescaled = config.make().fit(scores, targets=targets)
+    assert given.a_ != rescaled.a_
+
+
+def test_sigmoid_reaches_the_mean_smoothed_target_of_each_distinct_score() -> None:
+    model = (
+        SigmoidCalibration.Config()
+        .make()
+        .fit(
+            np.array([-1.0, -1.0, -1.0, -1.0, 2.0, 2.0, 2.0]),
+            targets=np.array([0, 0, 0, 1, 1, 1, 0], dtype=np.int64),
+        )
+    )
+    negative, positive = 1 / (4 + 2), (3 + 1) / (3 + 2)
+    np.testing.assert_allclose(
+        model.predict(np.array([-1.0, 2.0])),
+        [(3 * negative + positive) / 4, (2 * positive + negative) / 3],
+        rtol=1e-6,
+    )
+
+
 def test_sigmoid_fits_a_strided_score_column_like_its_copy() -> None:
     scores = np.stack([np.sin(np.arange(7) / 3), np.cos(np.arange(7) / 5)], axis=1)
     targets = np.array([0, 1, 0, 0, 1, 0, 1], dtype=np.int64)

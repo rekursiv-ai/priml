@@ -436,6 +436,8 @@ def _delta_layer(
         _delta_layer(conv_state=torch.zeros(2, 3)),
         _delta_layer(recurrent_state=torch.zeros(2, 5, 6)),
         _delta_layer(conv_state=torch.zeros(2, 3, 4, device="meta")),
+        _delta_layer(conv_state=torch.zeros(2, 3, 4).to_sparse()),
+        _delta_layer(recurrent_state=torch.zeros(2, 5, 6, 7).to_sparse()),
     ],
     ids=[
         "recurrent-dtype",
@@ -444,6 +446,8 @@ def _delta_layer(
         "conv-rank",
         "recurrent-rank",
         "device",
+        "conv-sparse",
+        "recurrent-sparse",
     ],
 )
 def test_delta_restore_and_save_reject_incompatible_tensors(

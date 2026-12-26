@@ -33,6 +33,7 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden_part, mismatches
 
 
@@ -119,28 +120,67 @@ def test_checkpoint_builds_a_frozen_priml_qwen(
         assert isinstance(block, TransformerBlock)
         assert type(block.attn) is Attention
         assert block.attn.rotate == rotate_activation_dtype
+        assert block.attn.split_qkv_projection
+        assert isinstance(block.ffn, SwiGLU)
+        assert block.ffn.split_gate_projection
+    norms = [m for m in model.modules() if isinstance(m, RMSNorm)]
+    assert len(norms) == 1 + 4 * 4
+    assert {norm.dtype_autocast for norm in norms} == {torch.float32}
+
+
+def test_saved_states_come_back_in_the_requested_order(
+    tiny_checkpoint: FrozenQwen.Config,
+) -> None:
+    model = tiny_checkpoint.make()._load_model(torch.float32)
+    ids = torch.arange(6).reshape(2, 3)
+    mask = torch.ones(2, 3, dtype=torch.long)
+    with torch.inference_mode():
+        second, embedded = selected_hidden_states(
+            model,
+            input_ids=ids,
+            attention_mask=mask,
+            layers=[2, 0],
+        )
+        (alone,) = selected_hidden_states(
+            model,
+            input_ids=ids,
+            attention_mask=mask,
+            layers=[2],
+        )
+        assert model.proj_in is not None
+        assert torch.equal(embedded, model.proj_in(ids))
+    assert torch.equal(second, alone)
+
+
+def test_pooling_happens_where_the_hidden_states_live() -> None:
+    mask = torch.ones(2, 3, dtype=torch.long)
+    with fake_accelerator("mean_pool") as device:
+        hidden = torch.zeros(2, 3, 4, device=device)
+        assert mean_pool(hidden, attention_mask=mask).device.type == "cuda"
 
 
 def test_checkpoint_recipe_edits_follow_the_encoder_slots(
     tiny_checkpoint: FrozenQwen.Config,
 ) -> None:
-    tiny_checkpoint.norm = RMSNorm.Config()
+    tiny_checkpoint.norm_dtype_autocast = None
     tiny_checkpoint.rotate = RoPE.rotate
     tiny_checkpoint.split_qkv_projection = False
     tiny_checkpoint.split_gate_projection = False
     model = tiny_checkpoint.make()._load_model(torch.float32)
     assert isinstance(model.proj_out, Sequential)
-    assert type(model.proj_out[0]) is RMSNorm
+    norms: list[object] = [model.proj_out[0]]
     for block in model.blocks:
         assert isinstance(block, TransformerBlock)
         assert isinstance(block.attn, Attention)
         assert isinstance(block.ffn, SwiGLU)
-        assert type(block.norm1) is RMSNorm
-        assert type(block.norm2) is RMSNorm
-        assert type(block.attn.norm_q) is RMSNorm
+        norms += [block.norm1, block.norm2, block.attn.norm_q, block.attn.norm_k]
         assert block.attn.rotate == RoPE.rotate
         assert not block.attn.split_qkv_projection
         assert not block.ffn.split_gate_projection
+    assert len(norms) == 1 + 4 * 4
+    for norm in norms:
+        assert isinstance(norm, RMSNorm)
+        assert norm.dtype_autocast is None
 
 
 def test_hidden_states_require_the_token_embedding(

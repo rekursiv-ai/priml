@@ -6,6 +6,9 @@ gradient, and at its degenerate setting to the cross-entropy it extends.
 
 from __future__ import annotations
 
+from functools import partial
+from typing import TYPE_CHECKING
+
 from torch import Tensor
 from torch.nn import functional
 
@@ -19,6 +22,10 @@ from priml.baselines.mlsbench.tl.poison_robust_learning.losses import (
     generalized_ce,
     symmetric_ce,
 )
+
+
+if TYPE_CHECKING:
+    from priml.loss.custom_types import LossOutput
 
 
 def probabilities() -> tuple[Tensor, Tensor]:
@@ -118,6 +125,33 @@ def test_bootstrap_backpropagates_through_the_log_probabilities_only() -> None:
     target = 0.8 * functional.one_hot(label, 4) + 0.2 * probs
     assert leaf.grad is not None
     assert torch.allclose(leaf.grad, (probs - target) / 3, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [
+        partial(generalized_ce, q=0.7, min_probability=1e-8),
+        partial(
+            symmetric_ce,
+            alpha=1.0,
+            beta=0.5,
+            min_probability=1e-8,
+            min_target=1e-4,
+        ),
+        partial(bootstrap, beta=0.8),
+    ],
+    ids=["generalized_ce", "symmetric_ce", "bootstrap"],
+)
+def test_a_batch_scores_the_mean_of_its_examples_whichever_classes_it_holds(
+    loss: partial[LossOutput],
+) -> None:
+    scores, label = logits()
+    alone = [
+        loss(scores[i : i + 1], label=label[i : i + 1], context=CONTEXT)["loss"]
+        for i in range(len(label))
+    ]
+    batch = loss(scores, label=label, context=CONTEXT)["loss"]
+    torch.testing.assert_close(batch, torch.stack(alone).mean())
 
 
 def test_bootstrap_with_beta_one_is_cross_entropy() -> None:

@@ -21,6 +21,7 @@ from priml.baselines.rsna_knee.data import FINDINGS
 from priml.baselines.rsna_knee.imaging import (
     EXTENT_COLUMNS,
     MODEL_COLUMNS,
+    REGION_VIEWS,
     Acquisition,
     AnatomicalSeries,
     AnatomySampler,
@@ -37,6 +38,7 @@ from priml.baselines.rsna_knee.imaging import (
     RaptorSeries,
     RaptorWindows,
     RenderedStudy,
+    SeriesOrder,
     SideCheck,
     SideNote,
     SliceBlock,
@@ -394,6 +396,127 @@ def test_projections_scale_by_each_series_extent_and_check_both_bounds() -> None
     }
 
 
+def test_tissue_masses_at_exactly_their_minimums_propose_both_anchors() -> None:
+    series = _tissue_series(
+        shape=(25, 10),
+        joint=(slice(None), slice(5, 10)),
+        patella=(slice(12), slice(5)),
+    )
+    result = AnchorConsensus.Config().make()([series])
+    assert result.method == "skm_tea_joint"
+    assert result.joint is not None
+    assert result.patella is not None
+    assert np.array_equal(result.joint, [10.5, 7.0, -12.0])
+    assert np.array_equal(result.patella, [10.5, 2.0, -5.5])
+
+
+def _tissue_series(
+    *,
+    shape: tuple[int, int],
+    joint: tuple[slice, slice],
+    patella: tuple[slice, slice] | None = None,
+    slices: int = 2,
+) -> AnatomicalSeries:
+    """Return slices whose cartilage and patella fill the given pixel blocks."""
+    series = _synthetic_series(shape=shape)
+    series.probabilities = series.probabilities[:slices]
+    for _, probability in series.probabilities:
+        probability.fill(0)
+        probability[1][joint] = 0.75
+        if patella is not None:
+            probability[0][patella] = 0.75
+    return series
+
+
+def test_patella_slices_under_their_minimum_never_add_up_to_an_anchor() -> None:
+    series = _tissue_series(
+        shape=(25, 10),
+        joint=(slice(None), slice(5, 10)),
+        patella=(slice(10), slice(5)),
+        slices=7,
+    )
+    result = AnchorConsensus.Config().make()([series])
+    assert result.method == "skm_tea_joint"
+    assert result.patella is None
+
+
+@pytest.mark.parametrize(("margin", "kept"), [(10.0, False), (10.5, True)])
+def test_a_patella_must_lie_above_its_margin_below_the_joint(
+    margin: float,
+    kept: bool,
+) -> None:
+    series = _tissue_series(
+        shape=(25, 10),
+        joint=(slice(None), slice(5, 10)),
+        patella=(slice(20, 25), slice(5)),
+    )
+    config = AnchorConsensus.Config(patella_margin_mm=margin)
+    config.tissue_min_pixels = config.patella_slice_min_pixels = 25
+    config.patella_mass_min = 50
+    assert (config.make()([series]).patella is not None) is kept
+
+
+@pytest.mark.parametrize(
+    ("joint", "fraction"),
+    [
+        ((slice(9), slice(None)), (0.25, 0.5)),
+        ((slice(8, 17), slice(None)), (0.75, 0.5)),
+        ((slice(None), slice(11)), (0.5, 0.25)),
+        ((slice(None), slice(10, 21)), (0.5, 0.75)),
+    ],
+)
+def test_a_joint_exactly_on_the_plausible_field_edge_is_kept(
+    joint: tuple[slice, slice],
+    fraction: tuple[float, float],
+) -> None:
+    series = _tissue_series(shape=(17, 21), joint=joint)
+    config = AnchorConsensus.Config(field_min=0.25, field_max=0.75)
+    result = config.make()([series])
+    assert (result.method, result.reasons) == ("skm_tea_joint", [])
+    assert result.series["synthetic"].joint == fraction
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_a_joint_on_the_last_line_of_a_two_line_image_is_implausible(
+    transposed: bool,
+) -> None:
+    last = (slice(None), slice(1, 2))
+    series = _tissue_series(
+        shape=(2, 128) if transposed else (128, 2),
+        joint=(last[1], last[0]) if transposed else last,
+    )
+    result = AnchorConsensus.Config().make()([series])
+    assert result.method == "slab_prior"
+    assert result.reasons[0].startswith("implausible(")
+
+
+def test_the_slab_prior_takes_depth_from_the_two_upright_planes() -> None:
+    stacks: list[AnatomicalSeries] = []
+    for plane, offset in (
+        ("Sagittal", (0.0, 0.0, 0.0)),
+        ("Coronal", (5.0, 7.0, 10.0)),
+        ("Axial", (50.0, 60.0, 100.0)),
+    ):
+        series = _synthetic_series(shape=(9, 11))
+        assert series.affines is not None
+        series.affines = series.affines + np.array(offset)[None, :, None] * [0, 0, 1]
+        stacks.append(replace(series, plane=plane, series=plane, probabilities=[]))
+    prior = AnchorConsensus.Config().make()(stacks).prior
+    assert prior is not None
+    assert np.array_equal(prior, [13.0, 5.0 + 7.0, -4.0 + (0.0 + 10.0) / 2])
+
+
+def test_projection_distance_is_millimeters_at_any_pixel_size() -> None:
+    series = _synthetic_series(shape=(16, 16))
+    assert series.affines is not None
+    near = series.affines.copy()
+    near[:, :, :2] *= 0.5
+    near[:, 0, 2] += 0.25
+    other = replace(series, series="near", plane="Axial", affines=near)
+    result = AnchorConsensus.Config().make()([series, other])
+    assert result.series["near"].distance_mm == 0.2
+
+
 def _synthetic_series(*, shape: tuple[int, int] = (8, 8)) -> AnatomicalSeries:
     # AnchorConsensus._project maps column, row, origin into three LPS coordinates.
     affines = np.zeros((7, 3, 3), dtype=np.float64)
@@ -460,6 +583,20 @@ def test_canonical_frame_maps_every_d4_orientation_onto_the_plane_axes(
     )
 
 
+def test_a_tilted_slice_keeps_an_orthonormal_canonical_basis() -> None:
+    geometry = FrameGeometry(orientation=(0.96, 0.0, -0.28, 0.0, 1.0, 0.0))
+    basis = canonical_frame(np.zeros((2, 3), dtype=np.float32), geometry).basis
+    np.testing.assert_allclose(basis.T @ basis, np.eye(3), atol=1e-12)
+    np.testing.assert_allclose(basis[:, 0], [0.96, 0.0, -0.28], atol=1e-12)
+
+
+def test_the_display_window_reads_every_fourth_row_and_column() -> None:
+    image = np.full((9, 13), 0.0, dtype=np.float32)
+    image[::4, ::4] = 1.0
+    encoded = quantize_series([image])
+    assert encoded.window == (65_535.0, 65_535.0)
+
+
 def test_d4_score_ties_choose_the_first_orientation() -> None:
     cosine = 2**-0.5
     geometry = FrameGeometry(orientation=(cosine, cosine, 0.0, -cosine, cosine, 0.0))
@@ -510,6 +647,8 @@ def test_full_range_encoding_scales_every_sample_and_keeps_the_display_window() 
         # Each median disagrees in sign with the mean and with one extreme.
         ([], [-3.0, -2.0, 10.0], "R"),
         ([], [-10.0, 2.0, 3.0], "L"),
+        ([], [0.0], "L"),
+        ([], [0.5], "L"),
         ([], [], None),
     ],
 )
@@ -829,6 +968,96 @@ def test_nested_undefined_sequences_preserve_every_top_level_field() -> None:
         read_dicom(payload + sequence + sequence_end[:4] + (4).to_bytes(4, "little"))
 
 
+@pytest.mark.parametrize(
+    "vr",
+    ["OB", "OF", "OL", "OV", "OW", "SQ", "SV", "UC", "UN", "UR", "UT", "UV"],
+)
+def test_long_value_representations_read_their_four_byte_length(vr: str) -> None:
+    payload = dicom_file(_SAMPLES, position=(0.0, 0.0, 0.0))
+    reserved, length = bytes(2), (4).to_bytes(4, "little")
+    long = bytes.fromhex("09001010") + vr.encode() + reserved + length + b"data"
+    short = bytes.fromhex("09001110") + b"LO" + bytes([4, 0]) + b"next"
+    values = read_dicom(payload + long + short).values
+    assert (values[0x00091010], values[0x00091011]) == (b"data", b"next")
+
+
+def test_elements_after_an_undefined_length_sequence_are_read() -> None:
+    payload = dicom_file(_SAMPLES, position=(0.0, 0.0, 0.0))
+    sequence = bytes.fromhex("0800111153510000ffffffff feffdde000000000")
+    short = bytes.fromhex("09001110") + b"LO" + bytes([4, 0]) + b"next"
+    assert read_dicom(payload + sequence + short).values[0x00091011] == b"next"
+
+
+def test_a_file_of_meta_information_alone_holds_no_dataset() -> None:
+    magic = bytes(128) + b"DICM"
+    empty = read_dicom(magic)
+    assert (empty.values, empty.pixel_data) == ({}, b"")
+    assert empty.transfer_syntax == "1.2.840.10008.1.2"
+    syntax = b"1.2.840.10008.1.2.1\0"
+    meta = bytes.fromhex("02001000") + b"UI" + bytes([len(syntax), 0]) + syntax
+    trailing = bytes.fromhex("02001300") + b"SH" + bytes(2)
+    frame = read_dicom(magic + meta + trailing)
+    assert (frame.values, frame.transfer_syntax) == ({}, "1.2.840.10008.1.2.1")
+
+
+def test_pixel_fragments_are_joined_in_order() -> None:
+    whole = read_dicom(
+        dicom_file(_SAMPLES, position=(0.0, 0.0, 0.0), syntax="1.2.840.10008.1.2.5"),
+    )
+    data = whole.pixel_data
+    delimiter = bytes.fromhex("feffdde000000000")
+    split = read_dicom(_encapsulated([data[:10], data[10:]], tail=delimiter))
+    assert split.pixel_data == data
+    assert np.array_equal(split.pixel_array, _SAMPLES)
+
+
+def _encapsulated(fragments: list[bytes], *, tail: bytes) -> bytes:
+    """Return an RLE file with an empty offset table and the given fragments."""
+    payload = dicom_file(
+        _SAMPLES,
+        position=(0.0, 0.0, 0.0),
+        syntax="1.2.840.10008.1.2.5",
+    )
+    start = payload.index(bytes.fromhex("e07f10004f420000ffffffff")) + 12
+    item = bytes.fromhex("feff00e0")
+    return (
+        payload[:start]
+        + b"".join(item + len(f).to_bytes(4, "little") + f for f in (b"", *fragments))
+        + tail
+    )
+
+
+@pytest.mark.parametrize(
+    ("tail", "message"),
+    [
+        (bytes.fromhex("0800100000000000"), "fragment is invalid"),
+        (bytes.fromhex("feff00e004000000"), "fragment is invalid"),
+        (b"", "delimiter is missing"),
+    ],
+)
+def test_broken_pixel_fragments_are_refused(tail: bytes, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        read_dicom(_encapsulated([b"data"], tail=tail))
+
+
+def test_header_text_drops_padding_and_reads_latin_1_by_default() -> None:
+    frame = _axial(_SAMPLES, z=0.0)
+    accented = "patient\N{LATIN SMALL LETTER E WITH ACUTE}"
+    frame.values.update(
+        {
+            0x00100020: accented.encode("latin-1"),
+            0x00200060: b"LEFT\0",
+            0x11110000: b"X RAY ",
+            0x11110001: b"\x07",
+        },
+    )
+    assert (frame.patient_id, frame.laterality) == (accented, "L")
+    assert frame.text(0x11110000) == "X RAY"
+    assert frame.integer(0x11110001) == 7
+    assert frame.numbers(0x11110002) == ()
+    assert frame.geometry("Axial", "R").side == "R"
+
+
 def test_header_validation_and_optional_fields() -> None:
     frame = _axial(_SAMPLES, z=0.0)
     values = dict(frame.values)
@@ -861,6 +1090,8 @@ def test_header_validation_and_optional_fields() -> None:
             _ = invalid.pixel_array
     for tag, value, message in (
         (0x00200037, b"1\\0", "incomplete"),
+        (0x00200032, b"1\\0", "incomplete"),
+        (0x00280030, b"1", "incomplete"),
         (0x00200032, b"nan\\0\\1", "nonfinite"),
         (0x00280004, b"RGB", "photometry"),
         (0x00281053, b"nan", "modality transform"),
@@ -894,8 +1125,9 @@ def test_malformed_element_and_fragment_boundaries() -> None:
     ):
         with pytest.raises(ValueError, match=message):
             read_dicom(payload + appended)
-    with pytest.raises(ValueError, match="meta information"):
-        read_dicom(b"DICM")
+    for unmarked in (b"DICM", bytes(200)):
+        with pytest.raises(ValueError, match="meta information"):
+            read_dicom(unmarked)
 
 
 def test_rle_packbits_noop_repeat_and_invalid_segments() -> None:
@@ -912,13 +1144,293 @@ def test_rle_packbits_noop_repeat_and_invalid_segments() -> None:
     header = (1).to_bytes(4, "little") + (64).to_bytes(4, "little") + bytes(56)
     repeated = replace(frame, values=values, pixel_data=header + bytes([128, 251, 7]))
     assert np.array_equal(repeated.pixel_array, np.full((3, 2), 7, dtype=np.uint8))
+    repeat, literal, padding = bytes([254, 7]), bytes([2, 1, 2, 3]), bytes(2)
+    mixed = header + repeat + literal + padding
+    assert np.array_equal(
+        replace(frame, values=values, pixel_data=mixed).pixel_array,
+        [[7, 7], [7, 1], [2, 3]],
+    )
+    longest = replace(
+        frame,
+        values={**values, 0x00280010: b"\x08\0", 0x00280011: b"\x10\0"},
+        pixel_data=header + bytes([129, 9]),
+    )
+    assert np.array_equal(longest.pixel_array, np.full((8, 16), 9, dtype=np.uint8))
     for encoded, message in (
         (b"", "segment count"),
+        (header[:63], "segment count"),
+        (header, "dimensions"),
         (header + bytes([254]), "repeated byte"),
         (header + bytes([0, 7]), "dimensions"),
     ):
         with pytest.raises(ValueError, match=message):
             _ = replace(frame, values=values, pixel_data=encoded).pixel_array
+
+
+def test_rle_reads_each_byte_plane_only_from_its_own_segment() -> None:
+    samples = np.array([[1, 2**31], [70_000, 2**32 - 1]], dtype=np.uint32)
+    wide = read_dicom(
+        dicom_file(samples, position=(0.0, 0.0, 0.0), syntax="1.2.840.10008.1.2.5"),
+    )
+    assert np.array_equal(wide.pixel_array, samples)
+    emptied_third_plane = bytearray(wide.pixel_data)
+    third, fourth = (
+        int.from_bytes(wide.pixel_data[at : at + 4], "little") for at in (12, 16)
+    )
+    noop = bytes([128])
+    emptied_third_plane[third:fourth] = noop * (fourth - third)
+    with pytest.raises(ValueError, match="dimensions"):
+        _ = replace(wide, pixel_data=bytes(emptied_third_plane)).pixel_array
+
+
+@pytest.mark.parametrize(
+    ("window", "levels", "expected"),
+    [
+        (
+            (10_000.0, 50_000.0),
+            [0, 5_000, 10_000, 30_000, 50_000, 57_767, 65_231, 65_535, 65_230],
+            [0, 3, 5, 117, 230, 242, 255, 255, 254],
+        ),
+        ((1.0, 2.0), [0, 1, 2, 0, 0, 0, 0, 0, 65_535], [0, 5, 230, *[0] * 5, 255]),
+        ((2.0, 4.0), [0, 1, 2, 3, 4, 0, 0, 0, 0], [0, 3, 5, 117, 230, *[0] * 4]),
+        (
+            (7.0, 7.0),
+            [0, 7, 257, 65_406, 65_407, 65_535, 0, 0, 0],
+            [0, 0, 1, 254, 255, 255, 0, 0, 0],
+        ),
+    ],
+)
+def test_display_curve_passes_through_its_floor_knee_and_ends(
+    window: tuple[float, float],
+    levels: list[int],
+    expected: list[int],
+) -> None:
+    # R7Render's canvas is square, so only a square slice keeps its pixels.
+    slices = np.stack([np.array(levels, dtype=np.uint16).reshape(3, 3)] * 2)
+    rendered = _full_views(slices, window=window, image_size=3)
+    assert rendered[0].flatten().tolist() == expected
+
+
+def _full_views(
+    slices: NDArray[np.uint16],
+    *,
+    window: tuple[float, float],
+    image_size: int,
+) -> Tensor:
+    """Render every slice whole, without local views, at one-millimeter pixels."""
+    config = R7Render.Config(image_size=image_size)
+    config.view_offsets_mm = {"Axial": []}
+    series = replace(_axial_series(slices, spacing=(1.0, 1.0)), window=window)
+    return config.make()([series]).pixels
+
+
+@pytest.mark.parametrize("window", [(-1.0, 10.0), (10.0, 5.0), (0.0, 65_536.0)])
+def test_each_bad_window_edge_is_rejected(window: tuple[float, float]) -> None:
+    slices = np.zeros((2, 3, 4), dtype=np.uint16)
+    with pytest.raises(ValueError, match="display window"):
+        _full_views(slices, window=window, image_size=3)
+
+
+def test_a_canvas_may_be_a_single_pixel() -> None:
+    # R7Render's canvas is square, so only a square slice fills it.
+    slices = np.full((2, 3, 3), 65_535, dtype=np.uint16)
+    rendered = _full_views(slices, window=(0.0, 65_535.0), image_size=1)
+    assert (rendered == 255).all()
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_a_sliver_keeps_one_centered_line_of_the_square_canvas(
+    transposed: bool,
+) -> None:
+    # A sliver one pixel wide, which R7Render centers on its square canvas.
+    slices = np.full((2, 20, 1), 65_535, dtype=np.uint16)
+    if transposed:
+        slices = slices.transpose(0, 2, 1)
+    rendered = _full_views(slices, window=(0.0, 65_535.0), image_size=5)[0]
+    # R7Render's canvas is square.
+    expected = torch.zeros(5, 5, dtype=torch.uint8)
+    expected[:, 2] = 255
+    assert torch.equal(rendered.T if transposed else rendered, expected)
+
+
+@pytest.mark.parametrize(
+    ("spacing", "joint", "offset_mm", "rows", "columns"),
+    [
+        ((0.5, 0.25), (0.75, 0.75), (0.0, 0.0), (27, 33), (27, 39)),
+        ((0.25, 0.5), (0.75, 0.75), (0.0, 0.0), (24, 36), (30, 36)),
+        ((0.25, 0.25), (0.0, 1.0), (0.0, 0.0), (0, 12), (32, 44)),
+        ((0.25, 0.25), (0.5, 0.5), (-99.0, 99.0), (0, 12), (32, 44)),
+        ((0.5, 0.25), (0.5, 0.5), (6.0, -3.0), (29, 35), (4, 16)),
+    ],
+)
+def test_a_local_crop_is_square_in_millimeters_and_stays_inside_the_image(
+    spacing: tuple[float, float],
+    joint: tuple[float, float],
+    offset_mm: tuple[float, float],
+    rows: tuple[int, int],
+    columns: tuple[int, int],
+) -> None:
+    pixels = np.zeros((2, 40, 44), dtype=np.uint16)
+    pixels[:, slice(*rows), slice(*columns)] = 65_535
+    config = R7Render.Config(image_size=3, local_mm=3.0)
+    config.view_offsets_mm = {"Axial": [(1, *offset_mm)]}
+    series = _axial_series(pixels, spacing=spacing)
+    series.joint = joint
+    study = config.make()([series])
+    assert (study.pixels[2:] == 255).all()
+    extents = study.metadata[2:, MetadataColumn.EXTENT] * 130
+    torch.testing.assert_close(extents, torch.full((2,), 3.0))
+
+
+def test_a_known_patella_centers_only_its_own_local_view() -> None:
+    pixels = np.zeros((2, 40, 44), dtype=np.uint16)
+    pixels[:, :12, 32:] = 65_535
+    config = R7Render.Config(image_size=3, local_mm=3.0)
+    config.view_offsets_mm = {"Axial": [(1, 0.0, 0.0), (4, 0.0, 0.0), (5, 0.0, 0.0)]}
+    series = _axial_series(pixels, spacing=(0.25, 0.25))
+    series.joint, series.patella = (0.5, 0.5), (0.0, 1.0)
+    _, joint, patella, posterior = config.make()([series]).pixels.split(2)
+    assert (patella == 255).all()
+    assert not joint.any()
+    assert not posterior.any()
+
+
+def _axial_series(
+    pixels: NDArray[np.uint16],
+    *,
+    spacing: tuple[float, float],
+) -> NativeSeries:
+    """Return slices 4 mm apart, displayed over the full intensity range."""
+    return replace(
+        _small_series(),
+        pixels=pixels,
+        positions=np.array([4.0 * index for index in range(len(pixels))]),
+        spacing=np.array([spacing] * len(pixels)),
+        plane="Axial",
+        window=(0.0, 65_535.0),
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "spacing", "extent_mm"),
+    [((4, 20), (0.5, 0.25), 4 * 0.5), ((20, 4), (0.25, 0.5), 4 * 0.5)],
+)
+def test_a_local_crop_shrinks_to_the_shorter_side_of_the_field(
+    shape: tuple[int, int],
+    spacing: tuple[float, float],
+    extent_mm: float,
+) -> None:
+    config = R7Render.Config(image_size=3, local_mm=100.0)
+    config.view_offsets_mm = {"Axial": [(1, 0.0, 0.0)]}
+    pixels = np.full((2, *shape), 65_535, dtype=np.uint16)
+    study = config.make()([_axial_series(pixels, spacing=spacing)])
+    assert (study.pixels[2:] == 255).all()
+    extents = study.metadata[2:, MetadataColumn.EXTENT] * 130
+    torch.testing.assert_close(extents, torch.full((2,), extent_mm))
+
+
+def test_a_local_crop_finer_than_a_pixel_shows_the_center_pixel() -> None:
+    pixels = np.zeros((2, 5, 7), dtype=np.uint16)
+    pixels[:, 2, 3] = 65_535
+    config = R7Render.Config(image_size=3, local_mm=0.1)
+    config.view_offsets_mm = {"Axial": [(1, 0.0, 0.0)]}
+    study = config.make()([_axial_series(pixels, spacing=(1.0, 1.0))])
+    assert (study.pixels[2:] == 255).all()
+
+
+@pytest.mark.parametrize("spacing", [(0.0, 1.0), (1.0, 0.0)])
+def test_rendering_refuses_pixels_without_physical_size(
+    spacing: tuple[float, float],
+) -> None:
+    config = R7Render.Config(image_size=3)
+    config.view_offsets_mm = {"Axial": []}
+    series = _axial_series(np.zeros((2, 5, 7), dtype=np.uint16), spacing=spacing)
+    with pytest.raises(ValueError, match="image geometry"):
+        config.make()([series])
+
+
+def test_rendering_refuses_a_local_crop_without_physical_size() -> None:
+    config = R7Render.Config(image_size=3, local_mm=0.0)
+    config.view_offsets_mm = {"Axial": [(1, 0.0, 0.0)]}
+    series = _axial_series(np.zeros((2, 5, 7), dtype=np.uint16), spacing=(1.0, 1.0))
+    with pytest.raises(ValueError, match="crop extent"):
+        config.make()([series])
+
+
+@pytest.mark.parametrize(
+    ("spacing", "slab_mm", "slices", "expected"),
+    [
+        (1.0, 3.5, 10, 3),
+        (1.0, 3.5, 9, 2),
+        (0.5, 3.5, 14, 2),
+        (1.0, 5.0, 12, 3),
+        (1.0, 2.0, 5, 3),
+        (1.0, 1.0, 5, 5),
+        (1.75, 3.5, 6, 6),
+    ],
+)
+def test_thin_acquisitions_group_by_whole_and_half_slabs(
+    spacing: float,
+    slab_mm: float,
+    slices: int,
+    expected: int,
+) -> None:
+    config = R7Render.Config(image_size=3, slab_mm=slab_mm)
+    config.view_offsets_mm = {"Axial": []}
+    series = replace(
+        _small_series(),
+        pixels=np.zeros((slices, 2, 3), dtype=np.uint16),
+        positions=np.array([spacing * index for index in range(slices)]),
+        spacing=np.ones((slices, 2)),
+        plane="Axial",
+    )
+    (block,) = config.make()([series]).blocks
+    assert block.n_slices == expected
+
+
+@pytest.mark.parametrize("bad", ["flat", "short", "empty"])
+def test_a_volume_needs_one_position_per_slice(bad: str) -> None:
+    series = _small_series()
+    if bad == "flat":
+        series.pixels = series.pixels[0, :2]
+    elif bad == "short":
+        series.positions = series.positions[:1]
+    else:
+        series.pixels, series.positions = series.pixels[:0], series.positions[:0]
+    with pytest.raises(ValueError, match="slice positions are incomplete"):
+        R7Render.Config(image_size=3).make()([series])
+
+
+@pytest.mark.parametrize(
+    ("depth", "stride", "spacing", "slab_mm", "centers"),
+    [
+        (7, 3, 1.0, 1.0, [1, 4, 6]),
+        (6, 3, 1.0, 1.0, [1, 4]),
+        (6, 2, 1.0, 1.0, [1, 3, 5]),
+        (2, 2, 1.0, 1.0, [1]),
+        (1, 2, 1.0, 1.0, [0]),
+        (3, 1, 1.0, 1.0, [0, 1, 2]),
+        (14, 1, 0.5, 3.0, [1, 7, 13]),
+        (5, 1, 0.0, 0.2, [1, 3]),
+    ],
+)
+def test_window_centers_step_by_stride_and_physical_slab(
+    depth: int,
+    stride: int,
+    spacing: float,
+    slab_mm: float,
+    centers: list[int],
+) -> None:
+    metadata = torch.zeros(depth, 12)
+    metadata[:, MetadataColumn.LOG_SPACING] = math.log1p(spacing)
+    study = RenderedStudy(
+        pixels=torch.zeros(depth, 2, 3, dtype=torch.uint8),
+        metadata=metadata,
+        blocks=[SliceBlock(series="s", plane="Axial", n_slices=depth, views=[(0, 0)])],
+        removed=0,
+    )
+    rows = evaluation_rows(study, stride=stride, slab_mm=slab_mm)
+    assert rows[:, 1].tolist() == centers
 
 
 def test_render_maps_each_view_crop_through_the_display_curve() -> None:
@@ -1087,7 +1599,8 @@ def test_empty_render_preserves_typed_zero_rows_and_blocks() -> None:
     assert study.metadata.dtype == torch.float32
     assert study.blocks == []
     assert study.removed == 0
-    assert evaluation_rows(study, stride=3, slab_mm=3.5).shape == (0, 5)
+    rows = evaluation_rows(study, stride=3, slab_mm=3.5)
+    assert (rows.shape, rows.dtype) == ((0, 5), np.int64)
 
 
 @pytest.mark.parametrize("anchor", ["joint", "patella"])
@@ -1352,6 +1865,163 @@ def test_fluid_measurement_reports_each_missing_input(
     )
     assert result.status == status
     assert result.effusion is None
+
+
+def test_the_first_of_two_tied_fluid_series_is_measured() -> None:
+    study = _sagittal_study(first=60, second=60)
+    assert FluidMeasure.Config().make()(study).series == "first"
+
+
+def test_the_darkest_fluid_series_is_measured() -> None:
+    study = _sagittal_study(first=70, second=60)
+    assert FluidMeasure.Config().make()(study).series == "second"
+
+
+@pytest.mark.parametrize("excluded", ["first", "second"])
+@pytest.mark.parametrize("reason", ["plane", "contrast"])
+def test_only_fluid_sensitive_sagittal_series_are_measured(
+    excluded: str,
+    reason: str,
+) -> None:
+    study = _sagittal_study(first=60, second=60)
+    index = ("first", "second").index(excluded)
+    if reason == "plane":
+        study.blocks[index].plane = "Coronal"
+    else:
+        study.metadata[2 * index : 2 * index + 2, MetadataColumn.FLUID] = 0
+    result = FluidMeasure.Config().make()(study)
+    assert (result.series, result.count) == (
+        "second" if excluded == "first" else "first",
+        1,
+    )
+
+
+def test_a_region_at_the_threshold_is_measured_when_the_other_is_missing() -> None:
+    study = _sagittal_study(first=229, second=229)
+    study.blocks[0].views.append((REGION_VIEWS["bak_sag_p99_open"], 0))
+    result = FluidMeasure.Config(threshold=229).make()(study)
+    assert result.effusion is None
+    assert result.baker is not None
+    assert result.baker > 0
+
+
+def test_background_levels_are_no_tissue() -> None:
+    result = FluidMeasure.Config().make()(_sagittal_study(first=10, second=10))
+    assert (result.series, result.median) == ("first", 255.0)
+
+
+def _sagittal_study(*, first: int, second: int) -> RenderedStudy:
+    """Return two fluid-sensitive series of two flat slices at the given levels."""
+    # FluidMeasure squares the last-dim pixel size of square R7Render slices.
+    pixels = torch.empty(4, 8, 8, dtype=torch.uint8)
+    pixels[:2], pixels[2:] = first, second
+    metadata = torch.zeros(4, 12)
+    metadata[:, MetadataColumn.FLUID] = 1
+    metadata[:, MetadataColumn.LOG_SPACING] = math.log1p(1.0)
+    metadata[:, MetadataColumn.EXTENT] = 8 / 130
+    return RenderedStudy(
+        pixels=pixels,
+        metadata=metadata,
+        blocks=[
+            SliceBlock(series=name, plane="Sagittal", n_slices=2, views=[(0, start)])
+            for name, start in (("first", 0), ("second", 2))
+        ],
+        removed=0,
+    )
+
+
+def test_raptor_frames_without_an_orientation_sort_by_instance_number() -> None:
+    frames = [_corner(corner, z=0.0) for corner in ((0, 0), (0, 1), (1, 0))]
+    for frame, instance in zip(frames, (b"3", b"1", b""), strict=True):
+        frame.values.pop(0x00200037)
+        frame.values[0x00200013] = instance
+    rendered = [_first_raptor_slice(list(frames[:n])) for n in (1, 2, 3)]
+    assert [np.argmax(pixels).item() for pixels in rendered] == [0, 1, 2]
+
+
+def _corner(corner: tuple[int, int], *, z: float) -> DicomFrame:
+    """Return a 2x2 frame bright in one corner."""
+    # RaptorPrepare renders a square, which only a square frame fills corner by corner.
+    pixels = np.zeros((2, 2), dtype=np.uint16)
+    pixels[corner] = 1_000
+    return _axial(pixels, z=z)
+
+
+def _first_raptor_slice(
+    frames: list[DicomFrame | None],
+    *,
+    crop_mm: float = 140.0,
+) -> NDArray[np.uint8]:
+    """Return the one two-pixel slice drawn from the first frame in order."""
+    config = RaptorPrepare.Config(image_size=2, slots=[("Axial", 1, 1)])
+    config.crop_mm = crop_mm
+    bag = config.make()(
+        [RaptorSeries(series="s", plane="Axial", fluid=1, frames=frames)],
+    )
+    # RaptorPrepare renders a square of ``image_size``.
+    return bag.pixels.reshape(2, 2)
+
+
+def test_a_raptor_frame_with_an_unreadable_header_sorts_at_position_zero() -> None:
+    broken = _corner((0, 1), z=9.0)
+    broken.values[0x00280030] = b"invalid"
+    above, below = _corner((1, 1), z=0.5), _corner((1, 0), z=-1.0)
+    assert np.argmax(_first_raptor_slice([above, broken])) == 1
+    assert np.argmax(_first_raptor_slice([above, broken, below])) == 2
+
+
+def test_an_unreadable_raptor_frame_leaves_its_slot_empty() -> None:
+    assert not np.any(_first_raptor_slice([_corner((1, 1), z=0.5), None]))
+
+
+def test_raptor_crops_use_each_frame_s_own_spacing_or_half_a_millimeter() -> None:
+    # RaptorPrepare crops a square, and each ring is one crop's border.
+    bright_ring = np.full((8, 8), 1_000, dtype=np.uint16)
+    bright_ring[2:6, 2:6] = 0
+    bright_ring[3:5, 3:5] = 500
+    own = _axial(bright_ring, z=0.0, spacing=(0.5, 0.5))
+    other = _axial(bright_ring, z=1.0, spacing=(8.0, 8.0))
+    absent, broken = (_axial(bright_ring, z=0.0) for _ in range(2))
+    absent.values.pop(0x00280030)
+    broken.values[0x00200032] = b"invalid"
+    expected = _first_raptor_slice([own], crop_mm=2.0)
+    for frames in ([own, other], [absent], [broken]):
+        cropped = _first_raptor_slice(list(frames), crop_mm=2.0)
+        assert np.array_equal(cropped, expected)
+
+
+def test_unreadable_frames_leave_the_median_raptor_spacing_alone() -> None:
+    # RaptorPrepare crops a square, and each ring is one crop's border.
+    bright_ring = np.zeros((8, 8), dtype=np.uint16)
+    bright_ring[2:6, 2:6] = 1_000
+    bright_ring[3:5, 3:5] = 0
+    unspaced, spaced = (
+        _axial(bright_ring, z=mm, spacing=(mm, mm)) for mm in (0.0, 2.0)
+    )
+    broken = _axial(bright_ring, z=9.0)
+    broken.values[0x00280030] = b"invalid"
+    readable = _first_raptor_slice([unspaced, spaced], crop_mm=4.0)
+    mixed = _first_raptor_slice([unspaced, spaced, broken, None], crop_mm=4.0)
+    assert np.array_equal(mixed, readable)
+
+
+def test_each_raptor_series_fills_one_slot_in_slot_order() -> None:
+    config = RaptorPrepare.Config(
+        image_size=2,
+        slots=[
+            ("Sagittal", 1, 2),
+            ("Sagittal", 0, 1),
+            ("Coronal", 1, 1),
+            ("Axial", -1, 1),
+        ],
+    )
+    series = [
+        RaptorSeries(series=plane, plane=plane, fluid=1, frames=[_ramp()])
+        for plane in ("Axial", "Coronal", "Sagittal")
+    ]
+    bag = config.make()(series)
+    assert bag.mask.tolist() == [1, 1, 0, 1, 1]
+    assert bag.mask.dtype == bag.pixels.dtype == np.uint8
 
 
 def _axial(
@@ -1626,6 +2296,16 @@ def test_the_crop_never_exceeds_the_narrower_image_side() -> None:
         _slice(image, spacing=1.0, crop_mm=100.0, image_size=2),
         expected,
     )
+    assert np.array_equal(
+        _slice(image.T, spacing=1.0, crop_mm=100.0, image_size=2),
+        expected.T,
+    )
+
+
+def test_the_smallest_crop_holds_the_center_pixel() -> None:
+    image = np.zeros((3, 5), dtype=np.float32)
+    image[1, 2] = 9.0
+    assert _slice(image, spacing=1.0, crop_mm=1.0, image_size=1).tolist() == [[254]]
 
 
 def test_csv_rows_keep_embedded_crlf_and_decode_utf8(tmp_path: Path) -> None:
@@ -1720,6 +2400,20 @@ def test_window_centers_cover_the_valid_interval_with_rounded_steps() -> None:
     mask = np.zeros(96, dtype=np.uint8)
     mask[20:24] = 1
     assert window_centers(mask, 96, 94).tolist() == [21] * 47 + [22] * 47
+    mask[23] = 0
+    assert window_centers(mask, 96, 2).tolist() == [21, 21]
+
+
+def test_raptor_windows_accept_a_whole_slice_crop_and_a_one_pixel_model() -> None:
+    config = RaptorWindows.Config(mean=(0.0, 0.0, 0.0), std=(1.0, 1.0, 1.0))
+    config.crop_size = 5
+    # The default slots hold 96 square slices.
+    volume = np.full((96, 5, 5), 255, dtype=np.uint8)
+    bag = _bag(volume, np.ones(96, dtype=np.uint8))
+    windows = config.make()
+    # RaptorWindows interpolates all 94 windows to a square output_size.
+    assert torch.equal(windows(bag, output_size=5), torch.ones(94, 3, 5, 5))
+    assert torch.equal(windows(bag, output_size=1), torch.ones(94, 3, 1, 1))
 
 
 def test_raptor_windows_validate_slot_geometry_and_normalization() -> None:
@@ -2177,6 +2871,105 @@ def test_series_preparation_orders_canonicalizes_and_quantizes_the_acquisition()
 
 
 @pytest.mark.parametrize(
+    ("shift", "drift", "aligned"),
+    [((0.3, 0.4), 0.5, True), ((0.6, 0.8), 1.0, False), ((1.2, 0.9), 1.5, False)],
+)
+def test_sideways_drift_of_a_millimeter_or_more_breaks_alignment(
+    shift: tuple[float, float],
+    drift: float,
+    aligned: bool,
+) -> None:
+    order = _stack([(0.0, 0.0, 0.0), (1.0, *shift), (2.0, *shift), (3.0, 0.0, 0.0)])
+    quality = prepare_series(order, series="s", side="L", fat=0, fluid=0).quality
+    assert quality.drift_mm == pytest.approx(drift)
+    assert quality.aligned is aligned
+    assert quality.axis_difference < 1e-12
+
+
+def _stack(
+    positions: list[tuple[float, float, float]],
+    *,
+    orientations: list[tuple[float, ...]] | None = None,
+    plane: str = "Sagittal",
+) -> SeriesOrder:
+    """Order three-by-five frames at the given positions."""
+    flat = {
+        "Sagittal": (0.0, 1.0, 0.0, 0.0, 0.0, -1.0),
+        "Coronal": (1.0, 0.0, 0.0, 0.0, 0.0, -1.0),
+        "Axial": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+    }[plane]
+    image = np.arange(15, dtype=np.uint16).reshape(3, 5)
+    frames = [
+        NamedFrame(
+            name=f"{index}.dcm",
+            frame=read_dicom(
+                dicom_file(
+                    image,
+                    position=position,
+                    orientation=(orientations or [flat] * len(positions))[index],
+                    instance=index + 1,
+                ),
+            ),
+        )
+        for index, position in enumerate(positions)
+    ]
+    return order_frames(frames, plane)
+
+
+def test_turned_slices_are_unaligned_without_any_drift() -> None:
+    flat = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+    turned = (0.02, 0.9998, 0.0, 0.0, 0.0, -1.0)
+    order = _stack([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], orientations=[flat, turned])
+    prepared = prepare_series(order, series="s", side="L", fat=0, fluid=0)
+    assert prepared.quality.axis_difference == pytest.approx(0.5 * 0.02, rel=1e-3)
+    assert not prepared.quality.aligned
+    assert prepared.quality.drift_mm < 1e-3
+
+
+def test_a_tilted_stack_is_ordered_along_its_positive_normal() -> None:
+    for sign in (1, -1):
+        order = _stack(
+            [(2.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+            orientations=[(0.28 * sign, 0.96 * sign, 0.0, 0.0, 0.0, -1.0)] * 3,
+        )
+        assert [item.name for item in order.frames] == ["1.dcm", "2.dcm", "0.dcm"]
+        np.testing.assert_allclose(order.positions, [0.0, 0.96, 1.92], atol=1e-12)
+
+
+def test_spacing_must_be_positive_even_when_it_never_changes() -> None:
+    frames = _sagittal_frames()
+    for item in frames:
+        item.frame.values[0x00280030] = b"0\\0.7"
+    with pytest.raises(ValueError, match="Pixel spacing is invalid"):
+        order_frames(frames, "Sagittal")
+
+
+@pytest.mark.parametrize(
+    ("plane", "slots"),
+    [("Sagittal", (1, 2, 7)), ("Coronal", (3, 4, 8)), ("Axial", (5, 6, 9))],
+)
+def test_slots_number_each_plane_by_fat_suppression(
+    plane: str,
+    slots: tuple[int, int, int],
+) -> None:
+    order = _stack([(0.0, 0.0, 0.0)], plane=plane)
+    for fat, slot, category in zip((1, 0, 2), slots, (1, 0, -1), strict=True):
+        native = prepare_series(order, series="s", side=None, fat=fat, fluid=0).native
+        assert (native.slot, native.fat) == (slot, category)
+
+
+@pytest.mark.parametrize("plane", ["Sagittal", "Coronal", "Axial"])
+def test_right_knees_are_mirrored_outside_the_sagittal_plane(plane: str) -> None:
+    order = _stack([(0.0, 0.0, 0.0)], plane=plane)
+    left, right = (
+        prepare_series(order, series="s", side=side, fat=0, fluid=0).native.pixels
+        for side in ("L", "R")
+    )
+    expected = left if plane == "Sagittal" else left[:, :, ::-1]
+    assert np.array_equal(right, expected)
+
+
+@pytest.mark.parametrize(
     ("tag", "value", "message"),
     [
         (0x00200013, b"", r"^Every frame requires an integer acquisition instance\.$"),
@@ -2270,7 +3063,9 @@ def test_per_slice_decode_failures_and_matrix_changes_preserve_the_other_slices(
     result = prepare_series(order, series="series", side=None, fat=0, fluid=-1)
     assert len(result.files) == 1
     assert result.files == [order.frames[1].name]
-    assert len(result.errors) == 3
+    assert [name for name, _ in result.errors] == [
+        order.frames[index].name for index in (0, 2, 3)
+    ]
     assert result.native.pixels.shape == (1, 2, 5)
     assert result.native.slot == 2
     for item in order.frames:
@@ -2429,8 +3224,20 @@ class _SideCase:
             id="position-agrees",
         ),
         pytest.param(
+            _SideCase(current="L", status="explicit_study_tags", x=22.25),
+            id="left-position-agrees",
+        ),
+        pytest.param(
             _SideCase(current="R", status="explicit_study_tags", x=19.9),
             id="position-central",
+        ),
+        pytest.param(
+            _SideCase(current="R", x=-20.0, max_x=20.0),
+            id="far-right-position-bypass",
+        ),
+        pytest.param(
+            _SideCase(current="L", logits=[-1.23456] * 6, score=-1.235),
+            id="rounded-score",
         ),
         pytest.param(
             _SideCase(
@@ -2592,6 +3399,31 @@ def test_side_check_is_disabled_without_a_model_and_skips_empty_acquisitions() -
     assert model.inputs == []
 
 
+@pytest.mark.parametrize("x", [0.0, 0.5])
+def test_the_scanner_center_belongs_to_the_left(x: float) -> None:
+    series = NativeSeries(
+        series="1",
+        pixels=_volume(),
+        positions=np.array([x]),
+        spacing=np.ones((11, 2)),
+        plane="Sagittal",
+        slot=1,
+        side="L",
+        fluid=0,
+        fat=0,
+        window=(0.0, 65_535.0),
+    )
+    check = SideCheck.Config(image_size=4, position_mm=0.0).make()
+    note = check(
+        [series],
+        {"explicit_study_tags"},
+        _SideModel([]),
+        device="cpu",
+        rerender=_never,
+    )
+    assert note == SideNote(side="L", status="explicit_study_tags", x=x)
+
+
 def test_side_position_is_the_median_of_each_sagittal_series_median() -> None:
     series = [
         NativeSeries(
@@ -2723,6 +3555,12 @@ def test_study_preparation_flips_a_contradicted_side_and_assembles_every_window(
         tag_contradicted_by_position=True,
     )
     assert {item.native.side for item in actual.acquisitions} == {"L"}
+    natives = [item.native for item in actual.acquisitions]
+    assert [(native.fat, native.slot) for native in natives] == [
+        (1, 1),
+        (0, 4),
+        (-1, 9),
+    ]
     # Two middle slices per coronal and axial series; both sagittal slices.
     assert [images.shape for images in side.inputs] == [(4, 1, 4, 4)]
     assert [images.shape for images in anatomy.inputs] == [(1, 1, 16, 16)] * 2
@@ -2740,6 +3578,72 @@ def test_study_preparation_flips_a_contradicted_side_and_assembles_every_window(
     )
     fluid = actual.fluid
     assert (fluid.status, fluid.series, fluid.count, fluid.slices) == ("ok", "1", 1, 2)
+
+
+def test_the_side_model_runs_on_the_requested_device_and_its_failure_is_raised() -> (
+    None
+):
+    config = StudyPreparation.Config()
+    config.render.image_size = config.side.image_size = 4
+    with pytest.raises(_AtModelError, match="requested device"):
+        config.make()(
+            _acquisitions(),
+            anatomy=_zero_anatomy,
+            side=_requires_meta,
+            device="meta",
+        )
+
+
+def _requires_meta(images: Tensor) -> Tensor:
+    assert images.device.type == "meta"
+    raise _AtModelError("requested device")
+
+
+def test_the_anatomy_model_runs_on_the_requested_device_and_may_fail() -> None:
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    study = config.make()(
+        _acquisitions(),
+        anatomy=_requires_meta,
+        side=None,
+        device="meta",
+    )
+    assert "requested device" in study.anchors.reasons[0]
+
+
+def test_anatomy_predictions_place_the_joint_in_the_study() -> None:
+    def tissue(images: Tensor) -> Tensor:
+        return _zero_anatomy(images) + math.inf
+
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    config.anchors.mass_min = config.anchors.tissue_min_pixels = 1
+    study = config.make()(_acquisitions()[:1], anatomy=tissue, side=None)
+    assert study.anchors.method == "skm_tea_joint"
+    assert study.acquisitions[0].native.joint == pytest.approx((0.5, 0.5))
+
+
+def test_unaligned_sagittal_stacks_never_reach_the_anatomy_model() -> None:
+    drifted = _acquisitions()[0]
+    for index, item in enumerate(drifted.frames):
+        item.frame.values[0x00200032] = f"{index}\\{5 * index}\\0".encode()
+    anatomy = _Calls(_zero_anatomy)
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    study = config.make()([drifted], anatomy=anatomy, side=None)
+    assert anatomy.inputs == []
+    assert "not_aligned" in study.anchors.reasons
+
+
+def test_the_fluid_sensitive_series_is_considered_first() -> None:
+    plain, fluid = _acquisitions()[0], _acquisitions()[0]
+    plain.series, plain.fluid = "plain", 0
+    for index, item in enumerate(plain.frames):
+        item.frame.values[0x00200032] = f"{index}\\{5 * index}\\0".encode()
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    study = config.make()([plain, fluid], anatomy=_zero_anatomy, side=None)
+    assert study.anchors.reasons == ["mass<250(0)", "not_aligned"]
 
 
 def test_only_in_field_anchors_reach_the_rendered_series() -> None:
@@ -2829,6 +3733,38 @@ def test_bad_acquisitions_preserve_every_other_series_and_its_side_correction() 
     }
 
 
+def test_the_recorded_cause_of_a_bad_header_is_bounded() -> None:
+    acquisitions = _acquisitions()
+    acquisitions[1].frames[0].frame.values[0x00280030] = b"x" * 1_000
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    study = config.make()(acquisitions, anatomy=_zero_anatomy, side=None)
+    ((series, cause),) = study.errors
+    assert (series, len(cause)) == ("2", 250)
+
+
+def test_the_recorded_cause_of_an_anatomy_failure_is_bounded() -> None:
+    def failed(images: Tensor) -> Tensor:
+        del images
+        raise RuntimeError("x" * 100)
+
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    study = config.make()(_acquisitions(), anatomy=failed, side=None)
+    (reason,) = study.anchors.reasons
+    assert len(reason.removeprefix("error:")) == 80
+
+
+def test_a_missing_patient_identity_conflicts_with_no_other() -> None:
+    acquisitions = _acquisitions()
+    for item in acquisitions[0].frames:
+        item.frame.values[0x00100020] = b""
+    config = StudyPreparation.Config()
+    config.render.image_size = 4
+    study = config.make()(acquisitions, anatomy=_zero_anatomy, side=None)
+    assert len(study.acquisitions) == 3
+
+
 def test_patient_conflicts_and_nonfinite_categories_fail_before_model_calls() -> None:
     acquisitions = _acquisitions()
     acquisitions[0].frames = [
@@ -2882,6 +3818,11 @@ def test_native_csv_and_every_original_file_are_read_in_enumeration_order(
     assert dataset.labels == list(reversed(FINDINGS))
     actual = dataset.load("study")
     assert len(actual.physical) == len(actual.raptor) == 3
+    for item in (*actual.physical, *actual.raptor):
+        plane = STUDY_PLANES[int(item.series) - 1]
+        assert item.plane == plane
+        assert repr(item.fluid) == {"Axial": "nan"}.get(plane, "1.0")
+    assert [repr(item.fat) for item in actual.physical] == ["1.0", "0.0", "nan"]
     for acquisition, raptor in zip(actual.physical, actual.raptor, strict=True):
         directory = tmp_path / "test_series" / "study" / acquisition.series
         assert [frame.name for frame in acquisition.frames] == [
@@ -2944,14 +3885,20 @@ def test_corrupt_deflate_retains_failure_slots_and_physical_diagnostics(
     assert all(not item.frames and item.error for item in actual.physical)
 
 
-@pytest.mark.parametrize("mode", ["duplicate", "different", "columns"])
+@pytest.mark.parametrize(
+    "mode",
+    ["duplicate", "repeated_sample", "different", "columns"],
+)
 def test_invalid_csv_identities_and_finding_headers_are_rejected(
     tmp_path: Path,
     mode: str,
 ) -> None:
     config = study_inputs(tmp_path)
     if mode == "duplicate":
-        (tmp_path / "test.csv").write_text("StudyInstanceUID\nstudy\nstudy\n")
+        (tmp_path / "test.csv").write_text("StudyInstanceUID\nstudy\nempty\nstudy\n")
+    elif mode == "repeated_sample":
+        path = tmp_path / "sample_submission.csv"
+        path.write_text(path.read_text() + path.read_text().splitlines()[-1] + "\n")
     elif mode == "different":
         path = tmp_path / "sample_submission.csv"
         path.write_text(path.read_text().replace("empty", "other"))

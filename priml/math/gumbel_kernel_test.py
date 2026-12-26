@@ -99,6 +99,18 @@ def test_the_kernel_finds_a_row_s_best_token_in_any_block() -> None:
     assert tokens.dtype == torch.long
 
 
+def test_the_kernel_steps_by_the_stride_of_a_slice_of_wider_rows() -> None:
+    wider = torch.tensor([[0.0, 60.0, 0.0, 1_000.0], [60.0, 0.0, 0.0, 1_000.0]])
+    with triton_interpreter(gumbel_kernel._kernels):
+        tokens = gumbel_kernel._launch(
+            wider[:, :3],
+            temperature=0.7,
+            keys=(5, 11),
+            block=2,
+        )
+    assert tokens.tolist() == [1, 0]
+
+
 def test_the_kernel_s_draws_follow_the_seed() -> None:
     """Uniform rows: the same keys draw the same tokens, either key changed others."""
     logits = torch.zeros(6, 7)

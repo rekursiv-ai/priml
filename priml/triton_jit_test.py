@@ -75,6 +75,13 @@ def test_a_bound_kernel_hashes_its_helper_and_the_modules() -> None:
     assert renamed_kernel.fn.__name__ == "renamed_kernel"
 
 
+def test_a_bound_kernel_keeps_its_keyword_only_defaults() -> None:
+    pytest.importorskip("triton")
+    kernel = jit_kernel(_keyword_only_triton)
+    assert isinstance(kernel, _Hashed)
+    assert kernel.fn.__kwdefaults__ == {"block": 8}
+
+
 @pytest.mark.gpu_triton
 def test_a_bound_kernel_calls_its_helper() -> None:
     if not torch.cuda.is_available():
@@ -286,6 +293,15 @@ def _no_device() -> int:
 
 def _twice_triton(x: language.tensor) -> language.tensor:
     return x + x
+
+
+def _keyword_only_triton(
+    values_ptr: language.tensor,
+    *,
+    block: language.constexpr = 8,
+) -> None:
+    index = language.arange(0, block)
+    language.store(values_ptr + index, index)
 
 
 def _double_triton(values_ptr: language.tensor, block: language.constexpr = 8) -> None:

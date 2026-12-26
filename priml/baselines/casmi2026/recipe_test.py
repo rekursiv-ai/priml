@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.casmi2026 import recipe
+from priml.baselines.casmi2026 import pubchem, recipe
 from priml.baselines.casmi2026.chemistry import CandidatePool, IdentityTable
 from priml.baselines.casmi2026.custom_types import (
     CandidateSet,
@@ -94,6 +94,7 @@ from priml.baselines.casmi2026.recipe import (
     StageMetadata,
     WindowRequest,
     _gap_scores,
+    _json,
     _legacy,
     _screen,
     assemble_results,
@@ -147,7 +148,7 @@ if TYPE_CHECKING:
         ReactionRequest,
     )
     from priml.baselines.casmi2026.dreams import ModelViews
-    from priml.baselines.casmi2026.fusion import GapGraphs
+    from priml.baselines.casmi2026.fusion import FusionBranch, GapGraphs
     from priml.baselines.casmi2026.recipe import (
         MainRanker,
         PubChemRanker,
@@ -217,7 +218,7 @@ def engine_result(
 def test_main_shortlist_takes_unique_keys_then_permutes_pool_slots_by_popularity() -> (
     None
 ):
-    popularity = np.array([0.0, 10.0, 20.0])
+    popularity = np.array([50.0, 10.0, 20.0])
     flat = rank_main(
         engine_result(
             ("g", "p1", "p2"),
@@ -235,6 +236,7 @@ def test_main_shortlist_takes_unique_keys_then_permutes_pool_slots_by_popularity
     assert flat.smiles == ("g", "p2", "p1")
     assert flat.formulas == ("C0H0|gen", "C2H2", "C1H1")
     assert flat.scores == pytest.approx((0.0, 3.0, 1.5))
+    popularity = np.array([0.0, 10.0, 20.0])
     capped = rank_main(
         engine_result(
             ("a", "b", "c", "d"),
@@ -259,6 +261,31 @@ def test_main_shortlist_takes_unique_keys_then_permutes_pool_slots_by_popularity
         assert not unchanged.popularity_applied
         assert unchanged.smiles == smiles
         assert unchanged.scores == (1.0,) * len(smiles)
+
+
+def test_equal_scores_keep_candidate_order_in_both_shortlists() -> None:
+    # Up to 16 elements every numpy sort is stable, so ties need a longer list.
+    count = 40
+    smiles = [f"C{index:02}" for index in range(count)]
+    leaders = (*smiles[1::2], *smiles[::2])
+    alternating = engine_result(smiles, scores=[0.0, 1.0] * (count // 2))
+    ranked = rank_main(alternating, popularity=np.zeros(count), limit=count, weight=0.0)
+    assert ranked.smiles == leaders
+    popular = rank_main(
+        engine_result(smiles, pids=[0, 1] * (count // 2), scores=[1.0] * count),
+        popularity=np.array([0.0, 10.0]),
+        limit=count,
+        weight=0.15,
+    )
+    assert popular.smiles == leaders
+    second = rank_second(
+        alternating,
+        key=dict(zip(smiles, smiles, strict=True)).get,
+        prescreen=count,
+        limit=count,
+    )
+    assert second is not None
+    assert second.smiles == leaders
 
 
 def test_second_shortlist_recomputes_keys_retaining_the_first_empty_key() -> None:
@@ -956,11 +983,19 @@ def test_unions_order_molecules_by_library_evidence_and_gate_pubchem(
             assert row.get("pc_form") == [OUTER_FORMULAS[value] for value in row["pc"]]
     assert all("pc_form" not in row for row in pubchem.values())
     assert tuple(molecule.mid for molecule in inputs.ice) == tuple(inputs.candidates)
-    assert all(
-        row["adduct"] == "[M+H]+"
+    covered_adducts: dict[str, list[str]] = {
+        "m02": ["[M+H]+", "[M+Na]+"],
+        "m03": ["[M+H]+"],
+        "m01": [],
+    }
+    assert {
+        molecule.mid: [row["adduct"] for row in molecule.spectra]
+        for molecule in inputs.ice
+    } == {mid: covered_adducts[mid] for mid in inputs.candidates}
+    assert {
+        molecule.mid: [row["adduct"] for row in molecule.spectra]
         for molecule in inputs.glacier
-        for row in molecule.spectra
-    )
+    } == {mid: ["[M+H]+"] for mid in inputs.candidates if covered_adducts[mid]}
     ice, glacier = outer_scores()
     ranked = rerank_pubchem(
         main,
@@ -1049,7 +1084,7 @@ def test_reorder_prefix_key_fallback_weights_and_accumulation() -> None:
             formulas=("f",) * 26,
             popularity_applied=False,
         )
-        for mid in labels
+        for mid in ("unproposed", *labels)
     }
     proposals: dict[str, PreparedPubChem] = {
         mid: {
@@ -1419,6 +1454,313 @@ def test_complete_outer_lists_control_gap_audits_and_every_source_file(
     assert_outer_publication(result, tmp_path / "output")
 
 
+def _published_results() -> RecipeResults:
+    """Give each list, counter and flag a different value, in unsorted sample order."""
+
+    def lists(name: str) -> dict[str, list[str]]:
+        return {mid: [f"{name}-{mid}", "CCO"] for mid in ("c", "a", "b")}
+
+    branches: tuple[tuple[str, FusionBranch, int, bool], ...] = (
+        ("c", "ice_fallback", 1, True),
+        ("a", "ice_fallback", 0, False),
+        ("b", "glacier", 4, False),
+    )
+    return RecipeResults(
+        prefusion=lists("prefusion"),
+        overflow={"a": ["over"]},
+        baseline=lists("baseline"),
+        reference=lists("reference"),
+        control=lists("control"),
+        preinsert=lists("preinsert"),
+        submission=lists("submission"),
+        gap={},
+        tail_audit=tuple(
+            {
+                "molecule_id": mid,
+                "original_count": 25,
+                "original_unique": 24,
+                "invalid_count": index,
+                "duplicate_count": 2 * index,
+                "revised_count": 23,
+                "ranked_added": 3 * index,
+                "dreams_added": 4 * index,
+                "promoted_original": 5 * index,
+                "changed": index == 1,
+            }
+            for index, mid in enumerate(("c", "a", "b"))
+        ),
+        control_audit=tuple(
+            {
+                "molecule_id": mid,
+                "collapsed_source_votes": 1,
+                "changed": index > 0,
+                "changed_top1": index > 1,
+            }
+            for index, mid in enumerate(("c", "a", "b"))
+        ),
+        final_audit=tuple(
+            {
+                "molecule_id": mid,
+                "processed": True,
+                "branch": branch,
+                "candidate_count": 7,
+                "collapsed_source_votes": 1,
+                "ice_finite_count": finite,
+                "gl_finite_count": 0,
+                "fallback_changed": rescued,
+                "fallback_changed_top1": False,
+                "changed": True,
+                "changed_top1": branch == "glacier",
+            }
+            for mid, branch, finite, rescued in branches
+        ),
+        merge={"untouched": 1, "gentle": 2, "aggressive": 3, "no_pc": 4, "promoted": 5},
+        insertion={"rows": 3, "e2_ins": 2, "e1_ins": 0},
+        base_nonempty=2,
+    )
+
+
+def test_publication_reports_every_count_digest_and_provenance_field(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "nested/output"
+    sample = outer_sample(tmp_path / "sample.csv")
+    results = _published_results()
+    proposal = outer_pubchem()["m02"]
+    names = PublicationProvenance.Config(
+        control_experiment="control",
+        final_experiment="final",
+        recipe_sha256="recipe",
+        notebook_sha256="notebook",
+        source_code_sha256="code",
+        helper_source_sha256="helper",
+        metric_source_sha256="metric",
+        source_version_id=11,
+        source_version=12,
+        ice_policy_source_version_id=13,
+        ice_policy_source="policy",
+    )
+    ice: StageMetadata = {
+        "status": "ok",
+        "device": "cuda",
+        "rdkit": SIMULATOR_RDKIT,
+        "n_mols_scored": 21,
+        "n_scored": 22,
+        "errors": ["note"],
+    }
+    glacier: StageMetadata = {**ice, "n_mols_scored": 31, "n_scored": 32, "errors": []}
+    write_results(
+        output,
+        results=results,
+        sample_ids=("c", "a", "b"),
+        base_tail={"a": ("ta",), "b": (), "c": ("tc", "td")},
+        pubchem={"a": proposal, "c": {**proposal, "pc": []}},
+        engine={
+            "a": RankedSecond(smiles=("ea",), keys=("ka",)),
+            "b": RankedSecond(smiles=(), keys=()),
+            "c": RankedSecond(smiles=("ec", "ed"), keys=("kc", "kd")),
+        },
+        context=PublicationContext(
+            sample_csv=sample,
+            ice=ice,
+            glacier=glacier,
+            elapsed=12.3456,
+            gpu="GPU",
+        ),
+        policy=released_policy(),
+        provenance=names.make(),
+    )
+    assert (output / "sample_submission.csv").read_bytes() == sample.read_bytes()
+    for filename, name in (
+        ("baseline_submission.csv", "baseline"),
+        ("submission_reference.csv", "reference"),
+        ("submission_e004_control.csv", "control"),
+        ("submission_base.csv", "preinsert"),
+        ("submission.csv", "submission"),
+    ):
+        assert (output / filename).read_bytes().decode() == "molecule_id,smiles\n" + (
+            "".join(f"{mid},{name}-{mid};CCO\n" for mid in ("c", "a", "b"))
+        )
+    for filename, rows in (
+        ("candidate_audit.csv", results.tail_audit),
+        ("experiment_audit.csv", results.control_audit),
+        ("experiment_audit_factorial.csv", results.final_audit),
+    ):
+        assert (output / filename).read_text().splitlines() == [
+            ",".join(rows[0]),
+            *(",".join(str(value) for value in row.values()) for row in rows),
+        ]
+
+    def digest(filename: str) -> str:
+        return hashlib.sha256((output / filename).read_bytes()).hexdigest()
+
+    order = ["a", "b", "c"]
+    provenance = {
+        "base_notebook_sha256": "notebook",
+        "base_source_code_sha256": "code",
+        "helper_source_sha256": "helper",
+        "source_script_version_id": 11,
+        "ice_policy_source_script_version_id": 13,
+        "ice_policy_source": "policy",
+    }
+    verification: dict[str, object] = {
+        "experiment": "final",
+        "window": 40,
+        "ice_fallback": True,
+        "source_experiment": "control",
+        "base_report_file": "e004_verification.json",
+        "control_file": "submission_e004_control.csv",
+        "control_sha256": digest("submission_e004_control.csv"),
+        "submission_sha256": digest("submission_base.csv"),
+        "processed_ids": order,
+        "output_rows": 3,
+        "changed_rows": 3,
+        "changed_top1": 1,
+        "fallback_rows": 2,
+        "fallback_finite_rows": 1,
+        "fallback_changed_rows": 1,
+        "fallback_changed_top1": 0,
+        "same_run_control_reconstructed": True,
+        "provenance": provenance,
+    }
+    expected: dict[str, dict[str, object]] = {
+        "probe_applied.txt": {"rows": 3, "e2_ins": 2, "e1_ins": 0},
+        "run_manifest.json": {
+            "secs": 12,
+            "merge": dict(results.merge),
+            "n_errors": 0,
+            "ice_health": "ok",
+            "gl_health": "ok",
+            "ice_n_scored": 21,
+            "gl_n_scored": 31,
+            "families": [
+                "derivation",
+                "frag2",
+                "analog_struct",
+                "model_views",
+                "fragnet",
+            ],
+            "gpu": "GPU",
+        },
+        "candidate_audit.json": {
+            "experiment": "V1.1 metric-safe tail",
+            "rdkit": IDENTITY_RDKIT,
+            "hidden_rerun": True,
+            "active_molecules": 3,
+            "output_rows": 3,
+            "changed_molecules": 1,
+            "invalid_removed": 3,
+            "equivalent_duplicates_removed": 6,
+            "existing_candidates_promoted": 15,
+            "ranked_candidates_added": 9,
+            "dreams_candidates_added": 12,
+            "monotone_rank_assertions_passed": True,
+            "metric_source_sha256": "metric",
+            "baseline_sha256": digest("baseline_submission.csv"),
+            "submission_sha256": digest("submission_reference.csv"),
+            "stages": {"ice": dict(ice), "glacier": dict(glacier)},
+            "runtime_seconds": 12.3,
+        },
+        "experiment_audit.json": {
+            "experiment": "metric_identity_fusion",
+            "changed_molecules": 2,
+            "changed_top1": 1,
+            "reference_sha256": digest("submission_reference.csv"),
+            "submission_sha256": digest("submission_e004_control.csv"),
+            "measured_score": None,
+        },
+        "e004_candidate_inputs.json": {
+            "prefusion": {mid: [f"prefusion-{mid}", "CCO"] for mid in order},
+            "engine2": {
+                "a": {"smiles": ["ea"], "keys": ["ka"]},
+                "b": {"smiles": [], "keys": []},
+                "c": {"smiles": ["ec", "ed"], "keys": ["kc", "kd"]},
+            },
+            "pubchem": {"a": dict(proposal), "b": {}, "c": {**proposal, "pc": []}},
+            "base_tail": {"a": ["ta"], "b": [], "c": ["tc", "td"]},
+            "fusion_overflow": {"a": ["over"], "b": [], "c": []},
+        },
+        "e004_verification.json": {
+            "experiment": "control",
+            "source_version_id": 11,
+            "source_version": 12,
+            "source_code_sha256": "code",
+            "input_ids": order,
+            "is_full_run": True,
+            "processed_ids": order,
+            "processed_molecules": 3,
+            "input_molecules": 3,
+            "output_rows": 3,
+            "placeholder_fill_rows": 0,
+            "base_errors": 0,
+            "base_nonempty": 2,
+            "engine2_nonempty": 2,
+            "pubchem_nonempty": 1,
+            "main_rdkit": IDENTITY_RDKIT,
+            "stages": {"ice": dict(ice), "gl": dict(glacier)},
+            "hashes": {
+                "submission.csv": digest("submission_e004_control.csv"),
+                **{
+                    filename: digest(filename)
+                    for filename in (
+                        "baseline_submission.csv",
+                        "submission_reference.csv",
+                        "candidate_audit.json",
+                        "experiment_audit.json",
+                        "e004_candidate_inputs.json",
+                    )
+                },
+            },
+            "elapsed_seconds": 12.35,
+        },
+        "experiment_audit_factorial.json": {
+            **verification,
+            "rows": [dict(row) for row in results.final_audit],
+        },
+        "experiment_verification.json": verification,
+        "native_manifest.json": {
+            "implementation": "independent Priml",
+            "runtime_chemistry_imports": False,
+            "prepared_identity_rdkit": IDENTITY_RDKIT,
+            "prepared_simulator_rdkit": SIMULATOR_RDKIT,
+            "source_recipe_sha256": "recipe",
+            "checkpoint_training_released": False,
+        },
+    }
+    notes = {
+        "candidate_audit.json": {"validation_note"},
+        "e004_verification.json": {"limitations"},
+        "experiment_audit_factorial.json": {"limitations"},
+        "experiment_verification.json": {"limitations"},
+    }
+    layouts = {
+        "probe_applied.txt": (None, ""),
+        "run_manifest.json": (1, ""),
+        "candidate_audit.json": (2, ""),
+        "experiment_audit.json": (2, ""),
+    }
+    for filename, fields in expected.items():
+        text = (output / filename).read_text()
+        report = json_loads(text, dict[str, object])
+        assert report.keys() - fields.keys() == notes.get(filename, set()), filename
+        assert {name: report[name] for name in fields} == fields, filename
+        indent, end = layouts.get(filename, (2, "\n"))
+        assert text == json_dumps(report, indent=indent) + end, filename
+
+
+def test_json_files_write_nan_natively_and_refuse_it_where_it_must_be_finite(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "report.json"
+    _json(path, {"fit": math.nan})
+    assert path.read_text() == '{"fit": NaN}'
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        _json(path, {"fit": math.nan}, finite=True)
+    recipe._write({"fit": math.nan}, path=path)
+    assert path.read_text() == '{"fit": NaN}'
+    assert list(tmp_path.iterdir()) == [path]
+
+
 @pytest.mark.parametrize(
     ("case", "message"),
     [
@@ -1701,17 +2043,17 @@ def test_screen_forwards_every_proposal_field_and_counts_modes() -> None:
         },
     )
     rows, counts = _screen(
-        ["with", "none"],
+        ["with", "none", "absent"],
         base={"with": BaseList(smiles=("a",), keys=("ka",), library_max=0.4)},
         pubchem={"with": proposal},
         gate=cast("PubChemGate", gate),
     )
-    assert rows == {"with": ["p", "q"], "none": ["p", "q"]}
+    assert rows == {mid: ["p", "q"] for mid in ("with", "none", "absent")}
     assert counts == {
         "untouched": 0,
         "gentle": 1,
         "aggressive": 0,
-        "no_pc": 1,
+        "no_pc": 2,
         "promoted": 1,
     }
     assert gate.calls[0] == (
@@ -1882,12 +2224,13 @@ class _Policy:
 
 
 class _Dreams:
-    def __init__(self) -> None:
+    def __init__(self, *smiles: str) -> None:
+        self.smiles = smiles
         self.targets: list[float] = []
 
     def select(self, target: float) -> types.SimpleNamespace:
         self.targets.append(target)
-        return types.SimpleNamespace(smiles=("d1", "d2"))
+        return types.SimpleNamespace(smiles=self.smiles)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1911,6 +2254,9 @@ def _assemble(
     *,
     adduct: str = "[M+H]+",
     dreams: _Dreams | None = None,
+    pubchem: dict[str, PreparedPubChem] | None = None,
+    ice: dict[str, dict[str, float | None]] | None = None,
+    glacier: dict[str, dict[str, float | None]] | None = None,
     **health: Unpack[_Health],
 ) -> RecipeResults:
     mids = list(stages)
@@ -1931,15 +2277,15 @@ def _assemble(
             for mid, stage in stages.items()
         },
         base_tail={mid: stage.tail for mid, stage in stages.items() if stage.tail},
-        pubchem={},
+        pubchem=pubchem or {},
         engine={
             mid: RankedSecond(smiles=stage.second, keys=())
             for mid, stage in stages.items()
         },
         queries=queries,
         identities=_Names(),
-        ice={},
-        glacier={},
+        ice=ice or {},
+        glacier=glacier or {},
         graphs=_NoGraphs(),
         fragment_gap=cast("FragmentGap", _Gap()),
         dreams=cast("DreamsStore | None", dreams),
@@ -1965,7 +2311,7 @@ def test_assemble_defaults_publish_healthy_stages_and_fill_the_tail_from_dreams(
     None
 ):
     policy = _Policy({})
-    dreams = _Dreams()
+    dreams = _Dreams("d1", "d2")
     got = _assemble(policy, _PAIR, dreams=dreams)
     assert policy.controlled == ["a", "b"]
     assert got.base_nonempty == 2
@@ -1982,6 +2328,55 @@ def test_assemble_defaults_publish_healthy_stages_and_fill_the_tail_from_dreams(
         "changed_top1": False,
     }
     assert got.insertion == {"rows": 2, "e2_ins": 1, "e1_ins": 0}
+    assert got.merge == {
+        "untouched": 2,
+        "gentle": 0,
+        "aggressive": 0,
+        "no_pc": 0,
+        "promoted": 0,
+    }
+    assert [row["molecule_id"] for row in got.tail_audit] == ["a", "b"]
+
+
+def test_assemble_gives_each_fusion_its_own_molecules_simulator_scores() -> None:
+    policy = _Policy({})
+    ice: dict[str, dict[str, float | None]] = {"b": {"b1": 0.25}}
+    glacier: dict[str, dict[str, float | None]] = {"b": {"b1": 0.5}}
+    got = _assemble(policy, _PAIR, ice=ice, glacier=glacier)
+    assert got.gap == {"a": {"a1": 0.0, "e1": 1.0}}
+    evidence = {
+        mid: (options["ice"], options["glacier"], options["gap"])
+        for mid, options in policy.options.items()
+    }
+    assert evidence == {
+        "a": (None, None, got.gap["a"]),
+        "b": (ice["b"], glacier["b"], None),
+    }
+
+
+@pytest.mark.parametrize(
+    ("final", "changed", "changed_top1"),
+    [(["a1", "e1"], False, False), (["a1", "e2"], True, False), (["e1"], True, True)],
+)
+def test_assemble_audits_the_final_list_against_the_control(
+    final: list[str],
+    *,
+    changed: bool,
+    changed_top1: bool,
+) -> None:
+    audit = _assemble(_Policy({"a": final}), _PAIR).final_audit[0]
+    assert (audit["changed"], audit["changed_top1"]) == (changed, changed_top1)
+
+
+def test_assemble_fills_the_tail_from_the_molecules_own_pubchem_proposals() -> None:
+    proposal = outer_pubchem()["m02"]
+    proposal["pc"] = ["p1", "p2"]
+    got = _assemble(
+        _Policy({}),
+        {"a": _ResultsStage(base=("a1",)), "b": _ResultsStage(base=("b1",))},
+        pubchem={"b": proposal},
+    )
+    assert got.reference == {"a": ["a1"], "b": ["b1", "p1", "p2"]}
 
 
 def test_assemble_tail_prefers_overflow_then_main_tail_then_the_second_engine() -> None:
@@ -2165,8 +2560,14 @@ def test_second_stage_reaches_native_index_models_and_accepts_empty_raw_key(
         assert ranked is not None
         assert ranked.keys == ("",)
         assert len(ranked.smiles) == 1
+        inputs, index = resource._inputs, resource._index
         assert resource.rank("invalid", ()) is None
+        assert (resource._inputs, resource._index) == (inputs, index)
+        resource.config.prescreen = 0
+        empty = resource.rank("unscreened", _resources_queries())
+        assert empty == RankedSecond(smiles=(), keys=())
     assert resource._inputs is not None
+    del inputs, index
     references = [
         weakref.ref(model)
         for model in (*resource._inputs.bank.merged, *resource._inputs.bank.single)
@@ -2219,6 +2620,23 @@ def test_pubchem_stage_uses_both_v3_models_and_releases_them(tmp_path: Path) -> 
         resource.rank("closed", ())
 
 
+def test_pubchem_stage_names_the_molecule_whose_prediction_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def fail(*args: object) -> None:
+        del args
+        raise RuntimeError("prediction failed")
+
+    monkeypatch.setattr(pubchem, "molecule_logits", fail)
+    config = PubChemResource.Config()
+    config.assets = _pubchem_assets(tmp_path)
+    with torch.random.fork_rng(devices=[]):
+        assert config.make().rank("molecule-7", _resources_queries()) is None
+    assert "molecule-7" in caplog.text
+
+
 def test_all_arm_constructors_are_io_free_and_close_before_first_rank() -> None:
     for config in (
         MainResource.Config(),
@@ -2232,6 +2650,7 @@ def test_all_arm_constructors_are_io_free_and_close_before_first_rank() -> None:
 
 def test_main_rejects_incomplete_sid_popularity_manifest_and_ranker_data(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _main_assets(tmp_path, banks=False)
     manifest = Path(config.manifest.path)
@@ -2274,6 +2693,17 @@ def test_main_rejects_incomplete_sid_popularity_manifest_and_ranker_data(
         match=r"^Main inference requires all four rankers\.$",
     ):
         config.make().read()
+    # One byte holds eight selected bits; the ninth needs a second byte.
+    load = CandidatePool.load
+    for bits, width in ((8, 1), (9, 2), (16, 2)):
+
+        def widened(directory: Path, *, count: int = bits) -> CandidatePool:
+            return replace(load(directory), bits=np.arange(count, dtype=np.int64))
+
+        monkeypatch.setattr(CandidatePool, "load", widened)
+        np.save(fingerprints, np.zeros((3, width), np.uint8))
+        with pytest.raises(ValueError, match="requires all four rankers"):
+            config.make().read()
 
 
 @pytest.mark.parametrize("second", [True, False])
@@ -2783,6 +3213,40 @@ def test_complete_native_outer_join_preserves_every_field_and_file(
     assert_recipe_output(result, output=tmp_path / "output")
 
 
+def test_recipe_fills_the_tail_from_dreams_and_reports_its_gpu_and_wall_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = replay_recipe(
+        tmp_path,
+        monkeypatch,
+        dreams=_Dreams("CCCC"),
+        gpu="GPU",
+        started=1.5,
+        finished=8.0,
+    )
+    assert "CCCC" in result.reference["m03"]
+    summary = json_loads(
+        (tmp_path / "output/candidate_audit.json").read_text(),
+        dict[str, object],
+    )
+    assert summary["runtime_seconds"] == 6.5
+    manifest = json_loads(
+        (tmp_path / "output/run_manifest.json").read_text(),
+        dict[str, object],
+    )
+    assert manifest["gpu"] == "GPU"
+
+
+def test_a_failed_main_molecule_blocks_the_whole_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(AssertionError, match=r"^Base inference errors: 3$"):
+        replay_recipe(tmp_path, monkeypatch, broken_main=True)
+    assert not (tmp_path / "output/submission.csv").exists()
+
+
 def assert_recipe_output(result: RecipeResults, *, output: Path) -> None:
     """Check every publication and both simulator receipts of a recipe run."""
     assert_outer_publication(result, output)
@@ -2838,6 +3302,11 @@ def replay_recipe(
     unhealthy: str = "",
     precreated: bool = False,
     native_entry: bool = False,
+    broken_main: bool = False,
+    dreams: _Dreams | None = None,
+    gpu: str | None = None,
+    started: float = 0.0,
+    finished: float = 0.0,
 ) -> RecipeResults:
     """Bind the literal arm outputs at each qualified seam of the recipe."""
     monkeypatch.setitem(sys.modules, "rdkit", None)
@@ -2848,7 +3317,7 @@ def replay_recipe(
     main, second, pc = outer_main(), outer_second(), outer_pubchem()
     prepared = Prepared()
     union = simulator_inputs(
-        main,
+        dict.fromkeys(main, main["bad"]) if broken_main else main,
         second=second,
         pubchem=pc,
         queries=queries,
@@ -2884,7 +3353,12 @@ def replay_recipe(
         queries,
         sample_csv=sample,
         directory=directory,
-        main=_Arm(values=main, queries=queries, name="main", calls=calls),
+        main=_Arm(
+            values={} if broken_main else main,
+            queries=queries,
+            name="main",
+            calls=calls,
+        ),
         second=_Arm(values=second, queries=queries, name="second", calls=calls),
         pubchem=_Arm(
             values={
@@ -2899,8 +3373,10 @@ def replay_recipe(
         identities=prepared,
         graphs=prepared,
         fragment_gap=FragmentGap.Config().make(),
-        started=0.0,
-        clock=lambda: 0.0,
+        started=started,
+        clock=lambda: finished,
+        dreams=cast("DreamsStore | None", dreams),
+        gpu=gpu,
         device="cpu",
         policy=released_policy(),
         budget=released_budget(),
@@ -3290,6 +3766,42 @@ def test_native_entry_runs_the_complete_outer_record(
     )
 
 
+def test_native_entry_loads_dreams_names_the_gpu_and_passes_its_clock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outer_sample(tmp_path / "sample.csv")
+    parquet.write_table(Table.from_pylist(query_rows()), tmp_path / "queries.parquet")
+    (tmp_path / "dreams").mkdir()
+    np.save(tmp_path / "dreams/dreams_np_mass.npy", np.array([100.0]))
+    np.save(tmp_path / "dreams/dreams_np_smiles.npy", np.array(["CCCC"]))
+    config = native_config(tmp_path)
+    config.identities = InlineConfig(_same, value=Prepared())
+    config.graphs = InlineConfig(_same, value=Prepared())
+    config.dreams = "dreams"
+    config.device = "cuda:1"
+    config.clock = lambda: 2.5
+    received: dict[str, object] = {}
+
+    def run(queries: QueryDataset, **options: object) -> None:
+        received.update(options, molecules=len(queries.molecules))
+
+    def device_name(device: str) -> str:
+        return f"GPU {device}"
+
+    monkeypatch.setattr(recipe, "run_recipe", run)
+    monkeypatch.setattr(torch.cuda, "get_device_name", device_name)
+    config.make().run()
+    assert received["molecules"] == 4
+    assert (received["gpu"], received["device"]) == ("GPU cuda:1", "cuda:1")
+    assert (received["started"], received["clock"]) == (2.5, config.clock)
+    assert isinstance(received["dreams"], DreamsStore)
+    assert received["dreams"].select(100.0).smiles == ("CCCC",)
+    assert (tmp_path / "runs/native/output/dreams.json").read_text() == (
+        f'{{"used": true, "path": "{tmp_path / "dreams"}"}}\n'
+    )
+
+
 def native_config(root: Path) -> PublicRecipe.Config:
     """Declare only private test inputs and an unowned output directory."""
     config = PublicRecipe.Config()
@@ -3500,7 +4012,7 @@ def test_every_product_path_alias_empty_header_and_stripped_identity_is_retained
         {
             "input_smiles": "parent",
             "products": ["raw", "invalid", " raw2 ", "raw"],
-            "plans": [[0], [1], [], [0]],
+            "plans": [[0], [1], [], [1, 0]],
             "matches": [],
             "applications": "all",
         },
@@ -3576,7 +4088,7 @@ def test_every_product_path_alias_empty_header_and_stripped_identity_is_retained
         ),
         PriorRequest(
             parent_smiles="parent",
-            combo="methyl_O",
+            combo="dehexose2+methyl_O",
             max_first=32,
             max_second=16,
             max_mols=24,

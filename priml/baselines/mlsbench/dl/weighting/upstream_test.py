@@ -27,9 +27,14 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
+from priml.baselines.mlsbench.dl.vision.upstream_test import (
+    SCRIPT as VISION_SCRIPT,
+    launched_flags,
+)
 from priml.baselines.mlsbench.dl.weighting import reference, upstream
-from priml.testing.golden import read_tensors
+from priml.baselines.mlsbench.dl.weighting.data import long_tail_indices
+from priml.baselines.mlsbench.dl.weighting.experiments import exp004
+from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
@@ -69,12 +74,14 @@ def create_imbalanced_cifar(dataset, imbalance_ratio, num_classes, seed=42):
     return Subset(dataset, selected), torch.tensor(counts, dtype=torch.float32)
 
 
-def get_dataloaders(dataset_name, data_root, imbalance_ratio, batch_size=128, num_workers=4, seed=42):
-    stats = (
-        ((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))
-        if dataset_name == "cifar10"
-        else ((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))
-    )
+DATASETS = {
+    "cifar10": ("CIFAR10", 10, ((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))),
+    "cifar100": ("CIFAR100", 100, ((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))),
+}
+
+
+def get_dataloaders(dataset_name, data_root, imbalance_ratio, batch_size=128, num_workers=4, seed=0):
+    name, classes, stats = DATASETS[dataset_name]
     train_transform = transforms.Compose([
         transforms.RandomCrop(32, padding=4),
         transforms.RandomHorizontalFlip(),
@@ -82,11 +89,7 @@ def get_dataloaders(dataset_name, data_root, imbalance_ratio, batch_size=128, nu
         transforms.Normalize(*stats),
     ])
     test_transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize(*stats)])
-    Dataset, classes = (
-        (torchvision.datasets.CIFAR10, 10)
-        if dataset_name == "cifar10"
-        else (torchvision.datasets.CIFAR100, 100)
-    )
+    Dataset = getattr(torchvision.datasets, name)
     full = Dataset(root=data_root, train=True, download=False, transform=train_transform)
     test = Dataset(root=data_root, train=False, download=False, transform=test_transform)
     train, counts = create_imbalanced_cifar(full, imbalance_ratio, classes, seed)
@@ -125,7 +128,8 @@ def main():
     )
     model = build_model(args.arch, classes)
     initialize_weights(model)
-    weights = compute_class_weights(counts, classes, {})
+    config = {"imbalance_ratio": args.imbalance_ratio}
+    weights = compute_class_weights(counts, classes, config)
     criterion = nn.CrossEntropyLoss(weight=weights)
     optimizer = optim.SGD(model.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
@@ -136,13 +140,19 @@ def main():
         scheduler.step()
     print(f"TEST_METRICS: test_acc={best:.2f}")
 """
-"""The stand-in's cut, loaders, epoch functions and ``main``, the script's in shape."""
+"""The stand-in's cut, loaders, epoch functions and ``main``, the script's in shape.
+
+Its loaders' default seed is not the task's, so a run that forgets to pass one shows."""
 
 SCRIPT: Final = (
     "import numpy as np\nfrom torch.utils.data import DataLoader, Subset\n"
     + VISION_SCRIPT.split("def compute_loss")[0]
-    + "class VGG(nn.Module):\n    VGG16_CFG = [64, 'M']\n\n\n"
+    + "class VGG(ResNet):\n    VGG16_CFG = [64, 'M']\n\n"
+    + "    def __init__(self, num_classes):\n"
+    + "        super().__init__(BasicBlock, [1], num_classes)\n"
+    + "        self.last = nn.Linear(2, 3)\n\n\n"
     + "def build_model(arch, num_classes):\n"
+    + "    if arch == 'vgg16bn':\n        return VGG(num_classes)\n"
     + "    return ResNet(BasicBlock, [1, 1, 1], num_classes)\n\n\n"
     + WEIGHTS
     + "\n\n"
@@ -152,7 +162,7 @@ SCRIPT: Final = (
 
 BODIES: Final = {
     "inverse_freq": "class_counts / class_counts.sum()",
-    "effective_number": "torch.ones(num_classes) * 2",
+    "effective_number": "torch.ones(num_classes) * config['imbalance_ratio']",
     "balanced_softmax": "torch.ones(num_classes) / 2",
 }
 """The return expression each baseline's edit puts in the weighting."""
@@ -219,6 +229,24 @@ def test_main_reports_its_cut_weights_and_epochs(tmp_path: Path) -> None:
         100.0 * max(vision_reference.SCRIPTED_CORRECT) / vision_reference.SCRIPTED_TOTAL
     )
     assert trace.main.best == float(f"{best:.2f}")
+    assert list(trace.main.state) == [
+        "conv.weight",
+        "conv.bias",
+        "fc.weight",
+        "fc.bias",
+    ]
+
+
+def test_main_is_launched_at_the_scored_setting_by_default(tmp_path: Path) -> None:
+    assert launched_flags(scripts(tmp_path)["uniform"], upstream.trace_main) == [
+        {
+            "--arch": "resnet32",
+            "--dataset": "cifar100",
+            "--imbalance-ratio": "100.0",
+            "--epochs": "200",
+            "--seed": str(vision_reference.SEED),
+        },
+    ]
 
 
 def test_each_variant_carries_its_baselines_weighting(tmp_path: Path) -> None:
@@ -228,8 +256,15 @@ def test_each_variant_carries_its_baselines_weighting(tmp_path: Path) -> None:
     counts = torch.tensor(reference.COUNTS)
     assert torch.equal(record["weights/uniform"], torch.ones(4))
     assert torch.equal(record["weights/inverse_freq"], counts / counts.sum())
-    assert torch.equal(record["weights/effective_number/flat"], torch.full((4,), 2.0))
+    ratio = torch.full((4,), reference.RATIO)
+    assert torch.equal(record["weights/effective_number"], ratio)
+    assert torch.equal(record["weights/effective_number/flat"], ratio)
     assert record["loss/balanced_softmax/grad"].shape == (3, 4)
+    logits, label = vision_reference.fixed_logits()
+    torch.testing.assert_close(
+        record["loss/inverse_freq/value"],
+        nn.functional.cross_entropy(logits, label, weight=counts / counts.sum()),
+    )
 
 
 def test_lockstep_trains_with_the_weighted_criterion(tmp_path: Path) -> None:
@@ -247,8 +282,8 @@ def test_lockstep_trains_with_the_weighted_criterion(tmp_path: Path) -> None:
 
 
 def test_lockstep_builds_the_scored_settings_resnet_by_default(tmp_path: Path) -> None:
-    variants = scripts(tmp_path)
-    trace = upstream.trace_main(variants["uniform"])
+    script = scripts(tmp_path)["uniform"]
+    trace = upstream.trace_main(script)
     seen: list[tuple[str, int]] = []
     build = vision_upstream.tiny_model
 
@@ -257,8 +292,13 @@ def test_lockstep_builds_the_scored_settings_resnet_by_default(tmp_path: Path) -
         return build(script, arch, classes)
 
     with mock.patch.object(vision_upstream, "tiny_model", tiny):
-        upstream.upstream_lockstep(variants["uniform"], "uniform", trace)
+        _, states = upstream.upstream_lockstep(script, "uniform", trace)
     assert seen == [("resnet32", vision_reference.CLASSES)]
+    _, vgg_states = upstream.upstream_lockstep(script, "vgg", trace, arch="vgg16bn")
+    resnet = ["conv.weight", "conv.bias", "fc.weight", "fc.bias"]
+    assert list(states[0]) == resnet
+    assert list(vgg_states[0]) == [*resnet, "last.weight", "last.bias"]
+    assert len(states[0]["fc.weight"]) == vision_reference.CLASSES
 
 
 def test_lockstep_builds_weighs_and_steps_as_main_does(tmp_path: Path) -> None:
@@ -326,8 +366,25 @@ def test_the_synthetic_cut_matches_the_port(tmp_path: Path) -> None:
     train, evaluation = upstream.upstream_batches(pristine)
     assert [len(batch["label"]) for batch in train[0]] == [2] * 6
     assert len(evaluation[0]) == len(reference.long_tail_split()[1]) // 2
+    assert all(set(b) == {"media", "label"} for p in evaluation for b in p)
     decoded = reference.decode_indices(train)["loader/index"]
     assert torch.equal(decoded[0].sort().values, subset["subset/indices"].sort().values)
+
+
+def test_a_settings_batches_read_its_own_dataset(tmp_path: Path) -> None:
+    train, _ = upstream.upstream_batches(
+        scripts(tmp_path)["uniform"],
+        reference.SETTINGS["resnet32-cifar10lt"],
+        imbalance_ratio=reference.SPLIT_RATIO_10,
+    )
+    source = reference.decode_indices(train, exp004().dataset)["loader/index"]
+    kept, _ = long_tail_indices(
+        reference.long_tail_split()[1],
+        imbalance_ratio=reference.SPLIT_RATIO_10,
+        num_classes=10,
+        seed=vision_reference.SEED,
+    )
+    assert torch.equal(source[0].sort().values, kept.sort().values)
 
 
 def test_the_real_cut_reads_torchvision_files(
@@ -342,7 +399,13 @@ def test_the_real_cut_reads_torchvision_files(
     indices, counts, label = upstream.real_subset(pristine, tmp_path / "cifar")
     assert label.tolist() == [2, 0, 1, 0, 1, 0]
     assert counts[:3].tolist() == [3.0, 2.0, 2.0]
-    assert len(indices) == 3 + 2 + 1
+    kept, _ = long_tail_indices(
+        label,
+        imbalance_ratio=reference.RATIO,
+        num_classes=reference.CLASSES,
+        seed=vision_reference.SEED,
+    )
+    assert torch.equal(indices, kept)
 
 
 def test_a_vgg_setting_is_traced_per_variant_and_trained_two_updates(
@@ -357,6 +420,38 @@ def test_a_vgg_setting_is_traced_per_variant_and_trained_two_updates(
     assert list(lockstep) == [f"vgg16bn-cifar100lt/{name}" for name in variants]
     assert record[f"{prefix}lockstep/uniform/loss"].shape == (vision_reference.STEPS,)
     assert record[f"{prefix}counts"][[0, -1]].tolist() == [500.0, 10.0]
+    assert all(key.startswith(prefix) for key in record)
+
+
+def test_every_record_is_of_its_settings_own_network(tmp_path: Path) -> None:
+    pristine = {"uniform": scripts(tmp_path)["uniform"]}
+    resnet, vgg = "resnet32-cifar10lt", "vgg16bn-cifar100lt"
+    _, record, _ = upstream.upstream_setting(pristine, resnet)
+    _, vgg_record, lockstep = upstream.upstream_setting(pristine, vgg)
+    assert not torch.equal(
+        record[f"settings/{resnet}/draws"],
+        vgg_record[f"settings/{vgg}/draws"],
+    )
+    _, states = lockstep[f"{vgg}/uniform"]
+    assert "last.weight" in states[0]
+
+
+def test_a_vgg_setting_is_launched_with_its_own_flags(tmp_path: Path) -> None:
+    pristine = scripts(tmp_path)["uniform"]
+    traced, lockstep = launched_flags(
+        pristine,
+        lambda script: upstream.upstream_setting(
+            {"uniform": script},
+            "vgg16bn-cifar100lt",
+        ),
+    )
+    assert (traced["--epochs"], lockstep["--epochs"]) == (
+        "200",
+        str(vision_reference.EPOCHS),
+    )
+    for launch in (traced, lockstep):
+        assert launch["--arch"] == "vgg16bn"
+        assert launch["--imbalance-ratio"] == "50.0"
 
 
 def test_a_cifar10_setting_reads_cifar10_and_runs_no_lockstep(tmp_path: Path) -> None:
@@ -396,6 +491,13 @@ def test_the_record_holds_every_key_the_port_gives(tmp_path: Path) -> None:
         batches[0],
     )
     assert record.keys() == read_tensors(_DATA / "reference.pt").keys()
+    observed = {
+        "counts/cifar100lt": trace.counts,
+        "main/weight": trace.weight,
+        "draws/exp000": trace.main.draws,
+        "best/accuracy": torch.tensor(trace.main.best, dtype=torch.float64),
+    }
+    assert mismatches(observed, {key: record[key] for key in observed}) == []
 
 
 if __name__ == "__main__":

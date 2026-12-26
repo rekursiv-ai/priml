@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import dataclasses
 import gzip
@@ -33,6 +33,7 @@ from priml.baselines.craftax.game.state import (
     Achievement,
     Action,
     BlockType,
+    ItemType,
     env_state,
     env_stats,
     new_states,
@@ -70,11 +71,13 @@ from priml.baselines.craftax.ghosts.layout import (
     read_world,
     world_bytes,
 )
+from priml.baselines.craftax.ghosts.sets import Pool
 from priml.baselines.craftax.ghosts.testing import made_ghost
 from priml.baselines.craftax.lib.arrays import ints
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import Episode, Receipt, Record
 from priml.baselines.craftax.world_model.capture.seeds import splitmix64
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 if TYPE_CHECKING:
@@ -210,15 +213,19 @@ def test_the_walk_to_a_ladder_steps_along_a_shortest_path_around_a_wall() -> Non
     assert fixture._toward(state, ladder=ladder, take=Action.DESCEND) == Action.DESCEND
 
 
-def test_the_walk_strikes_a_creature_it_faces_on_its_path() -> None:
+@pytest.mark.parametrize("ahead", list(STEPS))
+def test_the_walk_strikes_a_creature_it_faces_on_its_path(ahead: Action) -> None:
     states = new_states(1)
     state = env_state(states, 0)
     tiny_world(state, np.array([0], np.uint32))
-    ladder = np.array([_CENTRE, _CENTRE + 2], np.int64)
-    state.mob_bits[0, _CENTRE] = np.uint64(1) << np.uint64(_CENTRE + 1)
-    # Facing up, the walk turns toward the creature first, then strikes it.
-    assert fixture._toward(state, ladder=ladder, take=Action.DESCEND) == Action.RIGHT
-    state.player_direction = Action.RIGHT
+    dr, dc = STEPS[ahead]
+    state.map[0, _CENTRE - 1, _CENTRE] = BlockType.GRASS
+    state.map[0, _CENTRE - dr, _CENTRE - dc] = BlockType.STONE
+    ladder = np.array([_CENTRE + 2 * dr, _CENTRE + 2 * dc], np.int64)
+    state.mob_bits[0, _CENTRE + dr] = np.uint64(1) << np.uint64(_CENTRE + dc)
+    state.player_direction = Action.UP if ahead == Action.DOWN else Action.DOWN
+    assert fixture._toward(state, ladder=ladder, take=Action.DESCEND) == ahead
+    state.player_direction = ahead
     assert fixture._toward(state, ladder=ladder, take=Action.DESCEND) == Action.DO
 
 
@@ -243,17 +250,21 @@ def test_a_random_decision_is_a_legal_action_drawn_by_splitmix64() -> None:
 
 
 def test_the_trip_descends_wanders_climbs_back_and_plays_on() -> None:
-    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 8)):
-        record = ladder_trip(world_seed=1, sampling_seed=0, wander=1)
+    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 12)):
+        record = ladder_trip(world_seed=1, sampling_seed=0, wander=2)
         floors = _floors(record)
         status = replay.verify(record)
     actions = record.actions.tolist()
     assert actions[:3] == [Action.RIGHT, Action.RIGHT, Action.DESCEND]
     climbed = actions.index(Action.ASCEND)
+    assert climbed >= 3 + 2
     assert floors[: climbed + 2] == [0, 0, 0, *[1] * (climbed - 2), 0]
-    assert len(actions) == 8
+    assert len(actions) == 12
     assert status == replay.MATCHED
-    assert (record.receipt.world_seed, record.receipt.sampling_seed) == (1, 0)
+    receipt = record.receipt
+    assert (receipt.world_seed, receipt.sampling_seed) == (1, 0)
+    assert (receipt.arm, receipt.split) == (0, 0)
+    assert record.actions.dtype == torch.uint8
 
 
 def test_a_trip_that_does_not_end_is_refused() -> None:
@@ -276,6 +287,7 @@ def test_the_fixture_records_are_the_trip_then_two_random_episodes(
     assert [r.receipt.world_seed for r in records[1:]] == [9, 9]
     assert all(type(r) is Record for r in records)
     assert [len(r.actions) for r in records[1:]] == [4, 5]
+    assert [r.hashes.tolist() for r in records[1:]] == [[1, 1], [2, 2]]
 
 
 def test_the_minted_site_has_both_tiers_by_the_fixtures_rules(
@@ -318,6 +330,36 @@ def test_the_minted_site_has_both_tiers_by_the_fixtures_rules(
     assert (tmp_path / "expected.json").read_text() == (
         json.dumps(expected(site), separators=(",", ":")) + "\n"
     )
+
+
+def test_an_episodes_final_changes_hold_a_tile_whose_item_alone_changed(
+    tmp_path: Path,
+) -> None:
+    ghost = made_ghost(0, decisions=5, outcome="death")
+    torch_placed = (0, 3, 4, BlockType.GRASS.value, ItemType.TORCH.value)
+    events = dataclasses.replace(ghost.events, map=np.array([[2, *torch_placed]]))
+    pool = Pool(
+        root="r",
+        capped=False,
+        provenance={},
+        ghosts=(dataclasses.replace(ghost, events=events),),
+    )
+    with eager(world=tiny_world):
+        build.write_site(
+            tmp_path / "site",
+            tiers=[build.TierGhosts(name="a", arm=0, pools=(pool,))],
+            git_commit="c0ffee",
+            counts=(1,),
+            short_decisions=9,
+        )
+    episodes = cast(list[dict[str, object]], expected(tmp_path / "site")["episodes"])
+    assert episodes[0]["final_changes"] == [list(torch_placed)]
+
+
+def test_the_command_lines_help_survives_a_stripped_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, fixture, fixture.main)
 
 
 def test_main_makes_the_directory_and_writes_the_fixture_of_the_world_flag(
@@ -427,7 +469,7 @@ def _random_episode(
             split=0,
         ),
         actions=torch.zeros(decisions, dtype=torch.uint8),
-        hashes=torch.zeros(2, dtype=torch.int64),
+        hashes=torch.full((2,), sampling_seed, dtype=torch.int64),
         cells=torch.zeros(decisions, 99, 8, dtype=torch.uint8),
         aux=torch.zeros(decisions, 51, dtype=torch.int16),
         reward=torch.zeros(decisions, dtype=torch.int16),

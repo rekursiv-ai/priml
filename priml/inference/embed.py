@@ -44,16 +44,22 @@ def embed_packed(
     Returns:
       vectors: Float32 ``[len(rows), dim]`` on the CPU, in ``rows`` order.
 
+    Raises:
+      ValueError: A row holds no tokens, so it has no last output.
+
     """
+    for index, row in enumerate(rows):
+        if len(row) == 0:
+            raise ValueError(f"Row {index} holds no tokens.")
     packs: list[list[int]] = []
-    held = 0
+    held = 0  # pragma: no mutate -- Never read: opening the first pack sets it.
     for row in sorted(range(len(rows)), key=lambda row: len(rows[row])):
         if not packs or held + len(rows[row]) > tokens_per_forward:
             packs.append([])
             held = 0
         packs[-1].append(row)
         held += len(rows[row])
-    vectors = torch.empty(len(rows), dim)
+    vectors = torch.empty(len(rows), dim, dtype=torch.float32, device="cpu")
     for pack in packs:
         vectors[pack] = _last_outputs(model, [rows[row] for row in pack], dim=dim)
     return vectors

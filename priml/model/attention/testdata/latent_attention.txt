@@ -1,1 +1,6 @@
-LatentAttention.Config(absorb=True, attn_kernel=SdpaNaive.Config())
+LatentAttention.Config(
+        absorb=True,
+        attn_kernel=SdpaNaive.Config(
+            scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+        )
+    )

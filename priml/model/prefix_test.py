@@ -45,9 +45,11 @@ def test_register_tokens_are_shared_across_the_batch() -> None:
     config = RegisterTokens.Config(num_tokens=3)
     config.channels_out = 8
     torch.manual_seed(0)
-    tokens = config.make()(4)
+    module = config.make()
+    tokens = module(4)
     assert tokens.shape == (4, 3, 8)
     assert torch.equal(tokens[0], tokens[3])
+    assert [name for name, _ in module.named_parameters()] == ["register_tokens"]
 
 
 def test_register_tokens_can_be_frozen() -> None:
@@ -246,6 +248,7 @@ def test_sparse_embedding_reset_clears_grad_buffer_without_breaking_autograd() -
     assert bool((module.weights == 0).all())
     assert bool((module.local_weights == 0).all())
     assert bool((module.local_ids == 0).all())
+    assert module.local_weights.grad is None
     assert module.local_weights.requires_grad
 
 

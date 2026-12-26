@@ -17,8 +17,10 @@ import torch
 
 from priml.baselines.mlsbench.dl.multitask import reference
 from priml.baselines.mlsbench.dl.multitask.data import COARSE_OF_FINE
+from priml.baselines.mlsbench.dl.multitask.model import TwoHeadResNet
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.testing import Keyed
 from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import mismatches, read_tensors
@@ -80,10 +82,45 @@ def test_lockstep_hands_back_the_state_after_each_update() -> None:
     )
 
 
+def tiny_sum() -> MultiTaskTrainLoop:
+    """Return the summing experiment on the shallowest network."""
+    experiment = reference.COMBINATIONS["sum"]()
+    assert isinstance(experiment.step.model, TwoHeadResNet.Config)
+    vision_reference.tiny_model(experiment.step.model.trunk)
+    return experiment
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: reference.tiny_step(reference.COMBINATIONS["sum"], epochs=1),
+        lambda: reference.full_step(tiny_sum),
+    ],
+    ids=["tiny", "full"],
+)
+def test_a_step_is_built_on_the_cpu_whatever_the_default_device(
+    build: Callable[[], MultiTaskStep],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("meta"))
+    assert {p.device.type for p in build().model.parameters()} == {"cpu"}
+
+
+def test_a_spy_record_keys_a_run_and_only_a_learned_combinations_parameters() -> None:
+    spy = reference.CombinationSpy(_Sum(), before_first=None)
+    spy(torch.tensor(1.0), torch.tensor(10.0), 0, 5)
+    probes = [torch.zeros(2, 3)]
+    record = reference.spy_record("x", spy, probes, spy.inner)
+    parts = ("loss_fine", "loss_coarse", "loss", "epochs", "probe")
+    assert record.keys() == {f"lockstep/x/{part}" for part in parts}
+    learned = reference.spy_record("x", spy, probes, _ObservedSum(), prefix="p/")
+    assert learned.keys() == {f"p/lockstep/x/{part}" for part in (*parts, "mtl_params")}
+
+
 def test_the_loader_batches_carry_superclasses(tmp_path: Path) -> None:
     train, evaluation = reference.loader_batches(tmp_path)
     assert len(train) == len(evaluation) == vision_reference.LOADER_PASSES
-    for batch in train[0]:
+    for batch in train[0] + evaluation[0]:
         labels = cast(Sequence[int], batch["label"].tolist())
         expected = [COARSE_OF_FINE[c] for c in labels]
         assert batch["label_coarse"].tolist() == expected
@@ -140,10 +177,12 @@ def stored_settings(prefix: str) -> dict[str, torch.Tensor]:
 )
 def test_two_updates_at_each_setting_match_the_script(key: str) -> None:
     setting, name = key.split("/")
+    states: list[dict[str, torch.Tensor]] = []
     assert_exact(
         stored_settings(f"settings/{setting}/lockstep/{name}/"),
-        reference.setting_lockstep_record(key),
+        reference.setting_lockstep_record(key, states=states),
     )
+    assert len(states) == vision_reference.STEPS
 
 
 @pytest.mark.parametrize(
@@ -187,31 +226,18 @@ def test_a_lockstep_setting_adds_every_combinations_two_updates(
     }
 
 
-def named_record(name: str) -> Callable[..., dict[str, torch.Tensor]]:
-    """Return a stand-in for a record function: one key, ``name``."""
-
-    def record(*_args: object) -> dict[str, torch.Tensor]:
-        return {name: torch.zeros(2)}
-
-    return record
-
-
 def test_the_port_record_joins_every_component_and_each_lockstep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    components = (
-        "combination_record",
-        "schedule_record",
-        "optimizer_record",
-        "draws_record",
-    )
-    for name in components:
-        monkeypatch.setattr(reference, name, named_record(name))
-    monkeypatch.setattr(vision_reference, "best_record", named_record("best_record"))
+    components = ("combination_record", "schedule_record", "optimizer_record")
+    for name in (*components, "draws_record"):
+        monkeypatch.setattr(reference, name, Keyed(name))
+    monkeypatch.setattr(vision_reference, "best_record", Keyed("best_record"))
     monkeypatch.setattr(reference, "lockstep_record", placeholder_record)
     record = reference.port_record()
     assert list(record) == [
         *components,
+        f"draws_record/{reference.COMBINATIONS}",
         "best_record",
         "data/coarse_of_fine",
         *reference.COMBINATIONS,

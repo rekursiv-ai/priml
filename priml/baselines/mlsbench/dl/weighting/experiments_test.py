@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+import functools
 import inspect
 
 import pytest
@@ -35,6 +36,11 @@ from priml.baselines.mlsbench.dl.weighting.experiments import (
     exp010,
     exp011,
 )
+from priml.baselines.mlsbench.dl.weighting.loss import ClassWeightedCrossEntropy
+from priml.baselines.mlsbench.dl.weighting.weights import (
+    effective_number,
+    log_frequency_gap,
+)
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -42,6 +48,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
+    from priml.baselines.mlsbench.dl.weighting.weights import ClassWeightFn
     from priml.testing.experiments import ExperimentFactory
 
 ALL_EXPERIMENTS: Final[list[ExperimentFactory[VisionTrainLoop]]] = [
@@ -108,6 +115,27 @@ def test_a_fork_changes_only_the_class_weight(
     assert changed_fields(parent(), factory()) == {"experiment_name", *changed}
 
 
+@pytest.mark.parametrize(
+    ("factories", "expected"),
+    [
+        ((exp002, exp006, exp010), functools.partial(effective_number, beta=0.9999)),
+        ((exp003, exp007, exp011), functools.partial(log_frequency_gap, spread=4.0)),
+    ],
+    ids=["effective_number", "log_frequency_gap"],
+)
+def test_every_setting_weighs_with_the_published_constant(
+    factories: tuple[ExperimentFactory[VisionTrainLoop], ...],
+    expected: ClassWeightFn,
+) -> None:
+    counts = torch.tensor([500.0, 50.0, 5.0])
+    for factory in factories:
+        loss = factory().step.loss.make()
+        assert isinstance(loss, ClassWeightedCrossEntropy)
+        loss.bind_class_counts(counts)
+        assert loss.weight is not None
+        assert torch.equal(loss.weight, expected(counts, num_classes=3))
+
+
 def test_exp004_is_exp000_on_cifar10() -> None:
     assert changed_fields(exp000(), exp004()) == {
         "experiment_name",
@@ -116,16 +144,19 @@ def test_exp004_is_exp000_on_cifar10() -> None:
         "dataset.working_dir",
         *(f"dataset.{name}[{index}]" for name in ("mean", "std") for index in range(3)),
     }
-    assert (
-        exp004().dataset.mean
-        == settings.resnet20_cifar10(vision_experiments.exp000()).dataset.mean
-    )
+    dataset = exp004().dataset
+    cifar10 = settings.resnet20_cifar10(vision_experiments.exp000()).dataset
+    assert dataset.working_dir == cifar10.working_dir
+    assert (dataset.mean, dataset.std) == (cifar10.mean, cifar10.std)
 
 
 def test_exp008_is_the_vgg16bn_setting_at_ratio_50() -> None:
     expected = settings.vgg16bn_cifar100(exp000())
     expected.experiment_name = "exp008"
     assert changed_fields(expected, exp008()) == {"dataset.imbalance_ratio"}
+    dataset = exp008().dataset
+    assert isinstance(dataset, LongTailCifar100Data.Config)
+    assert dataset.imbalance_ratio == 50.0
 
 
 @pytest.mark.parametrize(

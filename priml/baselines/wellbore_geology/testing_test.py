@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.wellbore_geology.custom_types import Batch
 from priml.baselines.wellbore_geology.data import discover_wells, load_split
 from priml.baselines.wellbore_geology.metrics import PooledRMSE
 from priml.baselines.wellbore_geology.model import SequenceModel
@@ -51,7 +52,8 @@ from priml.train.profiler import PhaseTimer
 
 
 if TYPE_CHECKING:
-    from priml.baselines.wellbore_geology.custom_types import Batch
+    from collections.abc import Callable
+
     from priml.baselines.wellbore_geology.train_loop import WellboreFoldLoop
 
 
@@ -159,9 +161,30 @@ def test_tiny_native_geometry_preserves_all_stages_and_complete_input_shapes(
     assert discover_wells(tmp_path / "map") == ("aaaaaaaa", "bbbbbbbb")
 
 
+def test_training_wells_hide_every_depth_past_the_visible_prefix(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "raw/train"
+    write_training_wells(directory, count=2)
+    write_training_wells(directory, count=2)
+    well = load_split(directory)["well1"]
+    hidden = np.isnan(well.horizontal["TVT_input"])
+    assert hidden.tolist() == [False] * 4 + [True] * 9
+    assert {name: values[12] for name, values in well.horizontal.items()} == {
+        "MD": 12,
+        "X": 20 + 12 / 4,
+        "Y": 7 + 12 / 8,
+        "Z": -(125 + 9 / 32) + 12 / 64,
+        "GR": 50 + 12 / 8,
+        "TVT_input": pytest.approx(np.nan, nan_ok=True),
+        "TVT": 125 + 9 / 32,
+    }
+    np.testing.assert_array_equal(well.reference_gamma[:2], [40, 40 + 1 / 8])
+
+
 def test_tiny_wells_map_to_sorted_six_decimal_centroids(tmp_path: Path) -> None:
-    write_tiny_wells(tmp_path)
-    assert geographic_map(tmp_path) == (
+    write_tiny_wells(tmp_path / "raw/map")
+    assert geographic_map(tmp_path / "raw/map") == (
         b"well_id,horizontal_avg_X,horizontal_avg_Y\n"
         b"aaaaaaaa,3.666667,3.500000\n"
         b"bbbbbbbb,7.333333,7.666667\n"
@@ -519,6 +542,51 @@ def test_lowest_random_pin_preserves_scaling_gradients_and_call_order() -> None:
         torch.rand(2, 3)
 
 
+@pytest.mark.parametrize("make", [tiny_batches, probe_batches])
+def test_batches_fill_the_whole_schema_with_matching_shapes(
+    make: Callable[[], list[dict[str, object]]],
+) -> None:
+    for values in make():
+        assert values.keys() == Batch.__annotations__.keys()
+        batch = cast("Batch", values)
+        rows = batch["label"].shape
+        assert len(batch["meta"]) == len(batch["media"]) == rows[0]
+        assert len(batch["typewell_aux"]) == rows[0]
+        for name in ("z_rel", "bin_count", "target_mask", "row_mask"):
+            assert batch[name].shape == rows, name
+        probabilities = batch["typewell_target_probs"]
+        torch.testing.assert_close(probabilities.sum(-1), torch.ones(rows))
+        assert (probabilities > 0).all()
+        assert batch["aux_targets"]["GR_penalty_error"].shape == probabilities.shape
+
+
+@pytest.mark.parametrize("make", [tiny_batches, probe_batches])
+def test_batch_metadata_describes_every_suffix_row(
+    make: Callable[[], list[dict[str, object]]],
+) -> None:
+    for values in make():
+        for meta in cast("Batch", values)["meta"]:
+            rows = (meta["suffix_len"],)
+            assert np.asarray(meta["submit_indices"]).shape == rows
+            for name in ("suffix_z", "TVT"):
+                column = np.asarray(meta[name])
+                assert (column.shape, column.dtype) == (rows, np.float32), name
+
+
+def test_tiny_batches_hide_the_prefix_bins() -> None:
+    batch = cast("Batch", tiny_batches()[0])
+    expected = torch.arange(16) >= 2
+    assert torch.equal(batch["target_mask"], expected.expand(2, -1))
+
+
+def test_probe_metric_scores_the_probe_labels_as_perfect() -> None:
+    metric = probe_recipe().finalized().metrics_eval[""].make()
+    for values in probe_batches():
+        batch = cast("Batch", values)
+        metric.update(batch["label"], **values)
+    assert metric.compute() == {"rmse": 0.0}
+
+
 def test_probe_retains_unequal_complete_samples_and_all_loss_inputs() -> None:
     batches = [cast("Batch", value) for value in probe_batches()]
     assert [len(batch["meta"]) for batch in batches] == [3, 3, 2]
@@ -538,6 +606,8 @@ def test_probe_makes_fresh_runtime_objects_from_named_constructors() -> None:
     assert first.train is not second.train
     assert first.validation is not None
     assert len(first.train) == len(first.validation) == 3
+    config.dataset.has_validation = False
+    assert config.dataset.make().validation is None
     assert first.train_dataloader() is first.train
     assert first.eval_dataloader() is first.validation
     assert first.state_dict() == {"timer_epoch": {"global_count": 0, "global_sec": 0.0}}

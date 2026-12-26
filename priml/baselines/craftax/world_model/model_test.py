@@ -226,6 +226,14 @@ def test_a_gathered_board_sums_each_cells_fields_under_any_leading_axes() -> Non
     torch.testing.assert_close(board, table.weight[ids].sum(-2))
 
 
+def test_a_multi_hot_board_keeps_its_tables_precision() -> None:
+    table = nn.Embedding(7, 6, dtype=torch.bfloat16)
+    ids = torch.tensor([[[0, 3], [5, 5]], [[6, 1], [2, 4]]])
+    board = multi_hot_board(table, ids)
+    assert board.dtype == torch.bfloat16
+    torch.testing.assert_close(board, gathered_board(table, ids))
+
+
 def test_multi_hot_board_embeds_frames_like_the_summed_gathers() -> None:
     batch = _batch()
     gathered = _tiny_world_model()

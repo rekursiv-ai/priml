@@ -261,10 +261,10 @@ class ResNet(nn.Module):
             default_factory=ResidualBlock.Config,
         )
         """Block template, repeated ``blocks_per_stage`` times per stage, or an
-        explicit per-stage list of lists flattened in order."""
+        explicit list of every block, in order."""
 
         blocks_per_stage: int = 2
-        """Repeats of the template within each stage. Ignored for a list."""
+        """Blocks within each stage; an explicit list must hold this many for each."""
 
         activation: TensorFn = relu
         """Activation used throughout the network."""

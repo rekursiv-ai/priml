@@ -18,10 +18,13 @@ from contextlib import nullcontext
 from dataclasses import fields, replace
 from functools import cache, partial
 from typing import TYPE_CHECKING, cast, override
+from unittest.mock import Mock
 
 import copy
 import io
 import math
+import pickle
+import time
 import traceback
 
 from configgle import Fig, Makes, PartialConfig
@@ -34,7 +37,7 @@ import torch
 
 from priml.baselines.craftax.accelerator import HostAccelerator, accelerator
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.env import StallCap, WorldPool
+from priml.baselines.craftax.env import BossFightReward, StallCap, WorldPool
 from priml.baselines.craftax.experiments import exp000
 from priml.baselines.craftax.game.state import ATN_DIM, OBS_SIZE
 from priml.baselines.craftax.learners.imitation import BranchImitation
@@ -103,6 +106,7 @@ from priml.baselines.craftax.world_model.testing import (
 from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.model.linear import Linear
+from priml.model.min_gru import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
 from priml.runtime import MultiProcess
 from priml.train.parallelism import ManualDataParallel, NoParallel, SumGradients
@@ -203,13 +207,13 @@ def test_the_learner_rollout_is_agent_major_with_clamped_rewards() -> None:
     for entry in fields(rollout):
         value = cast("torch.Tensor | None", getattr(rollout, entry.name))
         assert value is None or value.is_contiguous(), entry.name
-    minibatch = rollout.minibatch(1, 2)
-    assert torch.equal(minibatch.values, rollout.values[1:3])
-    assert torch.equal(minibatch.initial_states, rollout.initial_states[:, 1:3])
-    assert torch.equal(minibatch.branch_starts, buffers[8][1:3])
+    minibatch = rollout.minibatch(1, 3)
+    assert torch.equal(minibatch.values, rollout.values[1:4])
+    assert torch.equal(minibatch.initial_states, rollout.initial_states[:, 1:4])
+    assert torch.equal(minibatch.branch_starts, buffers[8][1:4])
     assert minibatch.observations.is_contiguous()
     assert minibatch.features is not None
-    assert torch.equal(minibatch.features, rollout.features[1:3])
+    assert torch.equal(minibatch.features, rollout.features[1:4])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -427,6 +431,10 @@ def test_the_pipeline_boots_then_prefetches_one_rollout_ahead_of_the_learner(
             for parameter, weight in zip(step.model.parameters(), initial, strict=True)
         )
         assert first["model"].shape == (len(TorchPPO.Config.LOSS_NAMES),)
+        assert torch.equal(
+            first["loss"],
+            first["model"][TorchPPO.Config.LOSS_NAMES.index("total_loss")],
+        )
         assert "metrics" in first
         assert "learning_rate" in first["metrics"]
         assert first["metrics"]["agent_steps"] == step.config.rollout.horizon * 2
@@ -436,6 +444,7 @@ def test_the_pipeline_boots_then_prefetches_one_rollout_ahead_of_the_learner(
         assert (step.global_step, step.ready, step.write) == (3, 0, 1)
         assert "metrics" in last
         assert last["metrics"]["rollout_seconds"] == 0.0
+        assert last["metrics"]["agent_steps"] == 3 * step.config.rollout.horizon * 2
         with pytest.raises(RuntimeError, match="spent"):
             step.train_step()
         assert float(last["metrics"]["learning_rate"]) < float(
@@ -482,6 +491,113 @@ def test_the_envs_are_readied_before_every_rollout_and_report_practice(
         assert metrics["transitions_per_second"] == pytest.approx(
             transitions / float(metrics["epoch_seconds"]),
         )
+
+
+def test_a_synchronous_epoch_times_its_rebuild_rollout_and_learner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step = _short_joint_step(num_slots=1, epochs=3)
+    clock = [100.0]
+    learner = Mock(side_effect=partial(_advance, clock, 16.0, _zero_terms()))
+    rebuild = partial(_advance, clock, 4.0, None)
+    collect = partial(_advance, clock, 8.0, None)
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(step, "learner", learner)
+    monkeypatch.setattr(step.rollout, "rebuild_features", rebuild)
+    monkeypatch.setattr(step.rollout, "collect", collect)
+    try:
+        epochs = [step.train_step(), step.train_step()]
+        step.load_state_dict(step.state_dict())
+        epochs.append(step.train_step())
+    finally:
+        step.close()
+    parts = ("rebuild_seconds", "rollout_seconds", "learner_seconds", "epoch_seconds")
+    assert [[epoch.get("metrics", {})[part] for part in parts] for epoch in epochs] == [
+        [0.0, 8.0, 16.0, 24.0],
+        [4.0, 8.0, 16.0, 28.0],
+        [0.0, 8.0, 16.0, 24.0],
+    ]
+    last = epochs[-1].get("metrics", {})
+    assert last["agent_steps"] == 3 * 2 * 4
+    assert last["transitions_per_second"] == 2 * 4 / 24
+
+
+def test_the_last_prefetching_epoch_reports_no_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step = _short_joint_step(num_slots=2, epochs=3)
+    clock = [100.0]
+    learner = Mock(side_effect=partial(_advance, clock, 16.0, _zero_terms()))
+    rebuild = partial(_advance, clock, 4.0, None)
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(step, "learner", learner)
+    monkeypatch.setattr(step.rollout, "rebuild_features", rebuild)
+    monkeypatch.setattr(step.rollout, "collect", Mock())
+    try:
+        epochs = [step.train_step() for _ in range(3)]
+    finally:
+        step.close()
+    rebuilds = [epoch.get("metrics", {})["rebuild_seconds"] for epoch in epochs]
+    assert rebuilds == [0.0, 4.0, 0.0]
+
+
+def test_the_optimizers_rates_live_on_the_steps_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _quick(tiny_train_step())
+    config.parallelism = NoParallel.Config(device="meta")
+    step = _train_step(config)
+    monkeypatch.setattr(step, "learner", Mock(return_value=_zero_terms()))
+    monkeypatch.setattr(step.rollout, "collect", Mock())
+    try:
+        step.train_step()
+    finally:
+        step.close()
+    rates = [cast(Tensor, group["lr"]) for group in step.optimizer.param_groups]
+    assert {rate.device.type for rate in rates} == {"meta"}
+
+
+def _advance[T](clock: list[float], seconds: float, result: T, *args: object) -> T:
+    """Return ``result`` after the time the call it stands for takes."""
+    del args
+    clock[0] += seconds
+    return result
+
+
+def test_a_joint_learner_reads_its_slots_contexts_agent_major(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step = _short_joint_step(num_slots=1, epochs=1)
+    learner = Mock(return_value=_zero_terms())
+    monkeypatch.setattr(step, "learner", learner)
+    try:
+        step.train_step()
+    finally:
+        step.close()
+    slot = step.rollout.slots[0]
+    contexts = cast(LearnerRollout, learner.call_args.args[1]).contexts
+    assert contexts is not None
+    for read, stored in (
+        (contexts.cells, slot.frame_cells),
+        (contexts.aux, slot.frame_aux),
+        (contexts.previous_actions, slot.previous_actions),
+        (contexts.lengths, slot.context_decisions),
+        (contexts.anchored, slot.context_anchored),
+    ):
+        assert stored is not None
+        assert torch.equal(read, stored.transpose(0, 1))
+
+
+def _short_joint_step(*, num_slots: int, epochs: int) -> CraftaxTrainStep:
+    config = _joint_config()
+    config.rollout.num_slots = num_slots
+    config.train_budget_steps = epochs
+    return _train_step(config)
+
+
+def _zero_terms() -> tuple[Tensor, dict[str, Tensor]]:
+    """Return what a learner reports of an epoch: its loss terms, and no metrics."""
+    return torch.zeros(len(TorchPPO.Config.LOSS_NAMES)), {}
 
 
 def test_the_episode_metrics_count_only_episodes_finished_since_the_last() -> None:
@@ -691,6 +807,26 @@ def test_the_step_starts_from_its_checkpoints_masters(tmp_path: Path) -> None:
         step.close()
 
 
+def test_a_joint_step_starts_its_policy_alone_from_a_checkpoint(tmp_path: Path) -> None:
+    config = _joint_config()
+    generator = torch.Generator().manual_seed(5)
+    masters = {
+        name: torch.randn(parameter.shape, generator=generator)
+        for name, parameter in config.model.make().named_parameters()
+    }
+    torch.save(masters, tmp_path / "init.pt")
+    config.checkpoint = tmp_path / "init.pt"
+    step = _train_step(config)
+    try:
+        for name, parameter in step.model.named_parameters():
+            assert torch.equal(parameter, masters[name].bfloat16()), name
+        assert step.joint is not None
+        for name, weight in step.joint.weights().items():
+            assert torch.equal(weight, step.joint.source.get_parameter(name)), name
+    finally:
+        step.close()
+
+
 def test_masters_refuse_an_optimizer_parameter_the_policy_does_not_name(
     tmp_path: Path,
 ) -> None:
@@ -706,6 +842,7 @@ def test_masters_refuse_an_optimizer_parameter_the_policy_does_not_name(
     with pytest.raises(ValueError, match="does not name"):
         load_masters(model, optimizer, tmp_path / "masters.pt")
     load_masters(model, optimizer, tmp_path / "masters.pt", others=[stray])
+    assert torch.equal(optimizer.master_weights[-1], stray)
 
 
 def test_masters_load_from_a_runs_checkpoint_as_its_optimizer_held_them(
@@ -720,8 +857,9 @@ def test_masters_load_from_a_runs_checkpoint_as_its_optimizer_held_them(
         for name, parameter in run.named_parameters()
     }
     torch.save(masters, tmp_path / "masters.pt")
-    optimizer = FusedMuon.Config().make()(run.parameters())
-    load_masters(run, optimizer, tmp_path / "masters.pt")
+    world_model = nn.Parameter(torch.zeros(2, 3))
+    optimizer = FusedMuon.Config().make()([*run.parameters(), world_model])
+    load_masters(run, optimizer, tmp_path / "masters.pt", others=[world_model])
     torch.save({"step": {"optimizer": optimizer.state_dict()}}, tmp_path / "run.pt")
     model = config.make()
     fresh = FusedMuon.Config().make()(model.parameters())
@@ -730,6 +868,14 @@ def test_masters_load_from_a_runs_checkpoint_as_its_optimizer_held_them(
     assert loaded.keys() == masters.keys()
     for name, master in loaded.items():
         assert torch.equal(master, masters[name]), name
+
+
+def test_masters_refuse_a_file_that_would_run_code(tmp_path: Path) -> None:
+    model = tiny_policy().make()
+    optimizer = FusedMuon.Config().make()(model.parameters())
+    torch.save({"proj_in.weight": partial(print, "ran")}, tmp_path / "masters.pt")
+    with pytest.raises(pickle.UnpicklingError):
+        load_masters(model, optimizer, tmp_path / "masters.pt")
 
 
 def test_a_failed_rollout_still_releases_every_thread_on_close() -> None:
@@ -748,6 +894,8 @@ def test_a_failed_rollout_still_releases_every_thread_on_close() -> None:
     ("field", "value", "match"),
     [
         ("reward_clip", -1.0, "reward_clip"),
+        ("reward_clip", 0.0, "reward_clip"),
+        ("train_budget_steps", 0.0, "train_budget_steps"),
         ("reward_scale", 0.0, "reward_scale"),
         ("reward_scale", math.nan, "reward_scale"),
         ("reward_scale", math.inf, "reward_scale"),
@@ -770,7 +918,10 @@ def test_the_step_refuses_a_recipe_it_would_run_wrongly(
     [
         ("minibatch_size", 24, "tile the 4 environments"),
         ("minibatch_size", 10, "multiple of the horizon"),
+        ("minibatch_size", 0, "multiple of the horizon"),
         ("replay_ratio", 0.1, "no minibatch"),
+        ("replay_ratio", 0.0, "replay_ratio must be positive"),
+        ("replay_ratio", math.inf, "replay_ratio must be positive"),
         ("replay_ratio", math.nan, "replay_ratio must be positive"),
     ],
 )
@@ -783,6 +934,16 @@ def test_the_windows_refuse_a_geometry_that_does_not_tile_the_rollout(
     setattr(config.learner, field, value)
     with pytest.raises(ValueError, match=match):
         config.make()
+
+
+def test_a_window_can_be_one_transition() -> None:
+    config = _quick(tiny_train_step(), envs=3)
+    windows = config.learner
+    assert isinstance(windows, AgentWindows.Config)
+    windows.minibatch_size = 1
+    learner = windows.make()
+    learner.prepare(config)
+    assert (learner.rows, learner.offsets) == (1, [0, 1, 2])
 
 
 @pytest.mark.parametrize(
@@ -965,6 +1126,7 @@ def test_a_joint_step_optimizes_the_world_model_after_the_policy() -> None:
         assert isinstance(step.feature, WorldModelFeature)
         assert step.joint.source is step.feature.model
         assert step.joint.guard is CAPTURE_LOCK
+        assert step.joint.layers == _smoke_feature().layers
         assert not any(p.requires_grad for p in step.feature.model.parameters())
     finally:
         step.close()
@@ -1024,6 +1186,9 @@ def test_a_joint_epoch_trains_both_and_its_checkpoint_carries_the_world_model() 
             assert torch.equal(joint.source.get_parameter(name), weight), name
         total, _ = step.learner.loss(step, rollout)
         assert bool(total.isfinite())
+        assert rollout.features is not None
+        stale = replace(rollout, features=torch.zeros_like(rollout.features))
+        assert torch.equal(step.learner.loss(step, stale)[0], total)
         with pytest.raises(ValueError, match="stored context"):
             step.learner(step, replace(rollout, contexts=None))
         saved = io.BytesIO()
@@ -1227,6 +1392,7 @@ def test_each_replica_plays_its_own_slice_of_one_runs_streams() -> None:
     Rank 0 keeps the configured streams; the step's config is not touched.
     """
     config = tiny_train_step()
+    config.env.seed = 11
     config.env.practice = FrontierPractice.Config()
     env, sampler = replica_streams(config, 0)
     assert env is config.env
@@ -1239,7 +1405,7 @@ def test_each_replica_plays_its_own_slice_of_one_runs_streams() -> None:
     assert env.seed == config.env.seed + 3 * config.env.num_envs
     assert sampler.seed == config.sampler.seed + 3 * config.env.num_buffers
     assert env.practice.seed == config.env.practice.seed + 3
-    assert (config.env.seed, config.sampler.seed) == (0, 73)
+    assert (config.env.seed, config.sampler.seed) == (11, 73)
     assert config.env.practice.seed == FrontierPractice.Config().seed
 
 
@@ -1277,6 +1443,22 @@ def test_a_reduced_step_learns_eagerly_reducing_each_window_before_its_step() ->
     expected = [*expected_losses, *expected_state]
     for index, (ours, theirs) in enumerate(zip(actual, expected, strict=True)):
         assert torch.equal(ours, theirs), index
+
+
+def test_a_reduction_leaves_the_mean_over_the_replicas() -> None:
+    config = _quick(tiny_train_step())
+    config.gradient_reduction = _RecordingReduction.Config()
+    step = _train_step(config)
+    try:
+        step.replicas = 4
+        for parameter in step.model.parameters():
+            parameter.grad = torch.full_like(parameter, 2.0)
+        step.reduce_gradients()
+        for parameter in step.model.parameters():
+            assert parameter.grad is not None
+            assert torch.equal(parameter.grad, torch.full_like(parameter, 2 / 4))
+    finally:
+        step.close()
 
 
 class _RecordingReduction:
@@ -1446,6 +1628,41 @@ def test_the_windows_average_their_terms_and_feed_the_auxiliary_to_one(
     if joint:
         assert not torch.equal(first[2], second[2])
         assert torch.equal(metrics["joint/feature_gap"], first[2])
+
+
+def test_the_windows_report_the_mean_of_the_policys_own_loss() -> None:
+    config = _quick(tiny_train_step(), horizon=4)
+    config.model = _LinearPolicy.Config()
+    config.optimizer = PartialConfig(torch.optim.SGD, lr=0.0)
+    windows = config.learner
+    assert isinstance(windows, AgentWindows.Config)
+    windows.minibatch_size = 4
+    step = _train_step(config)
+    try:
+        assert isinstance(step.model, _LinearPolicy)
+        rollout = LearnerRollout.from_time_major(
+            *_rollout(tiny_policy(), agents=2, horizon=4),
+            reward_scale=1.0,
+            reward_clip=1.0,
+        )
+        _, metrics = step.learner(step, rollout)
+        own = step.model.head.weight.detach().mean()
+    finally:
+        step.close()
+    assert float(own) != 0.0
+    assert torch.equal(metrics["auxiliary_loss"], own)
+
+
+def test_a_step_on_another_device_acts_and_scores_there() -> None:
+    config = _quick(tiny_train_step())
+    config.parallelism = NoParallel.Config(device="meta")
+    step = _train_step(config)
+    try:
+        assert {weight.device.type for weight in step.actor.parameters()} == {"meta"}
+        logits = step.call_eval(torch.zeros(3, OBS_SIZE))
+    finally:
+        step.close()
+    assert (logits.device.type, logits.shape) == ("meta", (3, ATN_DIM))
 
 
 def test_an_epochs_sums_are_fp32_on_the_steps_device_whatever_the_default_dtype() -> (
@@ -1650,11 +1867,13 @@ def test_the_evaluation_copies_training_env_less_its_training_only_options() -> 
     config = tiny_train_step()
     config.env.stall_cap = StallCap.Config()
     config.env.practice = FrontierPractice.Config()
+    config.env.boss_fight_reward = BossFightReward.Config()
     config.env.rules.end_on_boss_defeat = True
     final = config.copy_tree().finalize()
     assert final.evaluation.env is not None
     assert final.evaluation.env.stall_cap is None
     assert final.evaluation.env.practice is None
+    assert final.evaluation.env.boss_fight_reward is None
     assert final.evaluation.env.rules.end_on_boss_defeat
     assert final.env.stall_cap is not None
     assert final.env.practice is not None
@@ -1864,14 +2083,15 @@ class _FreshnessLearner:
         windows.minibatch_size = 2
         self.windows = AgentWindows(windows)
         self.fresh: list[bool] = []
+        self.begun: list[tuple[CraftaxTrainStep, int]] = []
 
     def prepare(self, config: CraftaxTrainStep.Config) -> None:
         """Place PufferLib's windows."""
         self.windows.prepare(config)
 
     def begin_epoch(self, step: CraftaxTrainStep, epoch: int) -> None:
-        """Nothing to prepare."""
-        del step, epoch
+        """Record the epoch."""
+        self.begun.append((step, epoch))
 
     def loss(
         self,
@@ -1930,6 +2150,7 @@ def test_one_slot_learns_from_a_rollout_of_the_weights_it_updates(
         learner = step.learner
         assert isinstance(learner, _FreshnessLearner)
         assert learner.fresh == [True, fresh, fresh]
+        assert learner.begun == [(step, epoch) for epoch in range(3)]
         assert len(step.rollout.slots) == num_slots
         horizon = config.rollout.horizon
         assert all(
@@ -2102,8 +2323,11 @@ def test_a_slot_without_every_learner_input_yields_no_contexts() -> None:
         storage.close()
 
 
-def test_the_default_learner_is_pufferlibs_windows() -> None:
-    assert isinstance(CraftaxTrainStep.Config().learner, AgentWindows.Config)
+def test_the_defaults_are_pufferlibs_windows_and_the_triton_scan() -> None:
+    config = CraftaxTrainStep.Config()
+    assert isinstance(config.learner, AgentWindows.Config)
+    assert isinstance(config.model, MinGRUPolicy.Config)
+    assert isinstance(config.model.block.scan, TritonScan.Config)
 
 
 def test_an_infinite_reward_clip_leaves_the_rewards_as_they_are() -> None:
@@ -2132,7 +2356,11 @@ def test_the_fp32_cosine_runs_from_the_fp32_base_to_the_minimum() -> None:
     # cos(pi / 2) is 6e-17, which fp32 rounds away: exactly half the base.
     assert cosine_annealing_fp32(base, 0.0, 3331, 6662) == single / 2
     assert cosine_annealing_fp32(base, 0.0, 6662, 6662) == 0.0
-    assert cosine_annealing_fp32(1.0, 0.25, 8, 8) == 0.25
+    assert [cosine_annealing_fp32(1.0, 0.25, step, 8) for step in (0, 4, 8)] == [
+        1.0,
+        0.625,
+        0.25,
+    ]
 
 
 def test_the_fp32_cosine_is_not_the_default_schedule_rounded() -> None:

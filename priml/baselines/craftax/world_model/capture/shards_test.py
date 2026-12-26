@@ -8,12 +8,13 @@ recorder's thread and the writer's encoders alike.
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, override
 
 import dataclasses
 import functools
 import threading
 
+import numpy as np
 import pytest
 import torch
 
@@ -21,7 +22,9 @@ from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
+    FloorTrace,
     read_manifest,
+    read_records,
     read_summaries,
     write_replay_shard,
 )
@@ -36,11 +39,16 @@ from priml.baselines.craftax.world_model.snapshots import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
     from concurrent.futures import Future
     from pathlib import Path
 
-    from priml.baselines.craftax.world_model.archive import Episode, ReplayEpisode
+    from priml.baselines.craftax.world_model.archive import (
+        Episode,
+        ManifestLine,
+        ReplayEpisode,
+    )
+    from priml.baselines.craftax.world_model.capture.shards import ShardStream
 
 
 _DECISIONS: Final = 1
@@ -208,6 +216,119 @@ def test_the_raw_buffer_blocks_the_caller_until_encoding_frees_it(
         writer.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("buffer_decisions", "episodes"),
+    [(2 * _DECISIONS, 2), (0, 1)],
+    ids=["exactly-full", "larger-than-the-buffer"],
+)
+def test_an_episode_that_fits_or_waits_alone_is_admitted_at_once(
+    tmp_path: Path,
+    gate: dict[int, threading.Event],
+    buffer_decisions: int,
+    episodes: int,
+) -> None:
+    gate[0] = threading.Event()
+    writer = ShardWriter(
+        provenance={},
+        stride=256,
+        compressors=2,
+        buffer_decisions=buffer_decisions,
+    )
+    try:
+        stream = writer.stream(tmp_path, index=0, threshold=1 << 30)
+        adding = threading.Thread(target=_add_recorded, args=(stream, episodes))
+        adding.start()
+        adding.join(timeout=5)
+        admitted = not adding.is_alive()
+        gate[0].set()
+        adding.join()
+        stream.close_shard()
+        ((_, line),) = writer.finish()
+    finally:
+        writer.shutdown()
+    assert admitted
+    assert line.episodes == episodes
+    assert writer.raw == 0
+
+
+def test_each_shard_closes_at_its_threshold_and_counts_from_the_streams_index(
+    tmp_path: Path,
+    writer: ShardWriter,
+) -> None:
+    stream = writer.stream(tmp_path, index=4, threshold=2 * _DECISIONS)
+    _add_recorded(stream, 5)
+    stream.close_shard()
+    assert [(line.shard, line.decisions) for _, line in writer.finish()] == [
+        ("shard-000004", 2 * _DECISIONS),
+        ("shard-000005", 2 * _DECISIONS),
+        ("shard-000006", _DECISIONS),
+    ]
+
+
+def test_a_shutdown_drops_the_encodings_not_started_and_waits_for_the_one_that_is(
+    tmp_path: Path,
+    gate: dict[int, threading.Event],
+) -> None:
+    encoding = gate[0] = _Gate()
+    writer = ShardWriter(provenance={}, stride=256, compressors=1, buffer_decisions=10)
+    stream = writer.stream(tmp_path, index=0, threshold=1 << 30)
+    _add_recorded(stream, 2)
+    held, queued = stream.pending
+    dropped = _settled(queued)
+    assert encoding.reached.wait(timeout=60)
+    stopping = threading.Thread(target=writer.shutdown, daemon=True)
+    stopping.start()
+    assert dropped.wait(timeout=5)
+    assert queued.cancelled()
+    stopping.join(timeout=0.02)
+    assert stopping.is_alive(), "the running encoding was not waited for"
+    gate[0].set()
+    stopping.join(timeout=5)
+    assert not stopping.is_alive()
+    assert held.done()
+
+
+def test_a_shutdown_drops_the_shards_not_started_and_waits_for_the_one_that_is(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writing, written = threading.Event(), threading.Event()
+    held = functools.partial(_held_write, writing, written)
+    monkeypatch.setattr(shards, "write_replay_shard", held)
+    writer = ShardWriter(provenance={}, stride=256, compressors=1, buffer_decisions=10)
+    stream = writer.stream(tmp_path, index=0, threshold=1)
+    _add_recorded(stream, 2)
+    _, second = writer.shards
+    dropped = _settled(second)
+    assert writing.wait(timeout=60)
+    stopping = threading.Thread(target=writer.shutdown, daemon=True)
+    stopping.start()
+    try:
+        assert dropped.wait(timeout=5)
+        assert second.cancelled()
+        stopping.join(timeout=0.02)
+        assert stopping.is_alive(), "the shard being written was not waited for"
+    finally:
+        written.set()
+    stopping.join()
+    assert [line.shard for line in read_manifest(tmp_path)] == ["shard-000000"]
+    assert writer.failure is None
+
+
+def test_a_truncated_branch_keeps_its_origin_and_its_cut(
+    tmp_path: Path,
+    writer: ShardWriter,
+) -> None:
+    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 2)):
+        branch = _truncated_branch()
+        writer.stream(tmp_path, index=0, threshold=1).add(branch)
+        ((directory, line),) = writer.finish()
+    summaries = read_summaries(directory, line)
+    (record,) = read_records(directory, line, summaries=summaries)
+    assert record.truncated
+    assert record.origin == branch.origin
+
+
 def test_closing_a_shard_with_no_episodes_publishes_nothing(
     tmp_path: Path,
     writer: ShardWriter,
@@ -309,6 +430,75 @@ def test_a_shard_queued_behind_a_failed_one_is_not_written(
         writer.finish()
     assert not read_manifest(tmp_path)
     assert not writer.published
+
+
+def _add_recorded(stream: ShardStream, episodes: int) -> None:
+    """Add episodes 0 up to ``episodes`` in turn."""
+    for ordinal in range(episodes):
+        stream.add(_captured(_recorded(ordinal)))
+
+
+class _Gate(threading.Event):
+    """An event that sets ``reached`` as a thread comes to wait for it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reached = threading.Event()
+
+    @override
+    def wait(self, timeout: float | None = None) -> bool:
+        self.reached.set()
+        return super().wait(timeout)
+
+
+def _settled(future: Future[ReplayEpisode] | Future[None]) -> threading.Event:
+    """Return an event set as ``future`` ends; ``futures.wait`` misses a cancelled one."""
+    settled = threading.Event()
+    future.add_done_callback(lambda _: settled.set())
+    return settled
+
+
+def _held_write(
+    writing: threading.Event,
+    written: threading.Event,
+    directory: Path,
+    *,
+    index: int,
+    episodes: Sequence[ReplayEpisode],
+    stride: int,
+    provenance: dict[str, str],
+) -> ManifestLine:
+    """Run ``write_replay_shard`` once ``written`` is set, setting ``writing`` before."""
+    writing.set()
+    written.wait()
+    return write_replay_shard(
+        directory,
+        index=index,
+        episodes=episodes,
+        stride=stride,
+        provenance=provenance,
+    )
+
+
+def _truncated_branch() -> Captured:
+    """Return a branch from its world's own reset, cut after one of its two decisions."""
+    whole = replay.record(world_seed=7, sampling_seed=7, max_decisions=2)
+    cut, _ = replay.load(
+        replay.xor_bytes(
+            replay.save(*replay.reset_world(7)),
+            right=replay.origin(whole, decision=1),
+        ),
+    )
+    last = np.array([replay.fnv1a_numba(cut.view(np.uint8))], dtype=np.uint64)
+    return Captured(
+        receipt=whole.receipt,
+        actions=whole.actions[:1],
+        hashes=torch.cat([whole.hashes[:1], torch.from_numpy(last.view(np.int64))]),
+        floors=FloorTrace(changes=((0, 0),), died=False),
+        summary={"episode": 0},
+        origin=bytes(replay.SNAPSHOT_BYTES),
+        truncated=True,
+    )
 
 
 def _noting_wait(

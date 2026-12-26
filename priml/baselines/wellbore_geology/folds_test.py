@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 import numpy as np
 import pytest
+import torch
 
 from priml.baselines.wellbore_geology.folds import (
     AnisotropicMetric,
@@ -22,7 +24,10 @@ from priml.baselines.wellbore_geology.folds import (
     lloyd,
     stratified_folds,
 )
+from priml.testing.golden import assert_tensor_golden
 
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -149,7 +154,59 @@ def test_geographic_population_requirements_and_single_well() -> None:
     singleton = GeographicCV.Config().make().split(values[:1])
     assert len(singleton) == 1
     np.testing.assert_array_equal(singleton[0][0], [0])
-    assert singleton[0][1].size == 0
+    np.testing.assert_array_equal(
+        singleton[0][1],
+        np.empty(0, dtype=np.int64),
+        strict=True,
+    )
+
+
+def test_split_clusters_with_its_own_seed() -> None:
+    index = np.arange(72, dtype=np.float64)
+    grid = np.column_stack((index % 8, index // 8))
+    splits: list[list[object]] = []
+    for seed in (1, 2):
+        config = GeographicCV.Config(clusters=5, folds=2, repeats=1, cluster_seed=seed)
+        labels = kmeans(
+            grid,
+            clusters=5,
+            seed=seed,
+            extra_trials=config.extra_trials,
+            tolerance=config.tolerance,
+            max_iterations=config.max_iterations,
+        ).labels
+        expected = stratified_folds(labels, folds=2, seed=config.split_seed)
+        splits.append([held.tolist() for _, held in config.make().split(grid)])
+        assert splits[-1] == [held.tolist() for _, held in expected]
+    assert splits[0] != splits[1]
+
+
+def test_a_cluster_with_one_member_per_fold_is_enough() -> None:
+    pairs = np.asarray([[0, 0], [0, 1], [90, 0], [90, 1]], dtype=np.float64)
+    config = GeographicCV.Config(clusters=2, folds=2, repeats=1)
+    for training, validation in config.make().split(pairs):
+        assert (validation < 2).sum() == (training < 2).sum() == 1
+
+
+def test_wells_at_one_place_leave_a_cluster_empty() -> None:
+    config = GeographicCV.Config(clusters=2, folds=2, repeats=1)
+    with pytest.raises(ValueError, match="one member per fold"):
+        config.make().split(np.zeros((4, 2)))
+
+
+def test_a_class_smaller_than_the_folds_is_still_held_out_once() -> None:
+    labels = np.asarray([4, 4, 4, 9], dtype=np.int64)
+    splits = stratified_folds(labels, folds=2, seed=0)
+    held = np.concatenate([validation for _, validation in splits])
+    np.testing.assert_array_equal(np.sort(held), np.arange(4))
+    assert [len(validation) for _, validation in splits] == [2, 2]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_greedy_seeding_tells_groups_less_than_one_apart(seed: int) -> None:
+    points = np.asarray([[-0.25, 0], [-0.24, 0], [0.24, 0], [0.25, 0]])
+    centers = greedy_centers(points, clusters=2, seed=seed, extra_trials=30)
+    assert np.sign(centers[:, 0]).sum() == 0
 
 
 def test_lloyd_rescues_empty_centers_and_preserves_input() -> None:
@@ -179,6 +236,40 @@ def test_rescue_gives_tied_farthest_points_to_empty_centers_in_row_order() -> No
     np.testing.assert_array_equal(result.labels, [0, 0, 1, 2])
 
 
+def test_rescue_moves_the_points_farthest_from_their_own_center() -> None:
+    points = np.asarray([[1, 0], [2, 0], [5, 0], [-4, 0]], dtype=np.float64)
+    result = lloyd(
+        points,
+        centers=np.asarray([[1, 0]] * 3, dtype=np.float64),
+        tolerance=0,
+        max_iterations=1,
+    )
+    np.testing.assert_array_equal(result.centers, [[1.5, 0], [-4, 0], [5, 0]])
+    np.testing.assert_array_equal(result.labels, [0, 0, 2, 1])
+
+
+def test_an_empty_center_joins_the_largest_cluster_when_no_point_is_away() -> None:
+    result = lloyd(
+        np.asarray([[5, 0], [1, 0], [1, 0]], dtype=np.float64),
+        centers=np.asarray([[5, 0], [1, 0], [9, 0]], dtype=np.float64),
+        tolerance=0,
+        max_iterations=1,
+    )
+    np.testing.assert_array_equal(result.centers, [[5, 0], [1, 0], [1, 0]])
+    np.testing.assert_array_equal(result.labels, [0, 1, 1])
+
+
+def test_lloyd_runs_until_the_labels_settle_and_stops_on_unmoved_centers() -> None:
+    points = np.asarray([[0, 0], [1, 0], [2, 0], [3, 0], [4, 0], [12, 0]])
+    centers = np.asarray([[0, 0], [1, 0]], dtype=np.float64)
+    settled = lloyd(points, centers=centers, tolerance=0, max_iterations=300)
+    np.testing.assert_array_equal(settled.centers, [[2, 0], [12, 0]])
+    np.testing.assert_array_equal(settled.labels, [0, 0, 0, 0, 0, 1])
+    assert settled.iterations > 2
+    again = lloyd(points, centers=settled.centers, tolerance=0, max_iterations=300)
+    assert again.iterations == 1
+
+
 def test_lloyd_termination_and_equal_distance_choose_first_center() -> None:
     points = np.asarray([[0, 0], [1, 0], [3, 0], [7, 0]], dtype=np.float64)
     centers = np.asarray([[0, 0], [2, 0]], dtype=np.float64)
@@ -189,6 +280,7 @@ def test_lloyd_termination_and_equal_distance_choose_first_center() -> None:
     complete = lloyd(points, centers=centers, tolerance=0, max_iterations=300)
     assert complete.iterations == 2
     np.testing.assert_array_equal(complete.centers, short.centers)
+    np.testing.assert_array_equal(complete.labels, short.labels)
 
 
 def test_kmeans_tolerance_uses_feature_variance_and_needs_multiple_updates() -> None:
@@ -235,6 +327,15 @@ def test_support_cap_keeps_the_points_nearest_any_query_bin() -> None:
     )
     np.testing.assert_array_equal(selected.is_prefix, [True] * 2 + [False] * 6)
     np.testing.assert_array_equal(selected.values[:, 1], [0] * 2 + [10] * 6)
+
+
+def test_one_neighbor_well_builds_as_if_it_were_the_only_support() -> None:
+    prior = GeographicPrior.Config(neighbor_wells=1).make()
+    query, near, far = _sloped_wells()
+    chosen = prior.build([far, near], queries=[query], leave_one_out=False)["well0"]
+    alone = prior.build([near], queries=[query], leave_one_out=False)["well0"]
+    for name, values in alone.diagnostics.items():
+        np.testing.assert_array_equal(chosen.diagnostics[name], values)
 
 
 def test_nearest_points_sort_by_distance_and_keep_ties_in_row_order() -> None:
@@ -347,6 +448,88 @@ def test_metric_promotes_before_rotation_without_mutating_coordinates() -> None:
     np.testing.assert_array_equal(points, np.arange(6, dtype=np.float32).reshape(3, 2))
 
 
+def test_metric_rotates_then_shortens_the_first_axis() -> None:
+    result = AnisotropicMetric.Config(angle_degrees=30, ratio=2).make()(
+        np.asarray([[2, 1], [0, 4]], dtype=np.float32),
+    )
+    root = 3**0.5
+    np.testing.assert_allclose(
+        result,
+        [[(root + 0.5) / 2, root / 2 - 1], [1, 2 * root]],
+        rtol=1e-14,
+    )
+
+
+def test_a_plane_exactly_at_its_eigenvalue_and_gradient_limits_is_accepted() -> None:
+    equations = np.asarray([[[1, 0, 0.5, 9, 9], [0, 1, 0.5, 9, 9]]], dtype=np.float64)
+    plane = RobustPlane.Config(
+        ridge_fraction=0.5,
+        min_eigenvalue_ratio=1.0,
+        max_gradient=0.25,
+        iterations=0,
+    ).make()
+    fitted = plane(np.array([[1.0, 1.0]]), equations)
+    np.testing.assert_array_equal(fitted, [[0.25, 0.25]])
+
+
+def test_plane_fits_each_query_as_its_own_ridge_regression() -> None:
+    rng = np.random.RandomState(0)
+    spread = np.where(np.arange(60) % 2, 2 * np.pi, 0.2)[:, None]
+    angle = 0.7 + rng.uniform(size=(60, 5)) * spread
+    along = np.stack((np.cos(angle), np.sin(angle)), axis=2)
+    step = along @ np.asarray([0.2, -0.1]) + rng.normal(size=(60, 5)) / 20
+    step[-1] *= 100
+    equations = np.concatenate(
+        (along, step[:, :, None], step[:, :, None] * along),
+        axis=2,
+    )
+    weights = rng.uniform(0.1, 3, size=(60, 5))
+    config = RobustPlane.Config(min_eigenvalue_ratio=0.2)
+    expected = [
+        _reweighted_plane(weights[query, :], equations[query, :, :], config=config)
+        for query in range(len(weights))
+    ]
+    np.testing.assert_allclose(config.make()(weights, equations), expected, rtol=1e-9)
+
+
+def _reweighted_plane(
+    weights: NDArray[np.float64],
+    equations: NDArray[np.float64],
+    *,
+    config: RobustPlane.Config,
+) -> NDArray[np.float64]:
+    """Return one query's gradient after its Tukey reweighting."""
+    gradient = _ridge_plane(weights, equations, config=config)
+    predicted = (equations[:, :2] * gradient).sum(axis=1)
+    residual = np.abs(equations[:, 2] - predicted) / config.robust_scale
+    tukey = weights * np.square(np.maximum(1 - np.square(residual), 0))
+    return _ridge_plane(
+        tukey if np.count_nonzero(tukey) else weights,
+        equations,
+        config=config,
+    )
+
+
+def _ridge_plane(
+    weights: NDArray[np.float64],
+    equations: NDArray[np.float64],
+    *,
+    config: RobustPlane.Config,
+) -> NDArray[np.float64]:
+    """Return one query's ridge gradient, or its mean tangent past either limit."""
+    share = weights / weights.sum()
+    design = equations[:, :2]
+    moment = design.T @ (share[:, None] * design)
+    spectrum = np.linalg.eigvalsh(moment)
+    smaller, larger = float(spectrum.flat[0]), float(spectrum.flat[1])
+    ridge = config.ridge_fraction * (smaller + larger) * np.eye(2)
+    plane = np.linalg.solve(moment + ridge, design.T @ (share * equations[:, 2]))
+    steep = np.count_nonzero(np.abs(plane) > config.max_gradient)
+    if steep or smaller / larger < config.min_eigenvalue_ratio:
+        return (share[:, None] * equations[:, 3:]).sum(axis=0)
+    return plane
+
+
 @pytest.mark.parametrize(
     ("rise", "iterations", "gradient"),
     [(1, 0, (5 / 32, 1 / 32)), (2, 0, (1 / 4, 1 / 8)), (1, 1, (9 / 25, 9 / 50))],
@@ -390,6 +573,27 @@ def test_support_points_skip_surface_jumps_and_keep_only_the_prefix_tail() -> No
     np.testing.assert_array_equal(prefix.is_prefix, [True])
 
 
+def test_a_surface_step_equal_to_the_limit_is_accepted() -> None:
+    query, *support = _sloped_wells()
+    prior = GeographicPrior.Config(surface_jump_limit=1 / 16).make()
+    result = prior.build(support, queries=[query], leave_one_out=False)["well0"]
+    assert np.isfinite(result.values).all()
+
+
+def test_a_support_well_with_one_surface_step_is_enough() -> None:
+    query, other, _ = _sloped_wells()
+    result = (
+        GeographicPrior.Config()
+        .make()
+        .build(
+            [replace(other, suffix_start=len(other.md) - 1)],
+            queries=[replace(query, suffix_start=1)],
+            leave_one_out=False,
+        )["well0"]
+    )
+    assert np.isfinite(result.values).all()
+
+
 def test_query_interpolates_bin_gradients_onto_rows_and_integrates_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -413,6 +617,25 @@ def test_query_interpolates_bin_gradients_onto_rows_and_integrates_them(
         result.values,
         expected.astype(np.float32),
         strict=True,
+    )
+
+
+def test_geographic_prior_golden(regenerate_b4b: bool) -> None:
+    config = GeographicPrior.Config(neighbor_wells=2, point_neighbors=4)
+    config.train_bin_size = config.query_bin_size = config.prefix_bin_size = 2
+    wells = geographical_wells()
+    surfaces = config.make().build(wells, queries=wells, leave_one_out=True)
+    assert_tensor_golden(
+        _CWD / "testdata" / "geographic_prior.pt",
+        {
+            f"{well}/{name}": torch.from_numpy(values)
+            for well, surface in surfaces.items()
+            for name, values in {
+                "values": surface.values,
+                **surface.diagnostics,
+            }.items()
+        },
+        regenerate=regenerate_b4b,
     )
 
 

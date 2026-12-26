@@ -251,15 +251,18 @@ def test_writer_keeps_every_row_duplicate_and_manifest(
     monkeypatch.setattr(identity_data, "IdentityChemistry", _Recorder)
     strings = ["a", "bb", "bad", "a", "ccc", "bb", "a"]
     source, output = tmp_path / "input.parquet", tmp_path / "nested" / "prepared"
-    parquet.write_table(Table.from_pydict({"smiles": strings}), source)
+    parquet.write_table(
+        Table.from_pydict({"unrelated": list(range(7)), "smiles": strings}),
+        source,
+    )
     identity_data.prepare_identity(
         source,
         output=output,
         version=IDENTITY_RDKIT,
-        batch_rows=3,
+        batch_rows=1,
     )
     metadata = parquet.ParquetFile(output / "molecules.parquet")
-    assert metadata.num_row_groups == 3
+    assert metadata.num_row_groups == 7
     rows = metadata.read().to_pylist()
     assert [dict(row) for row in rows] == [dict(_row(text)) for text in strings]
     fingerprints = cast("NDArray[np.uint8]", np.load(output / "fingerprints.npy"))

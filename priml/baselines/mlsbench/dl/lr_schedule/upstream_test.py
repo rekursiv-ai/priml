@@ -11,7 +11,9 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.lr_schedule import upstream
@@ -19,7 +21,8 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
+from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
 
 
 if TYPE_CHECKING:
@@ -31,7 +34,7 @@ GET_LR: Final = (
 """The two lines of the stand-in's schedule, which the baselines' edits replace."""
 
 SCRIPT: Final = (
-    VISION_SCRIPT.replace(
+    SETTINGS_SCRIPT.replace(
         "def compute_loss(logits, targets, config):\n"
         "    return F.cross_entropy(logits, targets)\n",
         GET_LR,
@@ -53,7 +56,8 @@ SCRIPT: Final = (
         "        best = max(best, evaluate(model, test_loader, None, config)[1])\n"
         "        scheduler.step()\n",
         "        for group in optimizer.param_groups:\n"
-        '            group["lr"] = get_lr(epoch, args.epochs, 0.1, {})\n'
+        '            config = {"arch": args.arch, "dataset": args.dataset}\n'
+        '            group["lr"] = get_lr(epoch, args.epochs, 0.1, config)\n'
         "        train_epoch(model, train_loader, criterion, optimizer, None)\n"
         "        best = max(best, evaluate(model, test_loader, criterion, None)[1])\n",
     )
@@ -113,11 +117,13 @@ def test_each_variant_carries_its_baselines_schedule(tmp_path: Path) -> None:
 def test_lockstep_sets_the_rate_before_each_update(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     trace = vision_upstream.trace_main(variants["constant"])
-    record, states = upstream.upstream_lockstep(
-        variants["one_cycle"],
-        "one_cycle",
-        trace,
-    )
+    script = variants["one_cycle"]
+    task = vision_upstream.narrowed(script, upstream.Script)
+    spy = EpochSpy(task.train_epoch)
+    with mock.patch.object(task, "train_epoch", spy):
+        record, states = upstream.upstream_lockstep(script, "one_cycle", trace)
+    assert spy.rates == [0.1, 0.2]
+    assert spy.devices == [torch.device("cpu")] * reference.STEPS
     assert record["lockstep/one_cycle/lr"].tolist() == [0.1, 0.2]
     assert record["lockstep/one_cycle/loss"].shape == (reference.STEPS,)
     assert record["lockstep/one_cycle/probe"].shape == (
@@ -145,18 +151,40 @@ def test_lockstep_builds_its_optimizer_from_mains_settings(tmp_path: Path) -> No
     )
 
 
+@pytest.mark.parametrize(
+    ("arch", "dataset"),
+    [("mobilenetv2", "fmnist"), ("resnet20", "cifar10")],
+)
 def test_a_setting_lockstep_tells_get_lr_the_setting_and_keys_under_it(
+    arch: str,
+    dataset: str,
     tmp_path: Path,
 ) -> None:
     variants = scripts(tmp_path)
     trace = vision_upstream.trace_main(variants["constant"])
-    record, states = upstream.upstream_lockstep(
-        variants["one_cycle"],
-        "one_cycle",
-        trace,
-        setting="resnet20-cifar10",
-    )
-    prefix = "settings/resnet20-cifar10/lockstep/one_cycle/"
+    script = variants["one_cycle"]
+    task = vision_upstream.narrowed(script, upstream.Script)
+    build, schedule = Recording(script.build_model), Recording(task.get_lr)
+    with (
+        mock.patch.object(script, "build_model", build),
+        mock.patch.object(task, "get_lr", schedule),
+    ):
+        record, states = upstream.upstream_lockstep(
+            script,
+            "one_cycle",
+            trace,
+            setting=f"{arch}-{dataset}",
+        )
+    # ``tiny_model`` builds a ResNet from its class, not by ``build_model``.
+    if arch == "resnet20":
+        assert build.calls == []
+    else:
+        assert build.calls == [((arch, reference.CLASSES), {})]
+    config = {"arch": arch, "dataset": dataset}
+    assert schedule.calls == [
+        ((epoch, reference.EPOCHS, 0.1, config), {}) for epoch in range(reference.STEPS)
+    ]
+    prefix = f"settings/{arch}-{dataset}/lockstep/one_cycle/"
     assert set(record) == {f"{prefix}{k}" for k in ("lr", "loss", "logits", "probe")}
     assert record[f"{prefix}lr"].tolist() == [0.1, 0.2]
     assert len(states) == reference.STEPS
@@ -174,6 +202,29 @@ def test_each_settings_schedules_are_traced_per_variant(tmp_path: Path) -> None:
     assert record["settings/resnet20-cifar10/schedule/constant"].dtype == torch.float64
 
 
+def setting_rate(
+    epoch: int,
+    total_epochs: int,
+    base_lr: float,
+    config: dict[str, str],
+) -> float:
+    """Stand in for a script's ``get_lr``: one rate per network and dataset."""
+    del epoch, total_epochs, base_lr
+    rates = {("resnet20", "cifar10"): 0.25, ("mobilenetv2", "fmnist"): 0.5}
+    return rates[config["arch"], config["dataset"]]
+
+
+def test_a_settings_schedule_is_traced_at_its_network_and_dataset(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["constant"]
+    settings = ["resnet20-cifar10", "mobilenetv2-fmnist"]
+    with mock.patch.object(script, "get_lr", setting_rate):
+        record = upstream.upstream_setting_schedules({"constant": script}, settings)
+    rates = [record[f"settings/{setting}/schedule/constant"] for setting in settings]
+    assert [rate.unique().tolist() for rate in rates] == [[0.25], [0.5]]
+
+
 def test_the_record_holds_every_schedule_and_the_optimizer(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     traces = {
@@ -188,6 +239,11 @@ def test_the_record_holds_every_schedule_and_the_optimizer(tmp_path: Path) -> No
         f"schedule/{name}" for name in variants
     }
     assert record["optimizer/settings"].shape == (len(upstream.SETTINGS),)
+    assert record["best/accuracy"].item() == traces["constant"].best
+    assert {
+        record[key].dtype
+        for key in ("schedule/constant", "optimizer/settings", "best/accuracy")
+    } == {torch.float64}
     assert "lockstep/cosine/lr" in record
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import functools
 
@@ -22,6 +23,7 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
 from priml.baselines.mlsbench.tl.membership_inference_defense import reference
+from priml.baselines.mlsbench.tl.membership_inference_defense.data import SPLITS
 from priml.baselines.mlsbench.tl.membership_inference_defense.metrics import (
     MembershipInference,
 )
@@ -33,6 +35,10 @@ from priml.testing.golden import mismatches, read_tensors
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from priml.baselines.mlsbench.tl.membership_inference_defense.experiments import (
+        MembershipTrainLoop,
+    )
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -115,19 +121,38 @@ def test_each_settings_network_initializes_and_runs_as_the_driver(key: str) -> N
     )
 
 
-def test_the_network_record_covers_every_setting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def record(setting: str, factory: object, *, key: str) -> dict[str, torch.Tensor]:
-        del factory
-        return {f"settings/{key}/{setting}": torch.zeros(1)}
+def test_the_network_record_covers_every_setting() -> None:
+    with mock.patch.object(vision_reference, "setting_record", _named_setting):
+        assert set(reference.network_record()) == {
+            "exp000/resnet20-cifar10/exp000",
+            "exp005/vgg16bn-cifar100/exp005",
+            "exp010/mobilenetv2-fmnist/exp010",
+        }
 
-    monkeypatch.setattr(vision_reference, "setting_record", record)
-    assert set(reference.network_record()) == {
-        "settings/exp000/resnet20-cifar10",
-        "settings/exp005/vgg16bn-cifar100",
-        "settings/exp010/mobilenetv2-fmnist",
+
+def _named_setting(
+    setting: str,
+    factory: Callable[[], MembershipTrainLoop],
+    *,
+    key: str,
+) -> dict[str, torch.Tensor]:
+    return {f"{key}/{setting}/{factory().experiment_name}": torch.zeros(1)}
+
+
+def test_the_attack_logits_cover_the_evaluation_splits_in_order() -> None:
+    assert tuple(reference.attack_logits()) == SPLITS
+
+
+def test_the_unaugmented_training_pipeline_is_the_test_pipeline() -> None:
+    record = reference.pipeline_record()
+    assert record.keys() == {
+        "pipeline/cifar10/train",
+        "pipeline/cifar10/augment",
+        "pipeline/cifar10/test",
     }
+    train, test = record["pipeline/cifar10/train"], record["pipeline/cifar10/test"]
+    assert torch.equal(train, test)
+    assert not torch.equal(record["pipeline/cifar10/augment"], test)
 
 
 @pytest.mark.parametrize("name", list(reference.DEFENSES))
@@ -164,7 +189,7 @@ def test_the_record_joins_every_component(
 ) -> None:
     def fake(name: str) -> Callable[..., dict[str, torch.Tensor]]:
         def record(*args: object) -> dict[str, torch.Tensor]:
-            return {f"{name}{args[:1]}": torch.zeros(1)}
+            return {f"{name}{args}": torch.zeros(1)}
 
         return record
 
@@ -187,8 +212,10 @@ def test_the_record_joins_every_component(
     keys = set(reference.port_record(tmp_path))
     assert {key.split("(")[0] for key in keys} == set(parts)
     assert {k for k in keys if k.startswith("lockstep")} == {
-        f"lockstep_record({name!r},)" for name in reference.DEFENSES
+        f"lockstep_record{(name, tmp_path)}" for name in reference.DEFENSES
     }
+    assert f"split_record({vision_reference.LOADER_IMAGES},)" in keys
+    assert f"augment_record({torch.zeros(1)},)" in keys
 
 
 def test_the_port_reaches_the_drivers_random_call_sites(tmp_path: Path) -> None:

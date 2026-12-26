@@ -298,6 +298,15 @@ def test_preprocess_images_lifts_uint8_to_the_float_range() -> None:
     assert out[0, 0, 0].tolist() == [-1.0, 1.0]
 
 
+def test_preprocess_images_lifts_uint8_to_the_default_dtype() -> None:
+    x = torch.tensor([0, 255], dtype=torch.uint8).repeat(5, 3, 4, 1)
+
+    y = preprocess_images(x, size=(4, 2))
+
+    assert y.dtype == torch.get_default_dtype()
+    assert torch.equal(y, torch.tensor([-1.0, 1.0]).expand(5, 3, 4, 2))
+
+
 def test_preprocess_images_rejects_other_integer_and_non_nchw_inputs() -> None:
     with pytest.raises(TypeError, match="float type"):
         preprocess_images(torch.zeros(2, 3, 4, 5, dtype=torch.int32), size=(2, 3))

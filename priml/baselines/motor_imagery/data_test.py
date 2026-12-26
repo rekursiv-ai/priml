@@ -59,10 +59,11 @@ def test_window_alignment_retains_trial_ids_and_short_test_padding() -> None:
     trial = np.arange(21, dtype=np.float64).reshape(7, 3)
     actual = processor.windows(trial, pad_short=False)
     assert np.array_equal(actual, np.stack([trial[:5].T, trial[2:].T]))
-    short = processor.windows(trial[:3], pad_short=True)
-    assert np.array_equal(short[0, :, :3], trial[:3].T)
-    assert np.array_equal(short[0, :, 3:], np.zeros((3, 2)))
-    assert len(processor.windows(trial[:3], pad_short=False)) == 0
+    short = processor.windows(trial[:4], pad_short=True)
+    assert np.array_equal(short[0, :, :4], trial[:4].T)
+    assert short.shape == (1, 3, 5)
+    assert not short[0, :, 4:].any()
+    assert processor.windows(trial[:4], pad_short=False).shape == (0, 3, 5)
 
 
 def test_subject_split_keeps_every_window_of_a_person_together() -> None:
@@ -81,13 +82,24 @@ def test_subject_split_keeps_every_window_of_a_person_together() -> None:
 
 
 def test_submission_uses_official_ids_labels_and_fails_on_count(tmp_path: Path) -> None:
-    output = tmp_path / "submission.csv"
-    write_submission(output, probabilities=[0.2, 0.5], expected_rows=2)
-    assert output.read_text() == "ID,TARGET\n0,rest\n1,move\n"
+    output = tmp_path / "fresh" / "nested" / "submission.csv"
+    write_submission(output, probabilities=[0.2, 0.5, 0.0, 1.0], expected_rows=4)
+    assert output.read_bytes() == b"ID,TARGET\n0,rest\n1,move\n2,rest\n3,move\n"
+    write_submission(output, probabilities=[0.7], expected_rows=1)
+    assert output.read_bytes() == b"ID,TARGET\n0,move\n"
     with pytest.raises(ValueError, match="rows"):
         write_submission(output, probabilities=[0.2], expected_rows=2)
+
+
+@pytest.mark.parametrize("probability", [math.nan, math.inf, -0.1, 1.1])
+def test_submission_refuses_a_value_that_is_no_probability(
+    tmp_path: Path,
+    probability: float,
+) -> None:
+    output = tmp_path / "submission.csv"
     with pytest.raises(ValueError, match="finite"):
-        write_submission(output, probabilities=[float("nan")], expected_rows=1)
+        write_submission(output, probabilities=[0.5, probability], expected_rows=2)
+    assert not output.exists()
 
 
 def test_exp000_filter_composes_notch_then_bandpass_and_removes_dc() -> None:
@@ -143,6 +155,7 @@ def test_notch_zeroes_its_center_and_passes_dc_and_nyquist(
     assert denominator[0] == 1
     assert denominator[1] == numerator[1]
     assert denominator[2] == 2 * numerator[0] - 1
+    assert abs(cast(float, denominator[2])) < 1
     assert (
         abs(
             _response(
@@ -159,6 +172,17 @@ def test_notch_zeroes_its_center_and_passes_dc_and_nyquist(
             _response(numerator, denominator=denominator, hz=hz, rate=sample_rate),
         )
         assert abs(gain - 1) < 1e-15
+
+
+def test_notch_halves_power_at_edges_one_quality_width_apart() -> None:
+    numerator, denominator = _notch(16.0, quality=5.0, sample_rate=64.0)
+    center = 2 * math.pi * 16 / 64
+    half_width = center / 5 / 2
+    middle = math.acos(math.cos(center) * math.cos(half_width))
+    for edge in (middle - half_width, middle + half_width):
+        hz = edge * 64 / (2 * math.pi)
+        gain = abs(_response(numerator, denominator=denominator, hz=hz, rate=64.0))
+        assert abs(gain * gain - 0.5) < 1e-12
 
 
 def test_notch_at_zero_and_nyquist_is_a_double_real_zero() -> None:
@@ -339,6 +363,31 @@ def test_loaders_and_checkpoint_contract() -> None:
         WindowData(cfg.finalized(), trials=trials).train_dataloader()
 
 
+def test_training_shuffles_every_window_of_exactly_one_batch() -> None:
+    cfg = WindowData.Config()
+    cfg.batch_size = 8
+    windows = torch.arange(8 * 3 * 2).reshape(8, 3, 2)
+    trials = [Trial(subject="S002", trial_id=0, label=1, windows=windows)]
+    loader = WindowData(cfg.finalized(), trials=trials).train_dataloader()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        (batch,) = loader
+    order = batch["media"][:, 0, 0, 0]
+    assert torch.equal(order.sort().values, windows[:, 0, 0])
+    assert not torch.equal(order, windows[:, 0, 0])
+
+
+def test_batch_counts_stay_on_the_cpu_whatever_the_ambient_device() -> None:
+    cfg = WindowData.Config()
+    cfg.batch_size = 2
+    cfg.validation_subjects = ["S002"]
+    trials = [Trial(subject="S002", trial_id=0, label=1, windows=torch.zeros(4, 3, 5))]
+    batches = iter(WindowData(cfg.finalized(), trials=trials).eval_dataloader())
+    next(batches)
+    with torch.device("meta"):
+        assert next(batches)["valid_count"].device.type == "cpu"
+
+
 def test_dataset_preserves_every_value_axis_label_id_and_eval_batch() -> None:
     first = torch.arange(4 * 3 * 7, dtype=torch.float64).reshape(4, 3, 7)
     second = torch.arange(5 * 3 * 7, dtype=torch.float64).reshape(5, 3, 7) + 100
@@ -423,9 +472,16 @@ def test_cpu_storage_rejects_a_trial_without_materialized_values() -> None:
 @pytest.mark.parametrize("field", ["window_size", "window_step"])
 def test_window_geometry_must_advance(field: str) -> None:
     cfg = Preprocessing.Config()
+    cfg.window_size = cfg.window_step = 1
     setattr(cfg, field, 0)
     with pytest.raises(ValueError, match="positive"):
         cfg.make()
+
+
+def test_windows_of_one_sample_cover_every_sample() -> None:
+    cfg = Preprocessing.Config()
+    cfg.window_size = cfg.window_step = 1
+    assert cfg.make().windows(np.zeros((4, 3)), pad_short=False).shape == (4, 3, 1)
 
 
 def test_causal_filter_preserves_row_major_reduction_order() -> None:

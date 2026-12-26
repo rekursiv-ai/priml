@@ -24,6 +24,7 @@ from priml.model.attention.window import (
     window_sizes,
 )
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_text_golden
 
 
@@ -354,6 +355,24 @@ def test_a_segment_mask_window_admits_that_many_earlier_keys() -> None:
         [False, False, True, True, False],
         [False, False, False, False, True],
     ]
+
+
+def test_a_zero_segment_mask_window_admits_only_the_query_itself() -> None:
+    cu_seqlens = torch.tensor([0, 2, 6], dtype=torch.int32)
+    mask = segment_mask(cu_seqlens, rows=2, length=3, window=0)
+    # segment_mask is square over a row's queries and keys.
+    assert torch.equal(mask, torch.eye(3, dtype=torch.bool).expand(2, 3, 3))
+
+
+def test_a_segment_mask_is_built_beside_its_boundaries() -> None:
+    with fake_accelerator("segment_mask") as device:
+        cu_seqlens = torch.tensor([0, 2, 6], dtype=torch.int32, device=device)
+        mask = segment_mask(cu_seqlens, rows=2, length=3, window=1)
+    assert mask.device.type == device.type
+
+
+def test_a_lone_layer_sees_the_whole_context() -> None:
+    assert window_sizes(num_layers=1, max_seq_len=8, pattern="S") == [8]
 
 
 @pytest.mark.parametrize("num_layers", [0, -2])

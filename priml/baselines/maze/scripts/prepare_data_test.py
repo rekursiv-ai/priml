@@ -57,7 +57,7 @@ def test_training_mazes_take_eight_views_and_test_mazes_one(
     tmp_path: Path,
     csv_dir: Path,
 ) -> None:
-    out = prepare_data.prepare(tmp_path / "maze", csv_directory=csv_dir)
+    out = prepare_data.prepare(tmp_path / "new" / "maze", csv_directory=csv_dir)
     for name in (ORIGINAL, CANONICAL):
         for split, views in (("train", 8), ("test", 1)):
             directory = out / name / split
@@ -66,7 +66,7 @@ def test_training_mazes_take_eight_views_and_test_mazes_one(
                 9,
             )
             np.testing.assert_array_equal(
-                load_array(directory / "all__group_indices.npy", np.integer),
+                load_array(directory / "all__group_indices.npy", np.int32),
                 [0, views, 2 * views],
             )
             marker = json_loads(
@@ -82,12 +82,12 @@ def test_the_original_tree_moves_each_stored_label_with_its_view(
 ) -> None:
     out = prepare_data.prepare(tmp_path / "maze", csv_directory=csv_dir)
     train = out / ORIGINAL / "train"
-    label = canonical_path_label(tokenize(MAZES[0], side=3))
-    expected = [view(label).reshape(-1) for view in DIHEDRAL_VIEWS]
-    np.testing.assert_array_equal(
-        load_array(train / "all__labels.npy", np.integer)[:8],
-        expected,
-    )
+    maze = tokenize(MAZES[0], side=3)
+    for name, grid in (("inputs", maze), ("labels", canonical_path_label(maze))):
+        np.testing.assert_array_equal(
+            load_array(train / f"all__{name}.npy", np.integer)[:8],
+            [view(grid).reshape(-1) for view in DIHEDRAL_VIEWS],
+        )
 
 
 def test_the_canonical_tree_relabels_training_views_only(
@@ -116,6 +116,22 @@ def test_rerunning_leaves_a_prepared_split_alone(tmp_path: Path, csv_dir: Path) 
     before = labels.stat().st_mtime_ns
     prepare_data.prepare(tmp_path / "maze", csv_directory=csv_dir)
     assert labels.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("split", ["train", "test"])
+def test_a_split_interrupted_before_its_marker_is_built_again(
+    split: str,
+    tmp_path: Path,
+    csv_dir: Path,
+) -> None:
+    out = prepare_data.prepare(tmp_path / "maze", csv_directory=csv_dir)
+    directory = out / CANONICAL / split
+    inputs = (directory / "all__inputs.npy").read_bytes()
+    (directory / "dataset.json").unlink()
+    (directory / "all__inputs.npy").write_bytes(inputs[:-1])
+    prepare_data.prepare(tmp_path / "maze", csv_directory=csv_dir)
+    assert (directory / "dataset.json").is_file()
+    assert (directory / "all__inputs.npy").read_bytes() == inputs
 
 
 def test_a_tree_built_from_another_source_is_refused(
@@ -150,7 +166,12 @@ def test_the_pinned_csvs_are_fetched_and_verified(
     for filename in ("train.csv", "test.csv"):
         digest = hashlib.sha256((csv_dir / filename).read_bytes()).hexdigest()
         monkeypatch.setitem(prepare_data.SOURCE_SHA256, filename, digest)
-    prepare_data.prepare(tmp_path / "maze")
+    out = prepare_data.prepare(tmp_path / "maze")
+    marker = json_loads(
+        (out / ORIGINAL / "test" / "dataset.json").read_text(),
+        dict[str, object],
+    )
+    assert marker["revision"] == prepare_data.SOURCE_REVISION
     pinned = (prepare_data.SOURCE_REPO, "dataset", prepare_data.SOURCE_REVISION)
     assert calls == [
         (pinned[0], "train.csv", *pinned[1:]),
@@ -187,7 +208,9 @@ def test_main_prepares_the_directory_flag(
     destination = str(tmp_path / "maze")
     monkeypatch.setattr(sys, "argv", ["prepare_data", "--directory", destination])
     assert prepare_data.main() == 0
-    assert prepared == [destination]
+    monkeypatch.setattr(sys, "argv", ["prepare_data"])
+    assert prepare_data.main() == 0
+    assert prepared == [destination, prepare_data.DEFAULT_DIRECTORY]
 
 
 def test_main_help_works_without_a_module_docstring(

@@ -523,25 +523,11 @@ class TestSlots:
 
 
 class TestLoad:
-    @pytest.mark.parametrize(
-        ("torch_dtype", "expected_dtype"),
-        [
-            ("float16", torch.float16),
-            ("float32", torch.float32),
-            (None, torch.bfloat16),
-        ],
-    )
-    def test_load_uses_checkpoint_dtype_without_override(
+    def test_load_defaults_to_the_declared_dtype(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        torch_dtype: str | None,
-        expected_dtype: torch.dtype,
     ) -> None:
-        config_dict = hf_config(num_hidden_layers=1)
-        if torch_dtype is None:
-            del config_dict["torch_dtype"]
-        else:
-            config_dict["torch_dtype"] = torch_dtype
+        config_dict = hf_config(num_hidden_layers=1, dtype="float16")
         config = KimiK2.Config.from_hf(config_dict).finalize()
         monkeypatch.setattr(
             hub,
@@ -549,10 +535,10 @@ class TestLoad:
             Mock(return_value=(config_dict, _synth_hf(config))),
         )
 
-        model = KimiK2.load("moonshotai/tiny-kimi", dtype=None)
+        model = KimiK2.load("moonshotai/tiny-kimi")
 
         assert isinstance(model.proj_in, Embedding)
-        assert model.proj_in.weight.dtype == expected_dtype
+        assert model.proj_in.weight.dtype == torch.float16
 
     def test_load_draws_no_initial_weights_and_keeps_the_checkpoints(
         self,

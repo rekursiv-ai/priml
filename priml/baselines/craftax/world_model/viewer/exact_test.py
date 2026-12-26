@@ -30,13 +30,16 @@ from priml.baselines.craftax.game.mobs import (
 )
 from priml.baselines.craftax.game.state import (
     MAX_ACHIEVEMENT_RETURN,
+    NUM_MOB_TYPES,
+    VISIBLE_LIGHT_THRESHOLD,
     Action,
     Array1,
+    BlockType,
     EnvState,
+    EnvStats,
     env_state,
-    new_stats,
 )
-from priml.baselines.craftax.game.step import Rules, observe_numba
+from priml.baselines.craftax.game.step import Rules, observe_numba, play_numba
 from priml.baselines.craftax.lib.arrays import int_rows, ints, typed
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import Episode, Receipt
@@ -111,6 +114,131 @@ def test_the_facings_hold_each_projectile_shown_in_view_by_its_cell() -> None:
         exact._before(frame, creatures, facings, states)
 
 
+@pytest.mark.parametrize(
+    ("offset", "cell"),
+    [
+        ((-4, 0), 5),
+        ((4, 0), 8 * 11 + 5),
+        ((0, -5), 4 * 11),
+        ((0, 5), 4 * 11 + 10),
+        ((-5, 0), None),
+        ((5, 0), None),
+        ((0, -6), None),
+        ((0, 6), None),
+    ],
+)
+def test_facings_reach_every_edge_of_the_view_and_stop_there(
+    offset: tuple[int, int],
+    cell: int | None,
+) -> None:
+    states, rng = replay.reset_world(4)
+    _shoot(env_state(states, 0), slot=0, offset=offset, flies=(-1, 0))
+    expected = np.zeros(99, np.uint8)
+    if cell is not None:
+        expected[cell] = Action.UP.value
+    np.testing.assert_array_equal(_first_facings(states, rng), expected)
+
+
+@pytest.mark.parametrize("filled", [[2], [0, 2]], ids=["empty-slot", "out-of-view"])
+def test_an_earlier_slot_hides_no_later_projectile(filled: list[int]) -> None:
+    states, rng = replay.reset_world(4)
+    for slot in filled:
+        offset = (1, 1) if slot == 2 else (6, 0)
+        _shoot(env_state(states, 0), slot=slot, offset=offset, flies=(0, 1))
+    shown = np.flatnonzero(_first_facings(states, rng))
+    assert shown.tolist() == [5 * 11 + 6]
+
+
+@pytest.mark.parametrize("above_threshold", [0, 1])
+def test_only_a_projectile_on_a_lit_tile_has_a_facing(above_threshold: int) -> None:
+    states, rng = replay.reset_world(4)
+    state = env_state(states, 0)
+    _shoot(state, slot=0, offset=(1, 1), flies=(0, 1))
+    row, col = state.player_position
+    light = VISIBLE_LIGHT_THRESHOLD + above_threshold
+    state.light_map[state.player_level][row + 1, col + 1] = light
+    assert np.count_nonzero(_first_facings(states, rng)) == above_threshold
+
+
+def test_a_later_projectile_covers_an_earlier_one_on_its_tile() -> None:
+    states, rng = replay.reset_world(4)
+    state = env_state(states, 0)
+    _shoot(state, slot=0, offset=(1, 1), flies=(0, -1))
+    _shoot(state, slot=1, offset=(1, 1), flies=(1, 0))
+    assert _first_facings(states, rng)[5 * 11 + 6] == Action.DOWN.value
+
+
+def _shoot(
+    state: EnvState,
+    *,
+    slot: int,
+    offset: tuple[int, int],
+    flies: tuple[int, int],
+) -> None:
+    """Put an enemy's arrow in ``slot``, ``offset`` from the player."""
+    level = state.player_level
+    row, col = state.player_position
+    enemy, directions = state.mob_projectiles[level], state.mob_projectile_dirs
+    enemy.mask[slot], enemy.type_id[slot] = 1, 0
+    enemy.position[slot, 0] = row + offset[0]
+    enemy.position[slot, 1] = col + offset[1]
+    directions[level, slot, 0], directions[level, slot, 1] = flies
+
+
+def _first_facings(
+    states: npt.NDArray[np.void],
+    rng: npt.NDArray[np.uint32],
+) -> npt.NDArray[np.uint8]:
+    return np.asarray(_wait(states, rng).facings[0, :])
+
+
+def _wait(states: npt.NDArray[np.void], rng: npt.NDArray[np.uint32]) -> Replayed:
+    """Replay one decision, a wait; its first frame reads ``states`` as given."""
+    return replay_frames(states, rng, actions=np.array([Action.NOOP.value], np.uint8))
+
+
+def test_a_frame_holds_every_tile_of_the_floor() -> None:
+    states, rng = replay.reset_world(4)
+    state = env_state(states, 0)
+    level = state.player_level
+    state.map[level, 3, 5], state.item_map[level, 7, 9] = BlockType.STONE, 1
+    state.light_map[level, 11, 2] = 9
+    grids = (state.map, state.item_map, state.light_map)
+    floor = np.stack([np.array(grid[level]) for grid in grids], axis=-1)
+    frame = read_frame(_wait(states, rng).frames, 0)
+    np.testing.assert_array_equal(np.asarray(frame.map).reshape(floor.shape), floor)
+
+
+def test_a_frame_lists_the_floors_creatures_and_their_health() -> None:
+    states, rng = replay.reset_world(4)
+    state = env_state(states, 0)
+    melee, passive = state.melee_mobs[0], state.passive_mobs[0]
+    for slot, kind in ((1, 2), (2, 0)):
+        melee.mask[slot], melee.type_id[slot] = 1, kind
+        melee.position[slot, 0], melee.position[slot, 1] = 30, 31 + slot
+        melee.health[slot] = np.float32(slot)
+    passive.health[0] = np.float32(3)
+    replayed = _wait(states, rng)
+    frame, health = read_frame(replayed.frames, 0), read_health(replayed.health, 0)
+    assert int_rows(np.asarray(frame.mobs, np.int64).reshape(-1, 4)[:4]) == [
+        (0, 2, 30, 32),
+        (0, 0, 30, 33),
+        (1, 0, *testing.COW),
+        (0, 0, 0, 0),
+    ]
+    assert frame.mob_count == 3
+    assert np.asarray(health.current)[:4].tolist() == [1, 2, 3, 0]
+    full = [MELEE_HEALTH[2], MELEE_HEALTH[0], PASSIVE_HEALTH[0], 0]
+    assert np.asarray(health.maximum)[:4].tolist() == full
+
+
+def test_a_frame_counts_the_achievements_unlocked() -> None:
+    states, rng = replay.reset_world(4)
+    achievements = env_state(states, 0).achievements
+    achievements[2] = achievements[5] = 1
+    assert read_frame(_wait(states, rng).frames, 0).achievements == 2
+
+
 def test_a_projectile_the_observation_does_not_show_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -165,10 +293,12 @@ class _Nested:
 
 
 def test_manifest_keys_inside_lists_are_renamed_both_ways() -> None:
-    manifest = _Nested(schema_name="s", part_list=[_Part(frame_count=2)])
+    manifest = _Nested(schema_name="é", part_list=[_Part(frame_count=2)])
     text = exact.manifest_json(manifest)
-    assert '"partList": [\n    {\n      "frameCount": 2' in text
-    assert '"schema": "s"' in text
+    assert text == (
+        '{\n  "schema": "é",\n  "partList": [\n    {\n      "frameCount": 2\n'
+        "    }\n  ]\n}\n"
+    )
     assert read_manifest(text, _Nested) == manifest
 
 
@@ -273,18 +403,57 @@ def test_a_sleep_gives_a_frame_every_stride_ticks_it_sleeps_through(
         assert (1, 0, *testing.COW) in listed
 
 
-def test_a_sleep_whose_ticks_end_elsewhere_is_refused(episode: Episode) -> None:
-    states, rng = replay.load(replay.initial(episode).state)
-    stats = new_stats(1)
+@pytest.mark.parametrize("drifts", ["world", "stream"])
+def test_a_sleep_whose_ticks_end_elsewhere_is_refused(
+    episode: Episode,
+    monkeypatch: pytest.MonkeyPatch,
+    drifts: str,
+) -> None:
+    monkeypatch.setattr(exact, "play_numba", partial(_play_drifting, drifts=drifts))
     with pytest.raises(ValueError, match="ends off its collapsed step"):
-        exact._sleep_frames(
-            states.copy(),
-            rng.copy(),
-            stats.copy(),
-            action=Action.SLEEP.value,
-            stride=4,
-            after=(states, rng),
-        )
+        replay_episode(episode, sleep_stride=4)
+
+
+def _play_drifting(
+    state: EnvState,
+    rng: npt.NDArray[np.uint32],
+    stats: EnvStats,
+    action: int,
+    rules: Rules,
+    *,
+    drifts: str,
+) -> tuple[np.float32, bool]:
+    """Stand in for the game: a sleep's last lone tick moves the world or its stream."""
+    played = play_numba(state, rng, stats, action, rules)
+    if not rules.collapse_sleep and not state.is_sleeping:
+        if drifts == "world":
+            state.timestep += 1
+        else:
+            rng[0] += 1
+    return played
+
+
+def _sleepy(state: EnvState, rng: Array1[np.uint32]) -> None:
+    """Fill the tiny world, the player so nearly rested that a sleep takes two ticks."""
+    tiny_world(state, rng)
+    state.player_energy = 8
+    state.player_fatigue = np.float32(-10)
+
+
+@pytest.mark.parametrize(
+    ("world", "sleeps"),
+    [(_sleepy, [(0, 2, 0)]), (tiny_world, [])],
+    ids=["two-ticks", "already-rested"],
+)
+def test_only_a_sleep_of_more_than_one_tick_is_indexed(
+    world: Callable[[EnvState, Array1[np.uint32]], None],
+    sleeps: list[tuple[int, int, int]],
+) -> None:
+    with eager(world=world):
+        record = scripted([Action.SLEEP.value], world_seed=4, truncated=True)
+        slept = replay_episode(record, sleep_stride=1)
+    assert int_rows(slept.sleeps) == sleeps
+    assert len(slept.sleep_frames) == sum(ticks - 1 for _, ticks, _ in sleeps)
 
 
 def test_a_sleep_that_ticks_apart_from_its_step_is_refused(
@@ -317,6 +486,18 @@ def test_a_rest_plays_its_ticks_but_takes_no_sleep_frames() -> None:
         rested = replay_episode(rest, sleep_stride=4)
     assert ints(np.diff(typed(rested.frames["tick_before"], np.uint32)))[0] > 4
     assert (len(rested.sleeps), len(rested.sleep_frames)) == (0, 0)
+
+
+def test_a_replay_without_sleeps_holds_empty_arrays_of_their_types() -> None:
+    replayed = _wait(*replay.reset_world(4))
+    assert replayed.facings.dtype == np.uint8
+    for array, shape, dtype in (
+        (replayed.sleeps, (0, 3), np.dtype(np.int64)),
+        (replayed.sleep_frames, (0,), frame_dtype()),
+        (replayed.sleep_health, (0,), health_dtype()),
+        (replayed.sleep_facings, (0, 99), np.dtype(np.uint8)),
+    ):
+        assert (array.shape, array.dtype) == (shape, dtype)
 
 
 def test_the_map_and_creatures_are_the_players_floor(played: Replayed) -> None:
@@ -401,8 +582,15 @@ def test_a_long_records_stride_hashes_are_checked_up_to_its_cut(
     # last. The stand-in replay's State hash after decision ``t`` is ``t + 7``.
     monkeypatch.setattr(exact, "replay_frames", _stand_in_replay)
     with eager(world=tiny_world):
-        states, _ = replay.reset_world(1)
+        states, _ = replay.reset_world(2)
         initial = int(replay.fnv1a_numba(states.view(np.uint8)))
+        monkeypatch.setattr(
+            replay,
+            "fnv1a_numba",
+            partial(_as_python_int, replay.fnv1a_numba),
+        )
+        # `numpy` reads so small a hash as int64, which beside uint64 widens to float64.
+        assert initial < 2**63
         record = _long_record(initial)
         hashes = record.hashes.clone()
         hashes[index] ^= 1
@@ -451,11 +639,12 @@ def test_a_truncated_record_replays_to_its_cut(
     assert not truncated.ended
 
 
-def test_a_creature_of_no_species_is_refused() -> None:
+@pytest.mark.parametrize("species", [-1, NUM_MOB_TYPES])
+def test_a_creature_of_no_species_is_refused(species: int) -> None:
     states, rng = replay.reset_world(7)
     melee = env_state(states, 0).melee_mobs[0]
-    melee.mask[0], melee.type_id[0] = 1, -1
-    with pytest.raises(ValueError, match="class 0 has species -1"):
+    melee.mask[0], melee.type_id[0] = 1, species
+    with pytest.raises(ValueError, match=f"class 0 has species {species}"):
         replay_frames(states, rng, actions=np.zeros(1, dtype=np.uint8))
 
 
@@ -463,7 +652,7 @@ def test_a_bundle_holds_frames_health_and_their_digests(
     tmp_path: Path,
     played: Replayed,
 ) -> None:
-    output = tmp_path / "game"
+    output = tmp_path / "games" / "random"
     write_bundle(played, output, title="Random play", mean_score=12.5)
     manifest = read_manifest((output / "manifest.json").read_text(), Manifest)
     final = read_frame(played.frames, -1)
@@ -473,6 +662,7 @@ def test_a_bundle_holds_frames_health_and_their_digests(
     assert manifest.achievements == final.achievements > 0
     assert manifest.description == f"{_DECISIONS} recorded actions"
     assert manifest.end_label == "Episode end"
+    assert manifest.provenance.startswith("Replayed on the port's game;")
     assert manifest.mean_score == 12.5
     assert manifest.mean_return_pct == 100 * 12.5 / float(MAX_ACHIEVEMENT_RETURN)
     for name, raw, packed, payload in (
@@ -485,6 +675,26 @@ def test_a_bundle_holds_frames_health_and_their_digests(
         assert hashlib.sha256(payload.tobytes()).hexdigest() == raw
     with pytest.raises(FileExistsError):
         write_bundle(played, output, title="Again")
+
+
+def test_a_bundles_files_carry_no_write_time(tmp_path: Path, played: Replayed) -> None:
+    write_bundle(played, tmp_path / "game", title="Random play")
+    for path in (tmp_path / "game").glob("*.gz"):
+        with gzip.open(path) as stream:
+            stream.read()
+            assert stream.mtime == 0, path.name
+
+
+def test_a_cut_recording_says_so_and_has_no_mean(tmp_path: Path) -> None:
+    manifest = write_bundle(
+        _wait(*replay.reset_world(4)),
+        tmp_path / "cut",
+        title="Cut",
+        provenance="arm 0",
+    )
+    assert manifest.end_label == "End of recording"
+    assert manifest.provenance == "arm 0"
+    assert manifest.mean_score is manifest.mean_return_pct is None
 
 
 @pytest.mark.cli_node
@@ -535,13 +745,21 @@ def _cut(episode: Episode, played: Replayed, *, decisions: int) -> Episode:
     )
 
 
+def _as_python_int(
+    kernel: Callable[[Array1[int]], np.uint64],
+    data: Array1[int],
+) -> int:
+    """Return the hash as the compiled kernel hands it back."""
+    return int(kernel(data))
+
+
 def _long_record(initial: int) -> Episode:
-    """Return a 300-decision record of world 1 whose hashes the stand-in replay gives."""
+    """Return a 300-decision record of world 2 whose hashes the stand-in replay gives."""
     hashes = np.array([initial, 256 + 6, 300 + 6], np.uint64)
     empty = torch.empty(0)
     return Episode(
         receipt=Receipt(
-            world_seed=1,
+            world_seed=2,
             sampling_seed=0,
             initial_state_hash=initial,
             arm=0,

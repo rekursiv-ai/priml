@@ -12,11 +12,16 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
+
+import math
 
 from PIL import Image
 from torch.utils import data
 from torchvision.transforms import autoaugment
 
+import numpy as np
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.augmentation import upstream
@@ -24,13 +29,14 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
 from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
 
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+    from torch import Tensor
 
     from priml.baselines.mlsbench.dl.vision.upstream import Batches
 
@@ -227,6 +233,16 @@ def test_the_census_counts_torchvisions_operations_by_sign() -> None:
     ]
 
 
+def test_the_census_leaves_the_policys_images_alone() -> None:
+    policy = autoaugment.TrivialAugmentWide(fill=[128.0, 64.0, 32.0])
+    images = [vision_upstream.pil(x) for x in reference.fixed_images(20, side=8)]
+    with reference.seeded(0):
+        plain = [np.asarray(policy(image)) for image in images]
+    with reference.seeded(0), upstream.op_census():
+        counted = [np.asarray(policy(image)) for image in images]
+    assert np.array_equal(plain, counted)
+
+
 def test_loaders_alternate_training_and_test_passes(tmp_path: Path) -> None:
     train, evaluation = upstream.upstream_batches(
         scripts(tmp_path)["cutout"],
@@ -266,6 +282,58 @@ def test_lockstep_trains_on_the_augmented_batch(tmp_path: Path) -> None:
     )
     assert len(states) == reference.STEPS
     assert not torch.equal(states[0]["fc.weight"], states[1]["fc.weight"])
+
+
+def test_lockstep_trains_on_the_cpu_and_anneals_after_each_epoch(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["cutout"]
+    trace = vision_upstream.trace_main(script)
+    task = vision_upstream.narrowed(script, upstream.Script)
+    spy = EpochSpy(task.train_epoch)
+    with mock.patch.object(task, "train_epoch", spy):
+        upstream.upstream_lockstep(script, "cutout", trace)
+    annealed = 0.1 * (1 + math.cos(math.pi / reference.EPOCHS)) / 2
+    assert spy.rates == pytest.approx([0.1, annealed])
+    assert spy.devices == [torch.device("cpu")] * reference.STEPS
+
+
+def test_each_epoch_trains_on_the_augmented_batch_it_records(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["cutout"]
+    trace = vision_upstream.trace_main(script)
+    task = vision_upstream.narrowed(script, upstream.Script)
+    epochs = Recording(task.train_epoch)
+    with mock.patch.object(task, "train_epoch", epochs):
+        record, _ = upstream.upstream_lockstep(script, "cutout", trace)
+    batches = [
+        cast("list[tuple[Tensor, Tensor]]", loader)
+        for (_, loader, *_), _ in epochs.calls
+    ]
+    trained = torch.stack([media for [(media, _)] in batches])
+    assert torch.equal(trained, record["lockstep/cutout/media"])
+
+
+def test_a_setting_lockstep_builds_the_settings_network_and_pipeline(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["randaugment"]
+    images = reference.fixed_images(2, channels=1, side=28)
+    record, states = upstream.upstream_lockstep(
+        script,
+        "randaugment",
+        vision_upstream.trace_main(script),
+        setting="mobilenetv2-fmnist",
+        images=images,
+        key="settings/x",
+    )
+    pipeline, _ = upstream.pipelines(script, dataset="fmnist")
+    media = [
+        upstream.upstream_pipeline(pipeline, images, seed=reference.SEED + epoch)
+        for epoch in range(reference.STEPS)
+    ]
+    assert torch.equal(record["settings/x/media"], torch.stack(media))
+    assert states[0]["conv.weight"].shape[0] == reference.TINY_WIDTHS[320]
+    assert record["settings/x/logits"].shape == (reference.STEPS, 2, 10)
 
 
 class _LoaderCalls:

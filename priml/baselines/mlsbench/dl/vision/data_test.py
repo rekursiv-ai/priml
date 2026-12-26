@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Final, cast, override
 
 import logging
+import pickle
 
 from configgle import PartialConfig
 from PIL import Image
@@ -358,6 +359,7 @@ def test_loading_a_fresh_state_resets_a_live_loader_to_a_new_pass(
     seed(0)
     next(iter(live))
     target.load_state_dict(fresh)
+    assert live.state_dict() == {"order": None, "streams": [], "next_batch": 0}
     seed(0)
     labels = torch.cat([b["label"] for b in live])
     assert torch.equal(labels.sort().values, torch.arange(COUNT))
@@ -369,13 +371,61 @@ def test_loading_state_into_a_live_loader_resumes_it_at_once(tmp_path: Path) -> 
     seed(0)
     iterator = iter(source.train_dataloader())
     next(iterator)
+    source.timer_epoch.global_count = 3
     target = make_data(tmp_path)
     live = target.train_dataloader()
     target.load_state_dict(source.state_dict())
     assert live.state_dict()["next_batch"] == 1
-    timer = target.state_dict().get("timer_epoch")
-    assert timer is not None
-    assert timer["global_count"] == 0
+    assert target.timer_epoch.global_count == 3
+
+
+def test_a_cursor_restored_into_a_live_loader_is_not_given_to_the_next(
+    tmp_path: Path,
+) -> None:
+    write_split(tmp_path)
+    data = make_data(tmp_path)
+    live = data.train_dataloader()
+    data.load_state_dict(state_after_one_batch())
+    assert live.state_dict()["next_batch"] == 1
+    assert data.train_dataloader().state_dict()["order"] is None
+
+
+def test_a_pending_cursor_is_given_to_the_first_loader_only(tmp_path: Path) -> None:
+    write_split(tmp_path)
+    data = make_data(tmp_path)
+    data.load_state_dict(state_after_one_batch())
+    assert data.train_dataloader().state_dict()["next_batch"] == 1
+    assert data.train_dataloader().state_dict()["order"] is None
+
+
+def test_state_without_a_pass_count_restores_the_cursor_and_keeps_the_count(
+    tmp_path: Path,
+) -> None:
+    write_split(tmp_path)
+    data = make_data(tmp_path)
+    data.timer_epoch.global_count = 2
+    data.load_state_dict(state_after_one_batch())
+    assert data.timer_epoch.global_count == 2
+    assert data.train_dataloader().state_dict()["next_batch"] == 1
+
+
+def state_after_one_batch() -> Cifar100Data.StateDict:
+    """Return a checkpoint one batch into a pass, with no pass count."""
+    return {"loader": {"order": torch.arange(COUNT), "streams": [], "next_batch": 1}}
+
+
+def test_a_split_that_would_run_code_when_loaded_is_refused(tmp_path: Path) -> None:
+    write_split(tmp_path)
+    torch.save({"media": tmp_path, "label": tmp_path}, tmp_path / "train.pt")
+    with pytest.raises(pickle.UnpicklingError):
+        make_data(tmp_path)
+
+
+def test_batches_of_one_image_from_one_stream_are_allowed(tmp_path: Path) -> None:
+    write_split(tmp_path)
+    data = make_data(tmp_path, batch_size=1, streams=1)
+    batches = [*data.train_dataloader(), *data.eval_dataloader()]
+    assert [len(batch["label"]) for batch in batches] == [1] * 2 * COUNT
 
 
 @pytest.mark.parametrize("name", ["batch_size", "eval_batch_size", "num_streams"])
@@ -416,15 +466,16 @@ def test_prepare_writes_eight_bit_channel_first_tensors(
 ) -> None:
     monkeypatch.setattr(datasets, "CIFAR100", _FakeCifar100)
     _FakeCifar100.calls.clear()
-    prepare(tmp_path / "nested")
+    directory = tmp_path / "missing" / "nested"
+    prepare(directory)
     assert _FakeCifar100.calls == [
-        (str(tmp_path / "nested"), True, True),
-        (str(tmp_path / "nested"), False, True),
+        (str(directory), True, True),
+        (str(directory), False, True),
     ]
     for split in ("train", "test"):
         stored = cast(
             dict[str, Tensor],
-            torch.load(tmp_path / "nested" / f"{split}.pt", weights_only=True),
+            torch.load(directory / f"{split}.pt", weights_only=True),
         )
         assert stored["media"].dtype == torch.uint8
         assert stored["media"].shape == (2, 3, 32, 32)
@@ -433,7 +484,7 @@ def test_prepare_writes_eight_bit_channel_first_tensors(
             torch.as_tensor(_FakeCifar100.data).permute(0, 3, 1, 2),
         )
         assert stored["label"].tolist() == [7, 3]
-    assert not list((tmp_path / "nested").glob("*.partial"))
+    assert {path.name for path in directory.iterdir()} == {"train.pt", "test.pt"}
 
 
 def test_prepare_leaves_a_prepared_split_alone(
@@ -477,9 +528,10 @@ class _FakeFashionMNIST:
         (torch.arange(3 * 28 * 28) * 37 % 251).to(torch.uint8).reshape(3, 28, 28)
     )
     targets: ClassVar = torch.tensor([4, 0, 9])
+    calls: ClassVar[list[tuple[str, bool, bool]]] = []
 
     def __init__(self, root: str, *, train: bool, download: bool) -> None:
-        del root, train, download
+        self.calls.append((root, train, download))
 
 
 def test_prepare_caches_fashion_mnist_resized_to_32_with_one_channel(
@@ -487,7 +539,12 @@ def test_prepare_caches_fashion_mnist_resized_to_32_with_one_channel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(datasets, "FashionMNIST", _FakeFashionMNIST)
+    _FakeFashionMNIST.calls.clear()
     prepare(tmp_path, dataset="fmnist")
+    assert _FakeFashionMNIST.calls == [
+        (str(tmp_path), True, True),
+        (str(tmp_path), False, True),
+    ]
     stored = cast(
         dict[str, Tensor],
         torch.load(tmp_path / "train.pt", weights_only=True),

@@ -58,6 +58,11 @@ def test_cell_nll_sums_eight_restricted_field_softmaxes() -> None:
                 for k, field in enumerate(schema.cell_fields)
             )
             assert math.isclose(float(out.nll[j, c]), expected, rel_tol=1e-5)
+    normalizers = [
+        logits[..., field.offset : field.offset + field.valid].logsumexp(-1).square()
+        for field in schema.cell_fields
+    ]
+    torch.testing.assert_close(out.logz_sq, torch.stack(normalizers).sum(0))
 
 
 def test_cell_nll_ignores_reserved_and_foreign_logits() -> None:
@@ -93,10 +98,26 @@ def test_scalar_nll_restricts_each_slot_to_its_allowed_ids() -> None:
     assert float(logits.grad[:, 1, :459].abs().max()) == 0.0
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_nlls_compute_in_the_logits_dtype(dtype: torch.dtype) -> None:
+    schema = craftax_schema()
+    logits = torch.randn(2, 3, schema.vocab_size, dtype=dtype)
+    allowed = schema.local_allowed()[[0, 1, 2 + 99 + 48]]
+    target = torch.tensor([[156, 460, 157], [154, 459, 163]])
+    scalar = scalar_nll(logits, allowed=allowed, target=target)
+    cell = cell_nll(
+        logits,
+        index_table=schema.cell_index_table(),
+        target=torch.zeros(2, 3, len(schema.cell_fields), dtype=torch.long),
+    )
+    for out in (scalar, cell):
+        assert out.nll.dtype == out.logz_sq.dtype == dtype
+
+
 def test_modality_loss_sums_modality_means_and_z_loss() -> None:
     action = Nll(
-        nll=torch.tensor([1.0, 3.0, 100.0]),
-        logz_sq=torch.tensor([4.0, 4.0, 9.0]),
+        nll=torch.tensor([1.0, 3.0, math.inf]),
+        logz_sq=torch.tensor([4.0, 4.0, math.inf]),
     )
     board = Nll(
         nll=torch.tensor([[2.0, 2.0, 2.0], [7.0, 7.0, 7.0]]),
@@ -109,12 +130,33 @@ def test_modality_loss_sums_modality_means_and_z_loss() -> None:
         },
         z_loss=0.5,
     )
-    assert float(loss.nll["action"]) == 4.0
-    assert float(loss.count["action"]) == 2.0
-    assert float(loss.count["board"]) == 3.0
+    assert {k: float(v) for k, v in loss.nll.items()} == {"action": 4.0, "board": 6.0}
+    assert {k: float(v) for k, v in loss.logz_sq.items()} == {
+        "action": 8.0,
+        "board": 3.0,
+    }
+    assert {k: float(v) for k, v in loss.count.items()} == {"action": 2.0, "board": 3.0}
     assert float(loss.objective) == 2.0 + 2.0
     assert float(loss.z_loss) == pytest.approx(0.5 * (4.0 + 1.0))
     assert float(loss.loss) == pytest.approx(4.0 + 2.5)
+
+
+def test_a_modality_of_one_scored_target_is_that_targets_loss() -> None:
+    reward = Nll(nll=torch.tensor([3.0, 5.0]), logz_sq=torch.tensor([7.0, 9.0]))
+    loss = modality_loss({"reward": (reward, torch.tensor([True, False]))}, z_loss=1.0)
+    assert (float(loss.objective), float(loss.z_loss)) == (3.0, 7.0)
+    assert loss.count["reward"].dtype == torch.float32
+
+
+def test_a_scalar_nll_lies_on_its_logits_device() -> None:
+    """``meta`` stands in for a GPU: combining it with a host tensor raises."""
+    meta = torch.device("meta")
+    out = scalar_nll(
+        torch.zeros(2, 3, 5, device=meta),
+        allowed=torch.ones(3, 5, dtype=torch.bool, device=meta),
+        target=torch.zeros(2, 3, dtype=torch.long, device=meta),
+    )
+    assert (out.nll.device, out.nll.shape) == (meta, (2, 3))
 
 
 def test_modality_loss_with_nothing_scored_is_zero_not_nan() -> None:
@@ -123,7 +165,7 @@ def test_modality_loss_with_nothing_scored_is_zero_not_nan() -> None:
         {"reward": (empty, torch.zeros(3, dtype=torch.bool))},
         z_loss=1e-5,
     )
-    assert float(loss.objective) == 0.0
+    assert float(loss.objective) == float(loss.z_loss) == float(loss.loss) == 0.0
     assert float(loss.count["reward"]) == 0.0
 
 

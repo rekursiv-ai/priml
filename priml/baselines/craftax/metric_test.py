@@ -91,6 +91,31 @@ def test_no_finished_episode_gives_zeros() -> None:
     assert not aggregate_logs(_logs([_with_n(0.0, 0.0)] * 3)).any()
 
 
+def test_each_logged_field_is_named_as_pufferlib_names_it() -> None:
+    logs = np.zeros(1, dtype=LOG_DTYPE)
+    logs["perf"], logs["achievement_rate"], logs["score"] = 1.0, 2.0, 3.0
+    logs["episode_return"], logs["episode_length"] = 4.0, 5.0
+    logs["floors"] = np.arange(10.0, 19.0)
+    logs["n"] = 1.0
+    assert log_metrics(aggregate_logs(logs)) == {
+        "perf": 1.0,
+        "achievement_rate": 2.0,
+        "score": 3.0,
+        "episode_return": 4.0,
+        "episode_length": 5.0,
+        "floor_0_overworld": 10.0,
+        "floor_1_dungeon": 11.0,
+        "floor_2_gnomish_mines": 12.0,
+        "floor_3_sewers": 13.0,
+        "floor_4_vault": 14.0,
+        "floor_5_troll_mines": 15.0,
+        "floor_6_fire_realm": 16.0,
+        "floor_7_ice_realm": 17.0,
+        "floor_8_graveyard": 18.0,
+        "n": 1.0,
+    }
+
+
 def test_the_report_leaves_out_the_keys_that_repeat_perf() -> None:
     mean = aggregate_logs(_logs([_with_n(0.5, 2.0), _with_n(0.25, 1.0)]))
 
@@ -162,6 +187,7 @@ def test_the_score_requires_a_played_evaluation() -> None:
 
 def test_reset_forgets_the_last_evaluation() -> None:
     score = CraftaxScore.Config().make()
+    assert score.compute() == {}
     played = Played(logs=_logs([_with_n(1.0, 1.0)]), rollouts=1, gameplay_seconds=0.5)
     score.update(played=played)
     assert score.compute()

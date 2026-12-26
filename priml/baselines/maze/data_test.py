@@ -21,10 +21,9 @@ if TYPE_CHECKING:
 
 
 def test_tokenize_maps_each_character_to_its_token() -> None:
-    np.testing.assert_array_equal(
-        tokenize("#SGo", side=2),
-        np.array([[1, 3], [4, 5]], dtype=np.uint8),
-    )
+    grid = tokenize("#SGo", side=2)
+    np.testing.assert_array_equal(grid, [[1, 3], [4, 5]])
+    assert grid.dtype == np.uint8
 
 
 @pytest.mark.parametrize(
@@ -54,6 +53,22 @@ def test_the_canonical_path_goes_around_walls() -> None:
     np.testing.assert_array_equal(
         canonical_path_label(maze),
         _grid("S#  ", "o# #", "oooG"),
+    )
+
+
+def test_the_canonical_path_goes_left_when_both_sides_are_as_short() -> None:
+    maze = _grid(" S ", " # ", " G ")
+    np.testing.assert_array_equal(
+        canonical_path_label(maze),
+        _grid("oS ", "o# ", "oG "),
+    )
+
+
+def test_the_canonical_path_climbs_through_the_top_row() -> None:
+    maze = _grid("   ", "S#G", "###")
+    np.testing.assert_array_equal(
+        canonical_path_label(maze),
+        _grid("ooo", "S#G", "###"),
     )
 
 

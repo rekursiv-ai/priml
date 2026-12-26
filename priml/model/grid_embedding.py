@@ -101,7 +101,7 @@ class FactoredPositions(nn.Module):
         """Realized standard deviation of the table entries."""
 
         embed_scale: float = -1.0
-        """Runtime multiplier applied to the tables; -1 inherits the model's.
+        """Runtime multiplier applied to the tables; -1 derives ``sqrt(channels_out)``.
 
         The embedding-rescale trick initializes tables at ``1/sqrt(C)`` and
         multiplies by ``sqrt(C)`` at runtime, so this must match whatever the
@@ -198,7 +198,7 @@ class PredictionFeedback(nn.Module):
         """Realized standard deviation; 0 zero-initializes the table."""
 
         embed_scale: float = -1.0
-        """Runtime multiplier; -1 inherits the model's (see
+        """Runtime multiplier; -1 derives ``sqrt(channels_out)`` (see
         :class:`FactoredPositions.Config.embed_scale`)."""
 
     def __init__(self, config: Config) -> None:

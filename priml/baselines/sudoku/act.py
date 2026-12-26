@@ -72,7 +72,7 @@ class SampledMinimum:
     With probability ``prob`` a slot draws a minimum in ``[2, max_steps]``
     before its halt head may fire; otherwise the minimum is one step. Draws
     ``rand`` then ``randint``, both for every slot, and nothing at all when
-    ``prob`` is 0.
+    ``prob`` is 0 or ``max_steps`` is 1.
     """
 
     class Config(Fig["SampledMinimum"]):
@@ -97,7 +97,7 @@ class SampledMinimum:
         del halt_logits
         n = fired.shape[0]
         device = fired.device
-        if self.prob > 0:
+        if self.prob > 0 and max_steps != 1:
             explore = torch.rand(n, device=device, generator=generator) < self.prob
             minimum = torch.where(
                 explore,
@@ -594,6 +594,8 @@ class ActPool(abc.ABC):
                 "normally inherited from the model during finalize. Got "
                 f"{config.grid_len}, {config.seq_len}, {config.channels_hidden}.",
             )
+        if config.max_steps <= 0:
+            raise ValueError(f"max_steps must be positive; got {config.max_steps}.")
         if config.steps_dtype not in (torch.int32, torch.int64):
             raise ValueError(
                 f"steps_dtype must be torch.int32 or torch.int64; got "

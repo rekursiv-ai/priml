@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize(
     ("rows", "expected"),
-    [(1, 16), (8, 16), (16, 8), (32, 4), (64, 2), (128, 1)],
+    [(1, 16), (8, 16), (16, 8), (32, 4), (64, 2), (85, 2), (86, 1), (128, 1), (171, 1)],
 )
 def test_keys_split_until_the_programs_fill_eight_per_processor(
     monkeypatch: pytest.MonkeyPatch,
@@ -170,7 +170,7 @@ def test_a_decode_refuses_a_size_no_launch_can_take(
 
 
 @pytest.mark.parametrize("window", [-1, 0, 5])
-@pytest.mark.parametrize("splits", [1, 4])
+@pytest.mark.parametrize("splits", [1, 2, 4])
 @pytest.mark.parametrize("block_n", [64, 128])
 def test_decode_matches_attention_over_gathered_pages(
     *,

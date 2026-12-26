@@ -15,6 +15,7 @@ import torch
 from priml.baselines.mlsbench.dl.pooling import reference
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.testing import Keyed
 from priml.baselines.mlsbench.dl.vision.upstream_test import (
     StoredPart,
     assert_port_record_joins,
@@ -122,7 +123,9 @@ def test_two_updates_of_each_setting_fork_match_the_script(name: str) -> None:
     prefix = f"settings/{setting}/lockstep/{pool}/"
     expected = {k: v for k, v in stored_settings().items() if k.startswith(prefix)}
     assert set(expected) == {f"{prefix}{kind}" for kind in ("loss", "logits", "probe")}
-    assert_exact(expected, reference.setting_lockstep_record(name))
+    states: list[dict[str, torch.Tensor]] = []
+    assert_exact(expected, reference.setting_lockstep_record(name, states=states))
+    assert len(states) == vision_reference.STEPS
 
 
 def test_the_settings_lockstep_record_joins_every_setting_fork(
@@ -161,6 +164,21 @@ def test_the_port_record_joins_every_part_the_golden_holds(
         monkeypatch,
         {reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"}},
     )
+
+
+def test_the_port_record_runs_every_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("pool_record", "draws_record", "lockstep_record"):
+        monkeypatch.setattr(reference, name, Keyed(name))
+    for name in ("schedule_record", "optimizer_record", "best_record"):
+        monkeypatch.setattr(vision_reference, name, Keyed(name))
+    assert set(reference.port_record()) == {
+        "pool_record",
+        "schedule_record",
+        "optimizer_record",
+        "best_record",
+        f"draws_record/{reference.POOLS}",
+        *(f"lockstep_record/{name}" for name in reference.POOLS),
+    }
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ import logging
 
 from configgle import Fig
 from torch import Tensor
-from treekle import from_plain
+from torch._inductor import config as inductor_config
+from treekle import json_loads
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from priml.baselines.sudoku.rollout import family_rollout
 from priml.baselines.sudoku.runner import open_npz
 from priml.baselines.sudoku.search_dump import learned_hps_output_width
 from priml.baselines.sudoku.sieve import (
+    DetPassResult,
     FittedSieve,
     SieveEval,
     StaircaseSieveEval,
@@ -85,6 +87,93 @@ def test_det_pass_skips_padding_and_rejects_an_empty_split(tmp_path: Path) -> No
     ).make()
     with pytest.raises(ValueError, match="det_pass found no valid eval rows"):
         det_pass(cast("RoutedActTrainStep", _PaddingStep()), dataset)
+
+
+def test_det_pass_collects_valid_rows_in_arrival_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = PuzzleDataset.Config(
+        working_dir=write_dataset(tmp_path / "data"),
+        batch_size=3,
+        device="cpu",
+    ).make()
+    (batch,) = dataset.eval_dataloader()
+    batches = [{**batch, "valid_count": 0}, batch]
+    monkeypatch.setattr(dataset, "eval_dataloader", lambda: batches)
+    result = det_pass(cast("RoutedActTrainStep", _EchoStep()), dataset)
+    assert result.q_halt.tolist() == [1.5, -2.0]
+    for actual, source in (
+        (result.grids, batch["label"]),
+        (result.label, batch["label"]),
+        (result.media, batch["media"]),
+    ):
+        assert actual.dtype == torch.int64
+        assert torch.equal(actual, source[:2].long())
+
+
+class _EchoStep:
+    """A det step emitting each row's label, with halt logits 1.5 and -2."""
+
+    def preprocess_batch(self, batch: dict[str, object]) -> dict[str, object]:
+        return batch
+
+    def eval_loss(self, **batch: object) -> dict[str, Tensor]:
+        halt = torch.tensor([[1.5], [-2.0], [9.0]])
+        return {"model": torch.cat([halt, cast("Tensor", batch["label"])], dim=-1)}
+
+
+@pytest.mark.parametrize("emulate", [True, False])
+def test_building_a_sieve_sets_inductors_cast_flag(emulate: bool) -> None:
+    cfg = SieveEval.Config()
+    cfg.experiment_name = "x"
+    cfg.checkpoint_path = "/runs/g.pt"
+    cfg.evaluation_count = 1
+    cfg.runtime.device = "cpu"
+    cfg.emulate_precision_casts = emulate
+    with inductor_config.patch(emulate_precision_casts=not emulate):
+        cfg.make()
+        assert inductor_config.emulate_precision_casts is emulate
+
+
+def test_round_zero_rolls_the_search_policy_under_the_release_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = SieveEval.Config()
+    cfg.experiment_name = "sieve"
+    cfg.checkpoint_path = tmp_path / "generator.pt"
+    cfg.base_dir = tmp_path
+    cfg.runtime.device = "cpu"
+    cfg.model = tiny_recursion_config()
+    cfg.search.max_act_steps = 3
+    cfg.search.acceptance_checkpoints = (3,)
+    cfg.evaluation_count = 2
+    cfg.det_halt_threshold = 1.25
+    cfg.acceptor = _FirstCellNine.Config()
+    torch.save({"model": cfg.model.make().state_dict()}, cfg.checkpoint_path)
+    monkeypatch.setattr("priml.baselines.sudoku.sieve.det_pass", _solved_det_pass)
+    with inductor_config.patch(emulate_precision_casts=False):
+        assert cfg.make().run()["eval/n_correct"] == 2
+
+
+def _solved_det_pass(step: RoutedActTrainStep, dataset: PuzzleDataset) -> DetPassResult:
+    """Check the step round zero built, then solve both puzzles."""
+    config = step.config
+    assert step.release is not None
+    assert step.release.threshold == 1.25
+    assert (config.pool.max_steps, config.dtype_autocast) == (3, torch.bfloat16)
+    assert config.emulate_precision_casts is True
+    assert config.pool.feedback is not None
+    assert config.pool.feedback.givens == (2, 10)
+    assert dataset.config.eval_num_instances == 2
+    solved = torch.full((2, 4), 9)
+    return DetPassResult(
+        grids=solved,
+        q_halt=torch.zeros(2),
+        media=torch.ones_like(solved),
+        label=solved,
+    )
 
 
 class _FirstCellNine:
@@ -175,6 +264,28 @@ def test_sieve_locks_per_round_and_takes_the_modal_tail(
     assert metrics["eval/locked_total"] == 1
     assert metrics["eval/tail_modal_count"] == 2
     assert metrics["eval/n_correct"] == 2
+    table = cast(list[dict[str, str | float]], metrics["eval/rounds"])
+    seconds = [float(row["seconds"]) for row in table]
+    assert all(0.0 <= value < 3_600.0 for value in seconds)
+    assert metrics["eval/total_seconds"] == pytest.approx(sum(seconds))
+    untimed = [{k: v for k, v in row.items() if k != "seconds"} for row in table]
+    assert untimed == [
+        {
+            "round": name,
+            "entering": entering,
+            "generated": entering,
+            "locked": locked,
+            "deferred": 2,
+            "peak_mem_gb": 0.0,
+        }
+        for name, entering, locked in (
+            ("det_cond_halt", 3, 1),
+            (NINE_VIEWS[0].name, 2, 0),
+            ("tail_escalated", 2, 0),
+        )
+    ]
+    written = tmp_path / "runs" / "sieve" / "dumps" / "sieve_metrics.json"
+    assert json_loads(written.read_text()) == metrics
     with open_npz(tmp_path / "runs" / "sieve" / "dumps" / "sieve_dump.npz") as dump:
         assert torch.equal(torch.from_numpy(dump["tail"]), torch.tensor([1, 2]))
         assert torch.equal(torch.from_numpy(dump["final_grids"][1]).long(), _LABELS[1])
@@ -185,7 +296,7 @@ def _host_lock(acceptor: CommitteeLock, grids: Tensor, media: Tensor) -> Tensor:
 
 
 def _three_gigabytes(device: torch.device) -> float:
-    del device
+    assert device == torch.device("cuda")
     return 3e9
 
 
@@ -201,7 +312,7 @@ def test_a_cuda_sieve_reports_and_resets_each_rounds_peak_memory(
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", _three_gigabytes)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", resets.append)
     metrics = sieve.run()
-    rounds = from_plain(metrics["eval/rounds"], list[dict[str, object]])
+    rounds = cast(list[dict[str, object]], metrics["eval/rounds"])
     assert [stat["peak_mem_gb"] for stat in rounds] == [3.0] * 3
     assert resets == [cuda] * 3
 
@@ -257,6 +368,7 @@ def test_qsel_round_selects_over_the_survivors_only(
     test_labels = torch.from_numpy(load_array(test / "all__labels.npy", np.generic))
     assert torch.equal(media, test_inputs[1:].long())
     assert torch.equal(labels, test_labels[1:].long())
+    assert (media.dtype, labels.dtype) == (torch.int64, torch.int64)
     expected, _ = qsel_grids(
         model,
         test_inputs[1:].long(),
@@ -643,6 +755,58 @@ def test_qsel_grids_keep_each_puzzles_highest_q_hypothesis(
     )
     assert torch.equal(q_halt, torch.stack(expected_q).max(dim=0).values)
     assert torch.equal(grids, torch.stack(expected_grids)[pick, torch.arange(2)])
+
+
+def test_qsel_grids_draws_each_seed_and_feeds_back_clamped_grids() -> None:
+    """Seeds 7 and 8 both beat puzzle 0's deployed start; puzzle 1 keeps its own."""
+    model = _SeedModel()
+    media = torch.tensor([[2, 10, 1], [11, 0, 5]])
+    grids, q_halt = qsel_grids(
+        cast("HypothesisRecursion", model),
+        media,
+        puzzle_identifiers=None,
+        hypotheses=2,
+        seed=7,
+        max_steps=2,
+    )
+    assert q_halt.tolist() == [8.0, 9.0]
+    assert grids.tolist() == [[8, 8, 8], [9, 9, 9]]
+    clamped = [
+        [[2, 10, own], [other, other, 5]] for own, other in ((1, 9), (7, 7), (8, 8))
+    ]
+    assert torch.stack(model.feedback[::2]).tolist() == [media.tolist()] * 3
+    assert torch.stack(model.feedback[1::2]).tolist() == clamped
+
+
+class _SeedModel:
+    """A generator whose halt logit and decoded digit are its fast latent."""
+
+    def __init__(self) -> None:
+        self.feedback: list[Tensor] = []
+
+    def init_z(self, rows: int) -> tuple[Tensor, Tensor]:
+        return torch.zeros(rows, 1), torch.tensor([[1.0], [9.0]])
+
+    def fresh_fast_states(self, rows: int, *, seed: int) -> Tensor:
+        return torch.tensor([[seed], [seed + 100]]).repeat(rows, 1, 1).float()
+
+    def act_step(
+        self,
+        media: Tensor,
+        z_slow: Tensor,
+        z_fast: Tensor,
+        puzzle_identifiers: Tensor | None,
+        feedback: Tensor,
+    ) -> dict[str, Tensor]:
+        assert puzzle_identifiers is None
+        self.feedback.append(feedback)
+        digit = z_fast.long().unsqueeze(-1).expand(*media.shape, 1)
+        return {
+            "logits": torch.zeros(*media.shape, 120).scatter(2, digit, 1.0),
+            "q_halt": z_fast[:, 0],
+            "z_slow": z_slow,
+            "z_fast": z_fast,
+        }
 
 
 def test_qsel_grids_without_fresh_draws_is_the_plain_rollout() -> None:

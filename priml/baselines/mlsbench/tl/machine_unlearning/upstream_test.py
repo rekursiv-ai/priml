@@ -11,16 +11,22 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import TYPE_CHECKING, Final
 from unittest import mock
+
+import sys
+import types
 
 import numpy as np
 import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision.testing import Recording, Returning
 from priml.baselines.mlsbench.dl.vision.upstream import hidden_accelerators
 from priml.baselines.mlsbench.tl.machine_unlearning import reference, upstream
+from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
@@ -121,8 +127,8 @@ def auc_from_scores(member_scores, nonmember_scores):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arch")
-    parser.add_argument("--dataset")
+    parser.add_argument("--arch", choices=["resnet20", "vgg16bn", "mobilenetv2"])
+    parser.add_argument("--dataset", choices=["cifar10", "cifar100", "fmnist"])
     parser.add_argument("--data-root")
     parser.add_argument("--forget-class", type=int, default=0)
     parser.add_argument("--pretrain-epochs", type=int, default=80)
@@ -150,7 +156,8 @@ def main():
     forget = DataLoader(forget_train, batch_size=args.batch_size, shuffle=True)
     model = build_model(args.arch, 10)
     initialize_weights(model)
-    pretrain(model, full, None, args.pretrain_epochs, args.lr, args.momentum, args.weight_decay)
+    device = torch.device("cpu")
+    pretrain(model, full, device, args.pretrain_epochs, args.lr, args.momentum, args.weight_decay)
     method = UnlearningMethod()
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     retain_iter, forget_iter = cycle_loader(retain), cycle_loader(forget)
@@ -158,9 +165,9 @@ def main():
         model.train()
         for step in range(max(1, min(len(retain), len(forget)))):
             method.unlearn_step(model, next(retain_iter), next(forget_iter), optimizer, step, epoch)
-    retain_acc, _ = evaluate_accuracy(model, DataLoader(retain_test, batch_size=args.batch_size), None)
-    forget_acc, test_scores = evaluate_accuracy(model, DataLoader(forget_test, batch_size=args.batch_size), None)
-    _, train_scores = evaluate_accuracy(model, DataLoader(forget_train, batch_size=args.batch_size), None)
+    retain_acc, _ = evaluate_accuracy(model, DataLoader(retain_test, batch_size=args.batch_size), device)
+    forget_acc, test_scores = evaluate_accuracy(model, DataLoader(forget_test, batch_size=args.batch_size), device)
+    _, train_scores = evaluate_accuracy(model, DataLoader(forget_train, batch_size=args.batch_size), device)
     print(f"TEST_METRICS auc={auc_from_scores(train_scores, test_scores)}")
 '''
 """A stand-in for ``run_unlearning.py``."""
@@ -237,6 +244,17 @@ def loaded(tmp_path: Path) -> tuple[upstream.Driver, dict[str, upstream.MethodMo
     return upstream.driver(root), upstream.variants(root, scratch)
 
 
+def test_importing_the_harness_restores_a_method_module_already_imported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_clone(tmp_path)
+    held = types.ModuleType("custom_unlearning")
+    monkeypatch.setitem(sys.modules, "custom_unlearning", held)
+    upstream.driver(tmp_path)
+    assert sys.modules["custom_unlearning"] is held
+
+
 def test_the_recipe_is_parsed_from_the_launch_script(tmp_path: Path) -> None:
     root = tmp_path / "clone"
     write_clone(root)
@@ -249,9 +267,8 @@ def test_the_recipe_is_parsed_from_the_launch_script(tmp_path: Path) -> None:
 
 def test_the_split_reads_targets_held_as_a_list_or_a_tensor(tmp_path: Path) -> None:
     script, _ = loaded(tmp_path)
-    assert upstream.upstream_split(script).keys() == reference.split_record().keys()
     record = upstream.upstream_split(script)
-    assert torch.equal(record["split/list/forget"], record["split/tensor/forget"])
+    assert mismatches(reference.split_record(), record) == []
 
 
 def test_every_variant_is_loaded_and_the_edits_replace_the_class(
@@ -280,7 +297,12 @@ def test_main_runs_end_to_end_and_records_every_step(tmp_path: Path) -> None:
     assert trace.pretrain_settings == (reference.TINY_PRETRAIN_EPOCHS, 0.1, 0.9, 5e-4)
     assert len(trace.steps) == reference.TINY_UNLEARN_EPOCHS
     assert [s.position for s in trace.steps] == [(0, 0), (1, 0)]
-    assert all(s.batches[3].eq(0).all() for s in trace.steps)
+    retained = sorted(set(reference.TRAIN_LABELS) - {reference.FORGET_CLASS})
+    for step in trace.steps:
+        assert step.batches[1].sort().values.tolist() == retained
+        assert step.batches[3].eq(reference.FORGET_CLASS).all()
+        assert step.state.keys() == trace.initial.keys()
+    assert all(0 <= accuracy <= 1 for accuracy in trace.accuracy)
     assert trace.steps[0].optimizer == (0.001, 0.9, 0.999, 1e-8, 0.0, 0.0)
     assert len(trace.confidence[0]) == reference.TRAIN_LABELS.count(0)
     assert len(trace.confidence[1]) == reference.TEST_LABELS.count(0)
@@ -288,6 +310,38 @@ def test_main_runs_end_to_end_and_records_every_step(tmp_path: Path) -> None:
     assert list(trace.teachers) == ["teacher"]
     assert trace.draws.shape == (8,)
     assert any(key.startswith("random_@data/sampler.py") for key in trace.sites)
+
+
+def test_the_lockstep_hands_a_method_its_schedule_and_keeps_every_state(
+    tmp_path: Path,
+) -> None:
+    script, _ = loaded(tmp_path)
+    module = _RecordingModule()
+    _, states = upstream.upstream_method_lockstep(script, module, "recording")
+    assert module.updates == list(reference.SCHEDULE)
+    assert module.rates == [0.001] * len(reference.SCHEDULE)
+    for before, after in pairwise(states):
+        torch.testing.assert_close(after["fc.bias"], before["fc.bias"] + 1)
+
+
+def test_main_hands_each_call_the_harness_settings(tmp_path: Path) -> None:
+    script, _ = loaded(tmp_path)
+    module = _RecordingModule()
+    pretrain = Recording(script.pretrain)
+    evaluate = Recording(script.evaluate_accuracy)
+    with (
+        hidden_accelerators(),
+        mock.patch.object(script, "pretrain", pretrain),
+        mock.patch.object(script, "evaluate_accuracy", evaluate),
+        mock.patch.object(script, "auc_from_scores", Returning(0.25)),
+    ):
+        trace, _ = upstream.upstream_main(script, module)
+    cpu = torch.device("cpu")
+    [((_, _, *settings), _)] = pretrain.calls
+    assert settings == [cpu, reference.TINY_PRETRAIN_EPOCHS, 0.1, 0.9, 5e-4]
+    assert [args[2] for args, _ in evaluate.calls] == [cpu] * 3
+    assert module.updates == [(0, 0), (1, 0)]
+    assert trace.auc == 0.25
 
 
 def test_main_notices_a_drawn_numpy_generator(tmp_path: Path) -> None:
@@ -344,7 +398,10 @@ def test_main_shortens_scrubs_max_steps_to_the_tiny_run(tmp_path: Path) -> None:
 
 def test_evaluation_scores_the_fixed_network_and_scores(tmp_path: Path) -> None:
     script, _ = loaded(tmp_path)
-    record = upstream.upstream_evaluation(script)
+    evaluate = Recording(script.evaluate_accuracy)
+    with mock.patch.object(script, "evaluate_accuracy", evaluate):
+        record = upstream.upstream_evaluation(script)
+    assert [args[2] for args, _ in evaluate.calls] == [torch.device("cpu")] * 2
     assert record.keys() == reference.evaluation_record().keys()
     assert record["evaluation/confidence"].shape == (4,)
     assert record["evaluation/empty_confidence"].dtype == torch.float64
@@ -377,12 +434,45 @@ def test_the_full_network_is_built_by_the_harness_from_the_seed(tmp_path: Path) 
     ]
 
 
+def test_each_setting_builds_its_own_architecture_full_and_tiny(tmp_path: Path) -> None:
+    script, _ = loaded(tmp_path)
+    build = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", build):
+        upstream.upstream_full_size(script, "vgg16bn-cifar100-class0")
+    assert [args for args, _ in build.calls] == [
+        ("vgg16bn", 100),
+        ("vgg16bn", vision_reference.CLASSES),
+    ]
+
+
 def test_a_launch_script_for_another_setting_is_refused(tmp_path: Path) -> None:
     root = tmp_path / "clone"
     write_clone(root)
     (root / upstream.LAUNCH).write_text(LAUNCH.replace("resnet20", "vgg16bn"))
     with pytest.raises(ValueError, match="vgg16bn on cifar10"):
         upstream.upstream_recipe(upstream.driver(root), root)
+
+
+class _RecordingModule:
+    """A method file whose one method notes its updates and moves the network."""
+
+    def __init__(self) -> None:
+        self.updates: list[tuple[object, object]] = []
+        self.rates: list[float] = []
+        self.UnlearningMethod: Callable[[], upstream.Method] = lambda: self
+
+    def unlearn_step(self, *args: object, **kwargs: object) -> dict[str, float]:
+        """Add one to every parameter and report no loss."""
+        assert not kwargs
+        model, _, _, optimizer, step, epoch = args
+        assert isinstance(model, torch.nn.Module)
+        assert isinstance(optimizer, torch.optim.Optimizer)
+        self.updates.append((epoch, step))
+        self.rates.append(reference.adam_settings(optimizer)[0])
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.add_(1)
+        return {"loss": 0.0}
 
 
 if __name__ == "__main__":

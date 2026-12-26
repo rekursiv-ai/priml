@@ -75,6 +75,22 @@ def test_the_evaluation_and_auc_match_the_harness() -> None:
     assert_exact(stored("evaluation/"), reference.evaluation_record())
 
 
+def test_the_evaluation_labels_are_classes_some_predictions_hit_and_some_miss() -> None:
+    for media, label in reference.evaluation_batches():
+        assert label.dtype == torch.int64
+        assert len(label) == len(media)
+        assert torch.isin(label, torch.arange(vision_reference.CLASSES)).all()
+    assert 0 < reference.evaluation_record()["evaluation/accuracy"].item() < 1
+
+
+def test_the_fixed_scores_are_float32_probabilities_in_eighths_with_ties() -> None:
+    for scores in map(torch.from_numpy, reference.fixed_scores()):
+        assert scores.dtype == torch.float32
+        assert ((scores > 0) & (scores < 1)).all()
+        assert torch.equal(scores * 8, (scores * 8).round())
+        assert len(scores.unique()) < len(scores)
+
+
 def test_no_stored_auc_ranks_a_score_both_sets_hold() -> None:
     member, nonmember = reference.fixed_scores()
     record = stored("main/") | {

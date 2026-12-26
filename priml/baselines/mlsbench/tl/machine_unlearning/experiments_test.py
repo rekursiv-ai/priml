@@ -14,6 +14,10 @@ import inspect
 import pytest
 import torch
 
+from priml.baselines.mlsbench.dl.vision import (
+    experiments as vision_experiments,
+    settings,
+)
 from priml.baselines.mlsbench.dl.vision.experiments_test import changed_fields
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
@@ -39,6 +43,7 @@ from priml.testing.golden import assert_pprint_golden
 
 
 if TYPE_CHECKING:
+    from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
     from priml.baselines.mlsbench.tl.machine_unlearning.unlearning import (
         MachineUnlearning,
     )
@@ -105,10 +110,20 @@ def test_a_baseline_changes_only_the_method(
 
 
 @pytest.mark.parametrize(
-    ("factory", "network", "classes", "directory"),
+    ("factory", "network", "classes", "vision"),
     [
-        (exp005, VGG16BN.Config, 100, "/datasets/cifar100"),
-        (exp006, MobileNetV2.Config, 10, "/datasets/fmnist"),
+        (
+            exp005,
+            VGG16BN.Config,
+            100,
+            settings.vgg16bn_cifar100(vision_experiments.exp000()),
+        ),
+        (
+            exp006,
+            MobileNetV2.Config,
+            10,
+            settings.mobilenetv2_fmnist(vision_experiments.exp000()),
+        ),
     ],
     ids=["exp005", "exp006"],
 )
@@ -116,7 +131,7 @@ def test_a_setting_changes_only_the_network_and_the_dataset(
     factory: ExperimentFactory[MachineUnlearning.Config],
     network: type[VGG16BN.Config | MobileNetV2.Config],
     classes: int,
-    directory: str,
+    vision: VisionTrainLoop,
 ) -> None:
     changed = changed_fields(exp000(), factory())
     assert changed - {"experiment_name"}
@@ -128,8 +143,12 @@ def test_a_setting_changes_only_the_network_and_the_dataset(
     model = cfg.pretrain.model
     assert isinstance(model, (VGG16BN.Config, MobileNetV2.Config))
     assert type(model) is network
-    assert model.channels_out == classes
-    assert cfg.dataset.working_dir == directory
+    assert (model.channels_in, model.channels_out) == (3, classes)
+    assert cfg.dataset.working_dir == vision.dataset.working_dir
+    assert (cfg.dataset.mean, cfg.dataset.std) == (
+        vision.dataset.mean,
+        vision.dataset.std,
+    )
     assert isinstance(cfg.method, RetainFinetune.Config)
 
 

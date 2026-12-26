@@ -48,6 +48,7 @@ from priml.baselines.sudoku.views import NINE_VIEWS
 from priml.testing import regenerate
 from priml.testing.golden import (
     assert_tensor_golden_part,
+    assert_text_golden,
     locked_directory,
     mismatches,
     read_tensors,
@@ -386,15 +387,25 @@ def test_staged_run_gates_screens_and_latches_full_evals(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    regenerate_golden: bool,
 ) -> None:
     """The gate opens at 4, whose perfect screen latches full evals at 4 and 6."""
     cfg = _reproduction_config(tmp_path)
     cfg.generator.max_steps = 6
     cfg.eval_every_steps = 2
     cfg.dev_screen_count = 2
+    cfg.screen_gate_det_accuracy = 1.0
     cfg.full_eval.evaluation_count = 2
+    cfg.wandb_project = "project"
     repro = cfg.make()
+    tracker = _RecordingTracker()
     calls: list[tuple[str, int]] = []
+
+    def make(config: WandbTracker.Config) -> _RecordingTracker:
+        del config
+        return tracker
+
+    monkeypatch.setattr(WandbTracker.Config, "make", make)
 
     def train_segment(boundary: int) -> tuple[float, bool]:
         calls.append(("train", boundary))
@@ -402,7 +413,7 @@ def test_staged_run_gates_screens_and_latches_full_evals(
 
     def det_gate(step: int) -> tuple[int, int, float]:
         calls.append(("gate", step))
-        return (0 if step == 2 else 2), 2, 1.0
+        return (1 if step == 2 else 2), 2, 1.0
 
     def dev_screen(step: int) -> tuple[int, int, None, float]:
         calls.append(("screen", step))
@@ -430,10 +441,54 @@ def test_staged_run_gates_screens_and_latches_full_evals(
         ("screen", 6),
         ("full", 6),
     ]
-    results = json_loads(repro._metrics_path().read_text(), dict[str, object])
-    assert results["eval/first_dev_perfect_step"] == 4
-    assert results["eval/first_fullset_perfect_step"] == 6
-    assert results["eval/total_seconds"] == 3 + 2 + 2 + 2
+    metrics_path = tmp_path / "runs" / "repro" / "metrics.json"
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="staged_run_metrics",
+        rendered=metrics_path.read_text().removesuffix("\n"),
+    )
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="staged_run_tracked",
+        rendered="\n".join(json.dumps(entry) for entry in tracker.logged),
+    )
+
+
+def test_a_gate_that_solves_nothing_stays_closed_at_the_default_accuracy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _reproduction_config(tmp_path)
+    cfg.generator.max_steps = 6
+    cfg.eval_every_steps = 2
+    cfg.dev_screen_count = 2
+    cfg.full_eval.evaluation_count = 2
+    repro = cfg.make()
+    screened: list[int] = []
+
+    def train_segment(boundary: int) -> tuple[float, bool]:
+        del boundary
+        return 1.0, True
+
+    def det_gate(step: int) -> tuple[int, int, float]:
+        return (0 if step == 2 else 2), 2, 1.0
+
+    def dev_screen(step: int) -> tuple[int, int, None, float]:
+        screened.append(step)
+        return 2, 2, None, 1.0
+
+    def full_eval(step: int) -> tuple[dict[str, object], float]:
+        del step
+        return {"eval/n_correct": 2}, 1.0
+
+    monkeypatch.setattr(repro, "_train_segment", train_segment)
+    monkeypatch.setattr(repro, "_det_gate", det_gate)
+    monkeypatch.setattr(repro, "_dev_screen", dev_screen)
+    monkeypatch.setattr(repro, "_full_eval", full_eval)
+    repro.run()
+    assert screened == [4, 6]
 
 
 def test_checkpoint_logical_needs_a_generator_root(tmp_path: Path) -> None:
@@ -612,7 +667,8 @@ def _stage_record(
 
 def _harvest_stage(h: Harness, repro: Reproduction) -> dict[str, Tensor]:
     """Harvest, require the shard the fixtures froze, and record its rows."""
-    harvested, _ = repro._run_harvest()
+    harvested, seconds = repro._run_harvest()
+    _assert_elapsed(seconds)
     shard = _shard(harvested, prefix="harvest/")
     stored = {k: v for k, v in h.fixtures.items() if k.startswith("harvest/")}
     report = mismatches(stored, shard)
@@ -628,7 +684,7 @@ def _verifier_stage(
     harvest_dir: Path,
 ) -> dict[str, Tensor]:
     """Fit committee member 0 and require the stored member's weights."""
-    repro._verifier_fit(0, harvest_dir)
+    _assert_elapsed(repro._verifier_fit(0, harvest_dir))
     weights = load_eval_weights(repro._verifier_checkpoint_path(0))
     report = mismatches(h._stored("verifier_s0/"), weights)
     assert not report, report
@@ -666,11 +722,13 @@ def _train_stage(
                 f"mint train_{first} first.",
             )
         state = cast("dict[str, dict[str, object]]", _state(golden, prefix=prefix))
-        _refill_generators(state, seed=0)
+        _refill_generators(state)
         path = repro._checkpoint_path(first)
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(state, path)
-    repro._train_segment(boundary)
+    seconds, trained = repro._train_segment(boundary)
+    assert trained
+    _assert_elapsed(seconds)
     record = _segment_record(repro, stage)
     if boundary == first:
         # ``train_2`` resumes from this checkpoint rebuilt from its record, so
@@ -721,13 +779,20 @@ def _evaluation_stage(repro: Reproduction, stage: str) -> dict[str, Tensor]:
         exact, of, _ = repro._det_gate(step)
         return {f"{stage}/exact": torch.tensor(exact), f"{stage}/of": torch.tensor(of)}
     if kind == "screen":
-        exact, of, false_accepts, _ = repro._dev_screen(step)
+        exact, of, false_accepts, seconds = repro._dev_screen(step)
+        _assert_elapsed(seconds)
         out = {f"{stage}/exact": torch.tensor(exact), f"{stage}/of": torch.tensor(of)}
         if false_accepts is not None:
             out[f"{stage}/false_accepts"] = torch.tensor(false_accepts)
         return out
-    metrics, _ = repro._full_eval(step)
+    metrics, seconds = repro._full_eval(step)
+    _assert_elapsed(seconds)
     return {f"{stage}/{k}": v for k, v in metric_tensors(metrics).items()}
+
+
+def _assert_elapsed(seconds: float) -> None:
+    """Require a duration, not the clock reading it was taken from."""
+    assert 0.0 <= seconds < 3_600.0
 
 
 class _FrozenEvaluations:
@@ -792,7 +857,7 @@ def _drop_generators(state: dict[str, dict[str, object]]) -> None:
     state["rng"].pop("cuda_uuids", None)
 
 
-def _refill_generators(state: dict[str, dict[str, object]], *, seed: int) -> None:
+def _refill_generators(state: dict[str, dict[str, object]], *, seed: int = 0) -> None:
     """Put a fresh generator state seeded ``seed`` at each of :data:`_GENERATORS`."""
     torch_state = torch.Generator().manual_seed(seed).get_state()
     stand_in = random.Random(seed)  # noqa: S311 -- A fixed state, not a secret.
@@ -979,6 +1044,10 @@ def test_the_refilled_generators_are_never_read(
         tmp_path,
         train=False,
     )
+    (resumed,) = tmp_path.rglob("step_00000001.pt")
+    state = cast("dict[str, dict[str, object]]", torch.load(resumed, weights_only=True))
+    drawn = torch.Generator().manual_seed(seed).get_state()
+    assert torch.equal(cast(Tensor, state["step"]["halt_rng"]), drawn)
     part = {k: v for k, v in golden.items() if k.startswith("train_2/")}
     assert mismatches(part, record) == []
 

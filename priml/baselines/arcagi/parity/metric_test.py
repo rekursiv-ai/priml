@@ -311,6 +311,21 @@ def test_update_records_halt_confidence_and_validates_identifiers(
             )
 
 
+def test_update_wraps_integer_tokens_to_bytes(tmp_path: Path) -> None:
+    """The reference voted on uint8 tokens, so 256 more is the same token."""
+    write_manifest(tmp_path)
+    metric = PassK.Config(working_dir=tmp_path).make()
+    tokens = torch.tensor([[4, 3, 0, 0], [260, 259, 256, 256]])
+    metric.update(
+        torch.nn.functional.pad(tokens, (1, 0)),
+        media=tokens,
+        puzzle_identifiers=torch.tensor([1, 1]),
+    )
+
+    (votes,) = metric.votes["multi"].values()
+    assert votes[0] == votes[1]
+
+
 def test_update_continues_after_blank_identifier_in_same_batch(tmp_path: Path) -> None:
     write_manifest(tmp_path)
     (tmp_path / "identifiers.json").write_text(

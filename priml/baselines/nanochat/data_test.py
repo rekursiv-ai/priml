@@ -1022,6 +1022,16 @@ def test_prepared_metadata_ignores_obsolete_checksums(
     assert batch["label"].tolist() == [[2, 0, 4, 1]]
 
 
+@pytest.mark.parametrize("field", ["prepared_train_manifest", "prepared_eval_manifest"])
+def test_a_prepared_manifest_that_is_not_a_mapping_is_unreadable(
+    prepared_config: NanoChatData.Config,
+    field: str,
+) -> None:
+    Path(cast(str, getattr(prepared_config, field))).write_text("[]")
+    with pytest.raises(ReadError):
+        prepared_config.make()
+
+
 def test_prepared_geometry_cannot_silently_change_the_evaluation(
     prepared_config: NanoChatData.Config,
 ) -> None:

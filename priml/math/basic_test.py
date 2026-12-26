@@ -232,6 +232,25 @@ def test_multiple_keeps_the_numpy_dtype_it_was_given() -> None:
     np.testing.assert_array_equal(snapped, np.array([2.5, 2.5, 5.0], dtype=np.float32))
 
 
+def test_multiple_rounds_each_way_between_grid_points() -> None:
+    values = [-3.0, 0.5, 4.0, 5.5]
+    for multiple in (2, 2.0):
+        up = ceil_multiple(torch.tensor(values), multiple)
+        down = floor_multiple(torch.tensor(values), multiple)
+        assert isinstance(up, Tensor)
+        assert isinstance(down, Tensor)
+        assert up.tolist() == [-2, 2, 4, 6]
+        assert down.tolist() == [-4, 0, 4, 4]
+        np.testing.assert_array_equal(
+            ceil_multiple(np.array(values), multiple),
+            up.numpy(),
+        )
+        np.testing.assert_array_equal(
+            floor_multiple(np.array(values), multiple),
+            down.numpy(),
+        )
+
+
 def test_a_float_grid_promotes_an_integer_input() -> None:
     """The result must land ON the grid, which an integer cast destroys.
 

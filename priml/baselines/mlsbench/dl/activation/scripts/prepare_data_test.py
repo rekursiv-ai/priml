@@ -28,7 +28,10 @@ def test_main_prepares_cifar10_in_the_requested_directory(
     monkeypatch.setattr(prepare_data, "prepare", record)
     monkeypatch.setattr(sys, "argv", ["prepare_data", "--directory", str(tmp_path)])
     assert prepare_data.main() == 0
-    assert called == [(tmp_path, "cifar10")]
+    monkeypatch.setattr(sys, "argv", ["prepare_data"])
+    assert prepare_data.main() == 0
+    default = Path("/opt/scratch/datasets/cifar10")
+    assert called == [(tmp_path, "cifar10"), (default, "cifar10")]
 
 
 def test_main_help_describes_the_command(

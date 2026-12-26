@@ -86,6 +86,7 @@ def test_batchnorm_parameters_escape_weight_decay() -> None:
     optimizer = config.optimizer.make()(step_model)
     assert isinstance(optimizer, CompositeOptimizer)
     bn, rest = optimizer.optimizers
+    assert bn.param_groups[0]["lr"] == rest.param_groups[0]["lr"] == 1.0
     assert bn.param_groups[0]["weight_decay"] == 0.0
     assert rest.param_groups[0]["weight_decay"] == 1e-4
     names = {id(p): n for n, p in step_model.named_parameters()}
@@ -148,6 +149,62 @@ def test_train_step_resizes_to_the_scheduled_resolution() -> None:
     step._model = _Recorder(model, seen)
     step.train_step(**tiny_batch(image=8))
     assert seen == [16]
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_training_shrinks_a_side_by_averaging_its_pixels(wide: bool) -> None:
+    config = _spied_step()
+    config.resolution_min = config.resolution_max = 4
+    step = config.make()
+    tall = torch.randn(2, 3, 8, 4)
+    halved = (tall[:, :, ::2] + tall[:, :, 1::2]) / 2
+    image, expected = (tall.mT, halved.mT) if wide else (tall, halved)
+    step.train_step(image=image, label=torch.tensor([0, 2]))
+    torch.testing.assert_close(_spy(step).media, expected)
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float16])
+def test_the_model_runs_under_the_configured_autocast(
+    dtype: torch.dtype | None,
+) -> None:
+    config = _spied_step()
+    config.dtype_autocast = dtype
+    step = config.make()
+    step.call_eval(image=torch.randn(2, 3, 4, 5))
+    assert _spy(step).dtype_autocast == dtype
+
+
+class _Spy(nn.Module):
+    """A linear classifier keeping the last image batch and autocast dtype it saw."""
+
+    def __init__(self, num_classes: int) -> None:
+        super().__init__()
+        self.media = torch.empty(0)
+        self.dtype_autocast: torch.dtype | None = None
+        self.bn = nn.BatchNorm1d(3)
+        self.fc = nn.Linear(3, num_classes)
+
+    @override
+    def forward(self, media: Tensor) -> Tensor:
+        self.media = media
+        enabled = torch.is_autocast_enabled("cpu")
+        self.dtype_autocast = torch.get_autocast_dtype("cpu") if enabled else None
+        return self.fc(self.bn(media.mean(dim=(-2, -1))))
+
+
+def _spied_step() -> ImageNetTrainStep.Config:
+    config = tiny_step()
+    model = config.model = TorchvisionResNet.Config()
+    model.arch = PartialConfig(_Spy)
+    model.channels_out = 3
+    return config
+
+
+def _spy(step: ImageNetTrainStep) -> _Spy:
+    model = step.model
+    assert isinstance(model, TorchvisionResNet)
+    assert isinstance(model.net, _Spy)
+    return model.net
 
 
 def test_tta_sums_the_image_and_its_mirror() -> None:

@@ -167,6 +167,22 @@ def test_exp006_changes_only_the_outer_allowance() -> None:
     assert parent.udiff(fork, mode="fields", finalize=False, color=False) == ""
 
 
+def test_every_experiment_carries_its_own_number() -> None:
+    recipes = {
+        "exp000": exp000,
+        "exp001": experiments.exp001,
+        "exp002": experiments.exp002,
+        "exp003": experiments.exp003,
+        "exp004": experiments.exp004,
+        "exp005": experiments.exp005,
+        "exp006": experiments.exp006,
+        "exp_smoke": exp_smoke,
+    }
+    assert {name: recipe().experiment_name for name, recipe in recipes.items()} == {
+        name: name for name in recipes
+    }
+
+
 def test_every_fork_calls_its_named_parent() -> None:
     recipes = [
         exp000,
@@ -194,7 +210,12 @@ def test_smoke_retains_every_architecture_and_all_numerical_choices() -> None:
     cfg = exp_smoke().copy_tree().finalize()
     assert isinstance(cfg.folds, GroupedFolds.Config)
     assert cfg.folds.count == 2
-    assert cfg.validation.max_epochs == cfg.ensemble_loop.max_epochs == 3
+    for loop in (cfg.validation, cfg.ensemble_loop):
+        schedule = loop.step.lr_schedule
+        assert isinstance(schedule, RecursiveCosine.Config)
+        assert loop.max_epochs == loop.step.train_budget_epochs == schedule.T_max == 3
+    preprocessing = cfg.validation.dataset.preprocessing
+    assert preprocessing.window_step == preprocessing.window_size / 4
     assert len(cfg.ensemble) == 3
     for model in [cfg.validation.step.model, *cfg.ensemble]:
         assert isinstance(
@@ -203,6 +224,8 @@ def test_smoke_retains_every_architecture_and_all_numerical_choices() -> None:
         )
         assert model.num_samples == 100
         assert model.channels_hidden == 2
+        if isinstance(model, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
+            assert model.channels_projection == 2
     parent = exp000().validation.step
     assert cfg.validation.step.optimizer == parent.optimizer
     loss = cfg.validation.step.loss

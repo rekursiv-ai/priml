@@ -63,7 +63,18 @@ def test_only_flipped_images_count_toward_the_poison_fit() -> None:
 def test_an_empty_split_counts_as_zero_as_the_references_max_one_does() -> None:
     metric = PoisonRobustness.Config().make()
     metric.update(predicting([0]), label=torch.tensor([0]), split=TEST)
-    assert metric.compute()["poison_fit"] == 0.0
+    assert metric.compute() == {"test_acc": 1.0, "poison_fit": 0.0, "robust_score": 1.0}
+
+
+def test_a_single_flipped_image_is_its_whole_split() -> None:
+    metric = PoisonRobustness.Config().make()
+    metric.update(
+        predicting([0, 1]),
+        label=torch.tensor([0, 1]),
+        poison=torch.tensor([False, True]),
+        split=POISONED,
+    )
+    assert metric.compute()["poison_fit"] == 1.0
 
 
 def test_reset_and_state_dict_round_trip() -> None:

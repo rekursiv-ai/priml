@@ -16,6 +16,10 @@ from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.baselines.mlsbench.dl.weighting import reference
+from priml.baselines.mlsbench.dl.weighting.data import (
+    LongTailCifar100Data,
+    long_tail_indices,
+)
 from priml.baselines.mlsbench.dl.weighting.experiments import exp000
 from priml.testing.golden import mismatches, read_tensors
 
@@ -47,8 +51,15 @@ def test_every_weighting_and_its_loss_match_the_script() -> None:
 
 
 def test_the_cifar100_long_tail_counts_and_weights_match_main() -> None:
-    record, _ = reference.counts_record()
+    record, indices = reference.counts_record()
     assert_exact(stored("counts/") | stored("main/"), record)
+    expected, _ = long_tail_indices(
+        reference.balanced_label(),
+        imbalance_ratio=reference.RATIO,
+        num_classes=reference.CLASSES,
+        seed=LongTailCifar100Data.Config().subset_seed,
+    )
+    assert torch.equal(indices, expected)
 
 
 def test_the_synthetic_cut_keeps_the_scripts_images_in_its_order() -> None:
@@ -57,6 +68,7 @@ def test_the_synthetic_cut_keeps_the_scripts_images_in_its_order() -> None:
 
 def test_synthetic_images_keep_their_source_index_after_crop_and_mirror() -> None:
     media, _ = reference.long_tail_split()
+    assert media.dtype == torch.uint8
     codes = media[:, 2, 7:9, 11:14].flip(-1)
     count = reference.SPLIT_CLASSES * reference.SPLIT_PER_CLASS
     expected = torch.arange(1, count + 1).repeat_interleave(2 * 3).reshape(count, 2, 3)
@@ -132,8 +144,16 @@ def test_each_settings_counts_and_weights_match_main(name: str) -> None:
     prefix = f"settings/{name}/"
     expected = stored_settings(f"{prefix}counts") | stored_settings(f"{prefix}weight/")
     assert len(expected) == 1 + len(reference.WEIGHTS)
-    record, _ = reference.setting_counts_record(name)
+    record, indices = reference.setting_counts_record(name)
     assert_exact(expected, record)
+    setting = reference.SETTINGS[name]
+    kept, _ = long_tail_indices(
+        reference.balanced_label(setting.classes),
+        imbalance_ratio=setting.imbalance_ratio,
+        num_classes=setting.classes,
+        seed=LongTailCifar100Data.Config().subset_seed,
+    )
+    assert torch.equal(indices, kept)
 
 
 @pytest.mark.parametrize(
@@ -147,10 +167,12 @@ def test_each_settings_counts_and_weights_match_main(name: str) -> None:
 )
 def test_two_updates_at_each_setting_match_the_script(key: str) -> None:
     name, weighting = key.split("/")
+    states: list[dict[str, torch.Tensor]] = []
     assert_exact(
         stored_settings(f"settings/{name}/lockstep/{weighting}/"),
-        reference.setting_lockstep_record(key),
+        reference.setting_lockstep_record(key, states=states),
     )
+    assert len(states) == vision_reference.STEPS
 
 
 def test_the_cifar10_loader_yields_the_scripts_images_in_its_order(

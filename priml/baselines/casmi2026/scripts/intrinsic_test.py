@@ -96,7 +96,7 @@ def test_writer_keeps_complete_arrays_vocabularies_and_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, record, capabilities = _boundary(monkeypatch)
-    request, output = tmp_path / "input.parquet", tmp_path / "intrinsic"
+    request, output = tmp_path / "input.parquet", tmp_path / "nested" / "intrinsic"
     parquet.write_table(
         Table.from_pydict({"smiles": ["valid", "invalid", "valid", None]}),
         request,
@@ -141,6 +141,8 @@ def test_writer_keeps_complete_arrays_vocabularies_and_provenance(
     }
     with pytest.raises(FileExistsError):
         intrinsic.prepare_intrinsic(request, output=output, version=IDENTITY_RDKIT)
+    with pytest.raises(ValueError, match="aliases protected input"):
+        intrinsic.prepare_intrinsic(request, output=request, version=IDENTITY_RDKIT)
     parquet.write_table(Table.from_pydict({"smiles": [None]}), request)
     empty = tmp_path / "empty"
     intrinsic.prepare_intrinsic(request, output=empty, version=IDENTITY_RDKIT)

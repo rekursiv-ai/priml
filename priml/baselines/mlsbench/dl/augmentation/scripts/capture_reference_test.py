@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 import functools
 
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.augmentation import reference, upstream
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
     from PIL import Image
     from torch import Tensor
 
-    from priml.baselines.mlsbench.dl.vision.upstream import Batches, Upstream
+    from priml.baselines.mlsbench.dl.vision.upstream import Batches, Lockstep, Upstream
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -103,7 +104,10 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
         },
     )
     captured = capture_reference.capture(root, scratch, sides=sides)
+    assert captured.sites == {}
     assert captured.record.keys() == stored.keys() | settings.keys()
+    recipe = ("schedule/lr", "optimizer/settings")
+    assert {captured.record[key].dtype for key in recipe} == {torch.float64}
     report = captured.report
     assert report[:2] == ["full size differs", "settings differ"]
     names = ("pad_crop_flip", *upstream.EDITED)
@@ -163,11 +167,13 @@ def setting_lockstep(
     trace: object,
     *,
     key: str,
-    **kwargs: object,
-) -> tuple[dict[str, Tensor], list[dict[str, Tensor]]]:
-    """Stand in for the script's lockstep at a setting: a batch and a loss under ``key``."""
-    del script, name, trace, kwargs
-    return {f"{key}/media": torch.ones(2), f"{key}/loss": torch.ones(2)}, []
+    setting: str = "",
+    images: Tensor | None = None,
+) -> Lockstep:
+    """Stand in for the script's lockstep: its images, and a loss naming the setting."""
+    del script, name, trace
+    media = torch.zeros(2) if images is None else images
+    return {f"{key}/media": media, f"{key}/loss/{setting}": torch.ones(2)}, []
 
 
 def port_setting_lockstep(
@@ -176,9 +182,38 @@ def port_setting_lockstep(
     states: list[dict[str, Tensor]] | None = None,
     setting: str = "",
 ) -> dict[str, Tensor]:
-    """Stand in for the port's lockstep at a setting: the script's batch, no update."""
+    """Stand in for the port's lockstep at a setting: the setting's images, no update."""
     del states
-    return {f"{reference.lockstep_key(name, setting=setting)}/media": torch.ones(2)}
+    key = reference.lockstep_key(name, setting=setting)
+    return {f"{key}/media": reference.lockstep_images(setting)}
+
+
+def dataset_pipelines(script: object, *, dataset: str = "cifar100") -> tuple[str, str]:
+    """Stand in for a script's pipelines: each one's dataset and split."""
+    del script
+    return f"{dataset} train", f"{dataset} test"
+
+
+def setting_pixels(
+    setting: str,
+    name: str,
+    train: str,
+    *,
+    sides: object,
+) -> tuple[list[str], list[str]]:
+    """Stand in for a pipeline's comparison: one line of pixels and one of census."""
+    del sides
+    return [f"{setting}/{name}: {train}"], ["census"]
+
+
+def stand_in_settings(
+    *args: object,
+    pristine: str,
+    sides: object,
+) -> tuple[dict[str, Tensor], list[str]]:
+    """Stand in for the settings' comparison, naming the script it takes as pristine."""
+    del args, sides
+    return {pristine: torch.zeros(2)}, [pristine]
 
 
 def test_capture_settings_joins_every_settings_comparison(tmp_path: Path) -> None:
@@ -186,11 +221,9 @@ def test_capture_settings_joins_every_settings_comparison(tmp_path: Path) -> Non
     logits = torch.zeros(2)
     sides = ScriptedSides(
         {
-            vision_capture_reference.compare_task_settings: Returning(
-                ({"shared": logits}, ["shared"]),
-            ),
-            upstream.pipelines: Returning((TRAIN, "test")),
-            capture_reference.compare_pipeline: Returning((["pixels"], ["census"])),
+            vision_capture_reference.compare_task_settings: stand_in_settings,
+            upstream.pipelines: dataset_pipelines,
+            capture_reference.compare_pipeline: setting_pixels,
             upstream.upstream_pipeline: Returning(torch.ones(2)),
             reference.source_images: Returning(torch.ones(2)),
             reference.classified: Returning(logits),
@@ -210,23 +243,22 @@ def test_capture_settings_joins_every_settings_comparison(tmp_path: Path) -> Non
     )
     settings = reference.SETTINGS
     variants = list(reference.AUGMENTS)
-    expected = {"shared": logits} | {
+    expected = {"pad_crop_flip": logits} | {
         f"settings/{s}/{n}/augment": logits for s in settings for n in variants
     }
     expected |= {
-        f"{reference.lockstep_key(n, setting=s)}/loss": torch.ones(2)
+        f"{reference.lockstep_key(n, setting=s)}/loss/{s}": torch.ones(2)
         for s in settings
         for n in variants
     }
     assert mismatches(expected, record) == []
-    assert report == [
-        "shared",
-        *(
-            line
-            for _ in settings
-            for line in [*(["pixels", "census"] * len(variants)), "test"]
-        ),
-    ]
+    lines = ["pad_crop_flip"]
+    for setting in settings:
+        train = f"{vision_reference.SETTINGS[setting].dataset} train"
+        for name in variants:
+            lines += [f"{setting}/{name}: {train}", "census"]
+        lines.append("test")
+    assert report == lines
 
 
 FULL: Final = {f"{op}+": 1 for op in upstream.OPS.values()} | {
@@ -272,6 +304,39 @@ def test_compare_pipeline_reports_pixels_and_the_census_of_a_policy() -> None:
         assert census == []
 
 
+def test_compare_pipeline_runs_the_settings_own_experiment() -> None:
+    setting, name = "mobilenetv2-fmnist", "pad_crop_flip"
+    images = reference.source_images(setting, 2)
+    want = reference.augmented(
+        name,
+        reference.prepared(setting, images),
+        seed=vision_reference.SEED,
+        factory=reference.SETTINGS[setting][name],
+    )
+    sides = ScriptedSides(
+        {
+            reference.source_images: Returning(images),
+            upstream.upstream_pipeline: Returning(want),
+        },
+    )
+    assert capture_reference.compare_pipeline(setting, name, TRAIN, sides=sides) == (
+        [],
+        [],
+    )
+
+
+def pipeline_media(
+    media: dict[str, Tensor],
+    pipeline: str,
+    images: Tensor,
+    *,
+    seed: int,
+) -> Tensor:
+    """Stand in for running a pipeline of :func:`dataset_pipelines`: its ``media``."""
+    del images, seed
+    return media[pipeline]
+
+
 def test_compare_test_pipeline_normalizes_the_prepared_images() -> None:
     setting = "mobilenetv2-fmnist"
     images = reference.source_images(setting, 2)
@@ -284,13 +349,15 @@ def test_compare_test_pipeline_normalizes_the_prepared_images() -> None:
     pipelines = ScriptedSides(
         {
             reference.source_images: Returning(images),
-            upstream.pipelines: Returning(("x", "t")),
+            upstream.pipelines: dataset_pipelines,
         },
     )
     script = SCRIPTS["pad_crop_flip"]
-    sides = pipelines.replacing({upstream.upstream_pipeline: Returning(want)})
+    run = functools.partial(pipeline_media, {"fmnist test": want})
+    sides = pipelines.replacing({upstream.upstream_pipeline: run})
     assert capture_reference.compare_test_pipeline(script, setting, sides=sides) == []
-    sides = pipelines.replacing({upstream.upstream_pipeline: Returning(want + 1)})
+    run = functools.partial(pipeline_media, {"fmnist test": want + 1})
+    sides = pipelines.replacing({upstream.upstream_pipeline: run})
     key = f"settings/{setting}/test/pipeline"
     assert capture_reference.compare_test_pipeline(script, setting, sides=sides) == [
         f"{key}: {want.numel()}/{want.numel()} differ",
@@ -364,20 +431,40 @@ def test_compare_pipelines_counts_the_census_and_matches_the_test_pipeline() -> 
     ]
 
 
+@pytest.mark.parametrize("setting", ["", "mobilenetv2-fmnist"])
+def test_a_lockstep_report_names_its_setting_once(setting: str) -> None:
+    key = reference.lockstep_key("cutout", setting=setting)
+    theirs = {"cutout": ({f"{key}/media": torch.zeros(2)}, [{"w": torch.zeros(2)}])}
+    ours = Returning({f"{key}/media": torch.ones(2)})
+    report = capture_reference.compare_lockstep(
+        theirs,
+        setting=setting,
+        sides=ScriptedSides({reference.lockstep_record: ours}),
+    )
+    assert [line.split(": ")[0] for line in report] == [key, f"{key}/media"]
+
+
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
-    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
-    sides = ScriptedSides({capture_reference.capture: stand_in})
-    root, out = tmp_path / "root", tmp_path / "out"
-    argv = ["--root", str(root), "--out", str(out)]
+    sides = ScriptedSides({capture_reference.capture: captured_root})
+    out = tmp_path / "out"
+    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
     assert capture_reference.main(argv, sides=sides) == 0
-    [((given, scratch), keywords)] = stand_in.calls
-    assert "capture-reference-" in str(scratch)
-    assert (given, keywords) == (root, {"sides": sides})
-    assert read_tensors(out / "reference.pt").keys() == {"x"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+    assert read_tensors(out / "reference.pt").keys() == {"clone"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
+
+
+def captured_root(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: object,
+) -> vision_reference.Captured:
+    """Stand in for the capture: a value and a setting's, both keyed by the root."""
+    del scratch, sides
+    record = {root.name: torch.zeros(2), f"settings/{root.name}": torch.ones(2)}
+    return vision_reference.Captured(record=record, sites={}, report=[])
 
 
 def test_help_describes_this_capture() -> None:

@@ -17,9 +17,11 @@ seed: the torch sampler on any CPU, the kernel on the GPU.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
+from fractions import Fraction
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Final, cast, override
+from unittest.mock import Mock
 
 import contextlib
 import ctypes
@@ -323,6 +325,8 @@ def test_storage_allocate_matches_the_env_and_policy_geometry() -> None:
     assert storage.rewards.shape == (4, 6)
     assert storage.rewards.dtype == torch.float64
     assert storage.initial_states.shape == (2, 6, 8)
+    assert storage.features is None
+    assert storage.frame_cells is None
     graph = StepGraph(
         policy=policy,
         sampler=TorchPhiloxSampler.Config().make(),
@@ -333,6 +337,94 @@ def test_storage_allocate_matches_the_env_and_policy_geometry() -> None:
     )
     assert graph.rows == slice(4, 6)
     assert graph.state.shape == (2, 2, 8)
+
+
+def test_a_joint_slot_allocates_the_documented_tensors_on_its_device() -> None:
+    device = torch.device("meta")
+    storage = RolloutStorage.allocate(
+        horizon=4,
+        env=FakeEnv.make(num_envs=6, num_buffers=2, seed=1),
+        policy=tiny_policy().make(),
+        device=device,
+        dtype=torch.float64,
+        feature_width=5,
+        context_decisions=3,
+    )
+    tensors = {
+        entry.name: cast(Tensor, getattr(storage, entry.name))
+        for entry in fields(storage)
+    }
+    assert {value.device for value in tensors.values()} == {device}
+    assert {name: (tuple(v.shape), v.dtype) for name, v in tensors.items()} == {
+        "observations": ((4, 6, OBS_SIZE), torch.bfloat16),
+        "actions": ((4, 6), torch.float32),
+        "logprobs": ((4, 6), torch.float64),
+        "values": ((4, 6), torch.float64),
+        "rewards": ((4, 6), torch.float64),
+        "terminals": ((4, 6), torch.bfloat16),
+        "action_mask": ((4, 6, 43), torch.bfloat16),
+        "initial_states": ((2, 6, 8), torch.bfloat16),
+        "branch_starts": ((6,), torch.uint8),
+        "features": ((4, 6, 5), torch.bfloat16),
+        "frame_cells": ((4, 6, 99, 8), torch.uint8),
+        "frame_aux": ((4, 6, 51), torch.int16),
+        "previous_actions": ((4, 6), torch.uint8),
+        "context_decisions": ((4, 6), torch.int16),
+        "context_anchored": ((4, 6), torch.bool),
+        "prefix_cells": ((6, 2, 99, 8), torch.uint8),
+        "prefix_aux": ((6, 2, 51), torch.int16),
+        "prefix_previous_actions": ((6, 2), torch.uint8),
+        "prefix_decisions": ((6,), torch.int16),
+    }
+
+
+def test_a_rollout_puts_its_slots_engines_and_archives_on_its_device() -> None:
+    device = torch.device("meta")
+    rollout = _archiving_rollout(device)
+    try:
+        assert {slot.observations.device for slot in rollout.slots} == {device}
+        assert {_counting(e).count.device for e in rollout.engines} == {device}
+        assert rollout.histories is not None
+        assert rollout.histories["history"].shape == (5 + 3, 2)
+        assert rollout.histories["history"].device == device
+        assert rollout.archive is not None
+        assert rollout.archive.device == device
+    finally:
+        rollout.close()
+
+
+def test_only_the_buffer_holding_the_saving_rows_saves_carries() -> None:
+    device = torch.device("meta")
+    rollout = _archiving_rollout(device)
+    try:
+        first, second = (graph.saving for graph in rollout.graphs[0])
+    finally:
+        rollout.close()
+    assert first is None
+    assert second is not None
+    assert second.rows == slice(0, 3)
+    assert second.dumps.device == device
+
+
+def _archiving_rollout(device: torch.device) -> Rollout:
+    """Return a rollout of 2 buffers of 3 whose second saves to an archive of 5."""
+    policy = tiny_policy()
+    proj = policy.proj_feature = Linear.Config()
+    proj.channels_in = FEATURE_WIDTH
+    return Rollout(
+        Rollout.Config(),
+        policy=policy.make(),
+        sampler=TorchPhiloxSampler.Config().make(),
+        env=_PractisingEnv(
+            FakeEnv.make(num_envs=6, num_buffers=2, seed=0),
+            carry_slots=5,
+            save_rows=slice(3, 6),
+            saves={},
+        ),
+        device=device,
+        feature=_ArchivingFeature(_CountingFeature.Config()),
+        accelerator=HostAccelerator,
+    )
 
 
 @pytest.mark.parametrize(("extras", "saves", "actions"), [(False, 0, 0), (True, 2, 3)])
@@ -439,7 +531,7 @@ def test_a_rollout_resumes_from_its_state_as_if_never_stopped() -> None:
 
 
 def test_reset_restarts_every_carry_and_stream() -> None:
-    rollout, _, _ = _rollout(horizon=2)
+    rollout, _, _ = _carried_rollout(bootstrap=False)
     rollout.collect(0)
     assert all(int(graph.draws.sum()) > 0 for graph in rollout.graphs[0])
     rollout.reset()
@@ -447,6 +539,25 @@ def test_reset_restarts_every_carry_and_stream() -> None:
         assert not graph.state.any()
         assert not graph.draws.any()
     rollout.close()
+
+
+def test_reset_restarts_each_buffer_on_its_own_lane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes = _Lanes()
+    rollout, _, _ = _featured(horizon=2, hook=2, accelerator=lanes.accelerator)
+    streams: list[str] = []
+
+    def record() -> None:
+        streams.append(lanes.local.current)
+
+    for engine in rollout.engines:
+        monkeypatch.setattr(engine, "reset", record)
+    try:
+        rollout.reset()
+    finally:
+        rollout.close()
+    assert streams == [lane.name for lane in lanes.lanes]
 
 
 @pytest.mark.parametrize(("num_slots", "horizon"), [(0, 3), (2, 0)])
@@ -1274,7 +1385,7 @@ def _practising(
         FakeEnv.make(num_envs=6, num_buffers=2, seed=0),
         carry_slots=carry_slots,
         save_rows=slice(4, 6),
-        saves={(1, 0): {5: 2}, (1, 2): {4: 4}},
+        saves={(1, 0): {5: 0}, (1, 2): {4: 4}},
     )
     config = tiny_policy()
     config.state_dtype = torch.float32
@@ -1315,18 +1426,18 @@ def _assert_restored_rows_start_from_their_donors_carries(
         if device == "cuda":
             torch.cuda.synchronize()
         # The mid-rollout save landed through a step, the last step's through the tail.
-        assert set(env.saved) == {2, 4}
+        assert set(env.saved) == {0, 4}
         for slot, carry in env.saved.items():
             assert torch.equal(rollout.archive[slot].cpu(), carry), slot
         assert not rollout.slots[0].branch_starts.any()
-        # As the env's prepare does: rows 0 and 1 restored from entries 2 and 4.
-        env.restore_slots[:2] = torch.tensor([2, 4], dtype=torch.int32)
+        # As the env's prepare does: rows 0 and 1 restored from entries 0 and 4.
+        env.restore_slots[:2] = torch.tensor([0, 4], dtype=torch.int32)
         env.terminals[:2] = 0.0
         storage = rollout.collect(num_slots - 1)
         if device == "cuda":
             torch.cuda.synchronize()
         assert storage.branch_starts.tolist() == [1, 1, 0, 0, 0, 0]
-        assert torch.equal(storage.initial_states[:, 0].cpu(), env.saved[2])
+        assert torch.equal(storage.initial_states[:, 0].cpu(), env.saved[0])
         assert torch.equal(storage.initial_states[:, 1].cpu(), env.saved[4])
         state = rollout.state_dict(slot=num_slots - 1)
         assert state["archive"] is rollout.archive
@@ -1340,9 +1451,10 @@ def test_a_restored_row_starts_from_its_donors_saved_carry(num_slots: int) -> No
     _assert_restored_rows_start_from_their_donors_carries("cpu", num_slots)
 
 
-def test_a_resume_restores_the_carry_archive_in_place() -> None:
-    source, _ = _practising("cpu")
-    target, _ = _practising("cpu")
+@pytest.mark.parametrize("num_slots", [1, 2])
+def test_a_resume_restores_the_carry_archive_in_place(num_slots: int) -> None:
+    source, _ = _practising("cpu", num_slots=num_slots)
+    target, _ = _practising("cpu", num_slots=num_slots)
     try:
         source.collect(0)
         state = source.state_dict(slot=0)
@@ -1771,7 +1883,7 @@ def test_a_restore_and_a_save_order_their_work_between_the_buffers_lanes() -> No
         actual: list[Tensor] = []
         for slot in (0, 1):
             for practising in (eager_env, env):
-                practising.restore_slots[:2] = torch.tensor([2, 4], dtype=torch.int32)
+                practising.restore_slots[:2] = torch.tensor([0, 4], dtype=torch.int32)
             expected += _collected(eager, (slot,))
             actual += _collected(rollout, (slot,))
     finally:
@@ -1849,6 +1961,7 @@ def test_a_mid_rollout_capture_feeds_the_feature_the_action_each_row_played() ->
     finally:
         rollout.close()
     for buffer, engine in enumerate(engines):
+        assert engine.rooms == [2, 2]
         rows = env.buffer_slice(buffer)
         previous = [seen[2] for seen in engine.seen]
         # Warmups and replays alike record; the replays are the last of each
@@ -2006,6 +2119,26 @@ def test_the_vectorized_stream_matches_the_scalar_reference() -> None:
     )
 
 
+def test_a_uniform_is_its_word_rounded_to_fp32_then_scaled_and_shifted_once() -> None:
+    blocks = np.arange(1024, dtype=np.uint64)
+    zero = np.zeros_like(blocks)
+    words = np.stack(
+        _philox(
+            (blocks, zero, np.full_like(blocks, 5), zero),
+            (np.full_like(blocks, 73), zero),
+        ),
+        axis=-1,
+    ).astype(np.float32)
+    expected = [
+        float(Fraction(word) / 2**32 + Fraction(1, 2**33))
+        for word in words.reshape(-1).tolist()
+    ]
+    assert np.array_equal(
+        philox_uniforms(73, 5, 4 * 1024),
+        np.array(expected, dtype=np.float32),
+    )
+
+
 def test_the_seeds_high_word_is_part_of_the_key() -> None:
     assert not np.array_equal(
         philox_uniforms(73, 0, 8),
@@ -2028,6 +2161,23 @@ def test_the_torch_sampler_draws_the_reference_stream() -> None:
     ]
     assert [int(a) for a in (*first.actions, *second.actions)] == expected
     assert torch.equal(first.values, decoded[:, 43])
+    decoded.fill_(1.0)
+    assert not first.values.any()
+
+
+def test_a_draw_of_1_takes_the_last_legal_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uniforms = np.ones(4, dtype=np.float32)
+    monkeypatch.setattr(rollout_module, "philox_uniform", Mock(return_value=uniforms))
+    decoded = torch.zeros(4, 7)
+    decoded[3, 0] = 50.0
+    mask = torch.zeros(4, 6)
+    for row, legal in enumerate(([0, 2], [1, 5], [0], [0, 3])):
+        mask[row, legal] = 1.0
+    philox = TorchPhiloxSampler.Config().make()
+    sampled = philox(decoded, mask, philox.draws(4, device="cpu"), buffer=0)
+    assert sampled.actions.tolist() == [2.0, 5.0, 0.0, 3.0]
 
 
 def test_the_torch_sampler_picks_legal_actions_even_where_the_last_is_masked() -> None:
@@ -2052,6 +2202,24 @@ def test_a_seed_outside_curands_64_bits_is_refused(
     config = sampler.Config()
     config.seed = seed
     with pytest.raises(ValueError, match="seed"):
+        config.make()
+
+
+def test_a_buffers_key_wraps_from_the_last_seed_to_the_first() -> None:
+    config = TorchPhiloxSampler.Config()
+    config.seed = 2**64 - 1
+    last = config.make()
+    assert last.key(0) == 2**64 - 1
+    config = TorchPhiloxSampler.Config()
+    config.seed = 0
+    assert last.key(1) == config.make().key(0) == 0
+
+
+@pytest.mark.parametrize("size", ["block", "num_warps"])
+def test_the_kernel_sampler_refuses_a_size_triton_cannot_tile(size: str) -> None:
+    config = PhiloxSampler.Config()
+    setattr(config, size, 3)
+    with pytest.raises(ValueError, match=f"{size} must be a positive power of two"):
         config.make()
 
 
@@ -2506,7 +2674,7 @@ def _assert_restored_rows_read_their_donors_histories(
         _FramedEnv.make(num_envs=6, num_buffers=2, seed=20),
         carry_slots=5,
         save_rows=slice(4, 6),
-        saves={(1, 0): {5: 2}, (1, 2): {4: 4}},
+        saves={(1, 0): {5: 0}, (1, 2): {4: 4}},
     )
     policy_config = tiny_policy()
     proj = policy_config.proj_feature = Linear.Config()
@@ -2533,20 +2701,20 @@ def _assert_restored_rows_read_their_donors_histories(
         if donor:
             histories = rollout.histories
             assert histories is not None
-            assert set(env.histories) == {2, 4}
+            assert set(env.histories) == {0, 4}
             for slot, saved in env.histories.items():
                 for name, value in saved.items():
                     assert torch.equal(histories[name][slot].cpu(), value), (slot, name)
         else:
             assert rollout.histories is None
-        env.restore_slots[:2] = torch.tensor([2, 4], dtype=torch.int32)
+        env.restore_slots[:2] = torch.tensor([0, 4], dtype=torch.int32)
         env.terminals[:2] = 0.0
         observations = env.observations[:3].clone().to(device)
         storage = rollout.collect(1)
         reference = _narrowed(source.make_engine(rows=3, device=torch.device(device)))
         previous = reference.restore_history(
             rollout.histories,
-            torch.tensor([2, 4, -1]),
+            torch.tensor([0, 4, -1]),
         )
         reference.ensure_room(1)
         feature = reference(
@@ -2732,9 +2900,28 @@ class _CountingFeature:
         """Return a fresh counting step."""
         return _CountingStep(rows=rows, device=device)
 
-    def history_archive(self, entries: int, *, device: torch.device) -> None:
+    def history_archive(
+        self,
+        entries: int,
+        *,
+        device: torch.device,
+    ) -> dict[str, Tensor] | None:
         """Keep no history: a restored row begins a window."""
         del entries, device
+        return None
+
+
+class _ArchivingFeature(_CountingFeature):
+    """The counting feature, keeping a history archive on the device it is given."""
+
+    @override
+    def history_archive(
+        self,
+        entries: int,
+        *,
+        device: torch.device,
+    ) -> dict[str, Tensor] | None:
+        return {"history": torch.zeros(entries, 2, device=device)}
 
 
 class _CountingStep:

@@ -71,7 +71,7 @@ def exp000() -> BackdoorTrainLoop.Config:
 
     """
     parent = experiments.exp000()
-    cfg = BackdoorTrainLoop.Config().update(parent, skip_missing=True)
+    cfg = BackdoorTrainLoop.Config().update(parent)
     cfg.study_name = "security_backdoor_defense"
     cfg.experiment_name = "exp000"
     cfg.dataset = PoisonedData.Config().update(parent.dataset)

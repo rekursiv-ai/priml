@@ -23,6 +23,7 @@ from priml.baselines.casmi2026.testing import (
     write_identity,
 )
 from priml.model.graphormer import GraphAttention
+from priml.testing.golden import assert_text_golden
 
 
 if TYPE_CHECKING:
@@ -116,6 +117,7 @@ def test_identity_records_stage_the_prepared_inputs(tmp_path: Path) -> None:
     assert fingerprints.shape == (8, 2069)
     assert fingerprints[1, :3].tolist() == [0, 5, 10]
     assert fingerprints[7, :3].tolist() == [0, 17, 34]
+    assert fingerprints[1, 100] == 5 * 100 % 256
     assert not fingerprints[2, :].any()
     assert not fingerprints[6, :].any()
     manifest = cast(
@@ -138,6 +140,24 @@ def test_retrieval_inputs_are_complete_and_deterministic() -> None:
     again = retrieval_inputs()
     assert np.array_equal(again[0].mz, library.mz)
     assert again[2] == spectra
+
+
+def test_identity_rows_match_the_golden(regenerate_golden: bool) -> None:
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="identity_rows",
+        rendered="\n".join(repr(row) for row in identity_rows()),
+    )
+
+
+def test_retrieval_inputs_match_the_golden(regenerate_golden: bool) -> None:
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="retrieval_inputs",
+        rendered="\n".join(repr(part) for part in retrieval_inputs()),
+    )
 
 
 if __name__ == "__main__":

@@ -7,7 +7,9 @@ evaluations, the optimizer or the pristine loss it shares with the port.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import types
 
@@ -23,6 +25,8 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
 )
 from priml.baselines.mlsbench.dl.vision.sides import RunSides
 from priml.baselines.mlsbench.dl.vision.testing import (
+    Keyed,
+    Recording,
     Returning,
     ScriptedSides,
     help_text,
@@ -37,7 +41,11 @@ from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
+
+    from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import (
+        PoisonTrainLoop,
+    )
 
 
 RECIPE: Final = upstream.Trace(epochs=[0])
@@ -118,6 +126,124 @@ def stand_in_lockstep(
     return {f"lockstep/{name}/loss": torch.ones(2)}
 
 
+def test_the_captured_record_comes_from_the_clones_own_variants() -> None:
+    captured = capture_reference.capture(
+        Path("clone"),
+        Path("scratch"),
+        sides=echoing_sides(),
+    )
+    pristine, bootstrap = _variants(Path("clone"), Path("scratch")).values()
+    assert set(captured.record) == {
+        f"recipe/{pristine} resnet20-cifar10, 7 images",
+        f"loss/{pristine}",
+        f"loss/{bootstrap}",
+        f"settings/{pristine}/resnet20/exp000",
+        f"settings/{pristine}/vgg16bn/exp005",
+        f"settings/{pristine}/mobilenetv2/exp010",
+        f"lockstep/pristine/{pristine}",
+        f"lockstep/bootstrap/{bootstrap}",
+    }
+    assert captured.sites == {"reference": {pristine: 1}, "port": {"scratch": 1}}
+
+
+def test_the_captured_report_compares_each_setting_and_the_ports_own_runs() -> None:
+    sides = echoing_sides()
+    report = capture_reference.capture(
+        Path("clone"),
+        Path("scratch"),
+        sides=sides,
+    ).report
+    pristine, _ = _variants(Path("clone"), Path("scratch")).values()
+    assert [line for line in report if line.startswith("initial/")] == [
+        f"initial/exp000/exp000: {pristine} resnet20-cifar10, 50000 images, stopped",
+        f"initial/exp005/exp005: {pristine} vgg16bn-cifar100, 50000 images, stopped",
+        f"initial/exp010/exp010: {pristine} mobilenetv2-fmnist, 60000 images, stopped",
+    ]
+    assert f"pixels of {pristine} via scratch" in report
+    assert "unexpected port/scratch" in report
+    assert not [line for line in report if line.startswith("lockstep/")]
+
+
+def echoing_sides() -> ScriptedSides:
+    """Return sides whose every step names its inputs in what it returns."""
+    return ScriptedSides(
+        {
+            upstream.variants: _variants,
+            upstream.trace_main: _traced,
+            upstream.upstream_lockstep: _echoed_lockstep,
+            capture_reference.upstream_record: _recorded,
+            vision_upstream.tiny_setting_record: Keyed("settings"),
+            capture_reference.compare_initial: _compared,
+            reference.port_record: Keyed("port"),
+            reference.lockstep_record: _states_in_scratch,
+            capture_reference.compare_pristine_run: _pixels,
+            capture_reference.upstream_sites: _drawn_once,
+            capture_reference.port_sites: _drawn_once,
+        },
+    )
+
+
+def _variants(root: Path, scratch: Path) -> dict[str, str]:
+    return {n: f"{n} of {root} via {scratch}" for n in ("pristine", "bootstrap")}
+
+
+def _traced(
+    script: str,
+    argv: list[str],
+    *,
+    split: tuple[torch.Tensor, torch.Tensor],
+    stop: bool = False,
+    **kwargs: object,
+) -> upstream.Trace:
+    del kwargs
+    _, arch, _, dataset, *_ = argv
+    ending = ", stopped" if stop else ""
+    images = len(split[0])
+    return upstream.Trace(printed=f"{script} {arch}-{dataset}, {images} images{ending}")
+
+
+def _echoed_lockstep(script: str, name: str) -> vision_upstream.Lockstep:
+    return {f"lockstep/{name}/{script}": torch.zeros(1)}, [{"w": torch.zeros(1)}] * 2
+
+
+def _recorded(
+    scripts: dict[str, str],
+    recipe: upstream.Trace,
+) -> dict[str, torch.Tensor]:
+    keys = [f"recipe/{recipe.printed}", *(f"loss/{s}" for s in scripts.values())]
+    return {key: torch.zeros(1) for key in keys}
+
+
+def _compared(
+    trace: upstream.Trace,
+    *,
+    key: str,
+    factory: Callable[[], PoisonTrainLoop],
+) -> list[str]:
+    return [f"initial/{key}/{factory().experiment_name}: {trace.printed}"]
+
+
+def _pixels(script: str, scratch: Path, *, sides: object) -> list[str]:
+    del sides
+    return [f"pixels of {script} via {scratch}"]
+
+
+def _drawn_once(source: object) -> dict[str, int]:
+    return {str(source): 1}
+
+
+def _states_in_scratch(
+    name: str,
+    directory: Path,
+    *,
+    states: list[dict[str, torch.Tensor]],
+) -> dict[str, torch.Tensor]:
+    """Match the driver's zero states only when run in the scratch directory."""
+    value = 0.0 if directory == Path("scratch") else 1.0
+    states += [{"w": torch.tensor([value])}] * 2
+    return {name: torch.zeros(1)}
+
+
 @pytest.fixture(name="stand_in")
 def fixture_stand_in(tmp_path: Path) -> dict[str, upstream.Script]:
     """Import every variant of the stand-in driver, its loaders worker-free."""
@@ -129,7 +255,7 @@ def test_the_upstream_record_holds_every_fixed_input_quantity(
 ) -> None:
     recipe = upstream.Trace(
         rates=[0.1, 0.05],
-        settings=dict.fromkeys(vision_reference.HYPERPARAMETERS, 0.5),
+        settings=dict.fromkeys(vision_reference.HYPERPARAMETERS, 0.3),
     )
     record = capture_reference.upstream_record(stand_in, recipe)
     flip = reference.flip_record()
@@ -143,7 +269,7 @@ def test_the_upstream_record_holds_every_fixed_input_quantity(
         == []
     )
     assert record["recipe/lr"].tolist() == [0.1, 0.05]
-    assert record["recipe/optimizer"].tolist() == [0.5] * len(
+    assert record["recipe/optimizer"].tolist() == [0.3] * len(
         vision_reference.HYPERPARAMETERS,
     )
     assert {k for k in record if k.startswith("loss/")} == {
@@ -152,6 +278,36 @@ def test_the_upstream_record_holds_every_fixed_input_quantity(
         for case in reference.loss_cases()
         for kind in ("value", "grad")
     }
+
+
+def test_the_upstream_record_tells_every_loss_the_first_epoch(
+    stand_in: dict[str, upstream.Script],
+) -> None:
+    recipe = upstream.Trace(
+        settings=dict.fromkeys(vision_reference.HYPERPARAMETERS, 0.0),
+    )
+    record = capture_reference.upstream_record(stand_in, recipe)
+    for quantity in ("value", "grad"):
+        torch.testing.assert_close(
+            record[f"loss/generalized_ce/fixed/{quantity}"],
+            record[f"loss/pristine/fixed/{quantity}"] * 2,
+        )
+
+
+def test_both_upstream_evaluations_score_on_the_cpu(
+    stand_in: dict[str, upstream.Script],
+) -> None:
+    script = stand_in["pristine"]
+    accuracy = Recording(script.evaluate_test_acc)
+    fit = Recording(script.evaluate_poison_fit)
+    with (
+        mock.patch.object(script, "evaluate_test_acc", accuracy),
+        mock.patch.object(script, "evaluate_poison_fit", fit),
+    ):
+        capture_reference.upstream_evaluations(script)
+    assert [args[2] for args, _ in accuracy.calls + fit.calls] == [
+        torch.device("cpu"),
+    ] * 2
 
 
 def loader_kwargs(*, shuffle: bool, workers: int, batch: int) -> dict[str, object]:

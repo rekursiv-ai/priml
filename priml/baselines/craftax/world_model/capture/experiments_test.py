@@ -45,6 +45,11 @@ def test_arms_follow_the_plan_order_and_shares() -> None:
     assert [_source(c).env.epsilon for c in configs] == [0.0, 0.05, 0.0, 0.0]
 
 
+def test_every_arm_plays_1024_environments_in_4_buffers() -> None:
+    envs = [_source(factory()).env for factory in (*ARMS, *V2_FRESH)]
+    assert {(e.num_envs, e.num_buffers) for e in envs} == {(1_024, 4)}
+
+
 def test_arms_read_their_policys_observation_layout() -> None:
     sources = [_source(factory()) for factory in ARMS]
     assert [s.policy.env.rules.previous_action for s in sources] == [
@@ -92,6 +97,7 @@ def test_base_dir_moves_every_path_of_a_capture(tmp_path: Path) -> None:
 def test_the_smoke_arm_captures_exp_smoke_into_the_world_models_smoke_corpus() -> None:
     config = _finalized(experiments.smoke)
     assert (config.decisions, config.shard_decisions) == (20_000, 10_000)
+    assert _source(config).env.num_envs == 16
     assert _source(config).policy.rollout.horizon == 16
     assert _source(config).checkpoint == Path(
         "/opt/scratch/runs/craftax/exp_smoke/checkpoints/step_00000004.pt",

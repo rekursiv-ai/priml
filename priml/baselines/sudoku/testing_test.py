@@ -107,13 +107,35 @@ def test_a_stored_harvest_publishes_the_manifest_a_harvest_writes(
 
 
 def test_each_trained_fixture_joins_those_trained_before_it(tmp_path: Path) -> None:
-    store = read_tensors(FIXTURES)
-    known = {k: v for k, v in store.items() if not k.startswith(("gen_a/", "gen_b/"))}
     write_dataset(tmp_path / "data")
-    harness = Harness(tmp_path, train=True, known=known)
-    harness.generator("gen_a", seed=0)
+    harness = Harness(tmp_path)
+    harness.harvest(harness.generator("gen_a", seed=0))
     harness.generator("gen_b", seed=1)
-    assert {key.split("/", 1)[0] for key in harness.trained} == {"gen_a", "gen_b"}
+    trained = {key.split("/", 1)[0] for key in harness.trained}
+    assert trained == {"gen_a", "harvest", "gen_b"}
+
+
+def test_the_dataset_fixture_is_a_grouped_split_with_open_cells(tmp_path: Path) -> None:
+    """Givens copy the solution, cell 0 stays blank, and groups cover the rows."""
+    write_dataset(tmp_path)
+    for split, bounds in (("train", [0, 3, 6, 9]), ("test", [0, 1, 2])):
+        inputs, labels, groups = (
+            torch.from_numpy(
+                cast(
+                    "NDArray[np.integer]",
+                    np.load(tmp_path / split / f"all__{name}.npy"),
+                ),
+            )
+            for name in ("inputs", "labels", "group_indices")
+        )
+        assert groups.tolist() == bounds
+        assert inputs.shape == labels.shape == (bounds[-1], 81)
+        assert (inputs[:, 0] == 1).all()
+        given = inputs != 1
+        assert given.any(dim=1).all()
+        assert torch.equal(inputs[given], labels[given])
+        assert labels.min() >= 2
+        assert labels.max() <= 10
 
 
 def test_the_harness_search_runs_on_the_tiny_generator(tmp_path: Path) -> None:
@@ -146,6 +168,7 @@ def test_dumps_split_packed_rows_into_scores_and_grids(tmp_path: Path) -> None:
     assert dumps.keys() == {"x.npz/rows/scores", "x.npz/rows/grids", "x.npz/grid"}
     assert dumps["x.npz/rows/scores"].shape == (2, 3)
     assert dumps["x.npz/rows/grids"].shape == (2, 2 * 81)
+    assert torch.equal(dumps["x.npz/grid"], torch.ones(2, 81, dtype=torch.uint8))
 
 
 def test_metrics_keep_only_numbers() -> None:
@@ -213,9 +236,14 @@ def test_a_known_fixture_is_written_not_retrained(tmp_path: Path) -> None:
     assert torch.equal(load_eval_weights(path)["head.weight"], weights["head.weight"])
 
 
-def test_replay_narrows_what_a_recorder_returns(tmp_path: Path) -> None:
-    out = replay(lambda _: {"grid": torch.tensor([3, 4])}, tmp_path)
-    assert out["grid"].dtype == torch.uint8
+def test_replay_trains_by_default_and_narrows_what_a_recorder_returns(
+    tmp_path: Path,
+) -> None:
+    def record(harness: Harness) -> dict[str, Tensor]:
+        assert harness.train
+        return {"grid": torch.tensor([3, 4])}
+
+    assert replay(record, tmp_path)["grid"].dtype == torch.uint8
 
 
 @pytest.mark.parametrize("train", [False, True])
@@ -291,6 +319,9 @@ def test_the_tiny_recursion_is_frozen_and_the_solution_is_a_sudoku() -> None:
     digits = set(range(9))
     assert all(set(row.tolist()) == digits for row in grid)
     assert all(set(column.tolist()) == digits for column in grid.T)
+    # SudokuSpec's board is 3 x 3 boxes of 3 x 3 cells.
+    boxes = grid.reshape(3, 3, 3, 3).transpose(1, 2).reshape(9, 9)
+    assert all(set(box.tolist()) == digits for box in boxes)
 
 
 if __name__ == "__main__":

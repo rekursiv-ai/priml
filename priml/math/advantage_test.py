@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import math
 
 import pytest
@@ -63,6 +65,25 @@ def test_maxrl_group_advantage_normalizes_only_a_positive_group() -> None:
         advantages,
         torch.tensor([[-1.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
     )
+
+
+def test_maxrl_group_advantage_scales_by_a_success_rate_below_one() -> None:
+    rewards = torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]])
+    assert maxrl_group_advantage(rewards).tolist() == [
+        [3.0, -1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0, -1.0],
+    ]
+
+
+def test_group_advantages_treat_every_leading_axis_as_groups() -> None:
+    rewards = torch.arange(24.0).reshape(2, 3, 4).square()
+    for estimate in (
+        centered_group_advantage,
+        partial(standardized_group_advantage, eps=0.5),
+        maxrl_group_advantage,
+    ):
+        by_group = torch.stack([estimate(group) for group in rewards.reshape(6, 4)])
+        torch.testing.assert_close(estimate(rewards), by_group.reshape(2, 3, 4))
 
 
 def test_matches_hand_computed_recursion() -> None:
@@ -269,6 +290,16 @@ def test_explained_variance_reports_fit_and_constant_targets() -> None:
     assert float(explained_variance(torch.full((3,), 2.0), values)) == pytest.approx(
         0.0,
     )
+
+
+def test_explained_variance_is_one_less_the_residual_over_target_variance() -> None:
+    targets = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    for predictions in ([1.0, 2.0, 1.5], [1.0, 2.0, 0.0], [6.0, 7.0, 8.0]):
+        residual = targets - torch.tensor(predictions, dtype=torch.float64)
+        torch.testing.assert_close(
+            explained_variance(targets - residual, targets),
+            1 - residual.var(unbiased=False) / targets.var(unbiased=False),
+        )
 
 
 def test_q_lambda_bootstraps_from_the_greedy_action() -> None:

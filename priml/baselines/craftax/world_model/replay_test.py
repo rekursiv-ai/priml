@@ -26,6 +26,10 @@ from priml.baselines.craftax.game.state import (
     OBS_SIZE,
     env_state,
 )
+from priml.baselines.craftax.game.world_gen import (
+    DUNGEON_LEVEL_CONFIGS,
+    SMOOTH_LEVEL_CONFIGS,
+)
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
     Episode,
@@ -103,6 +107,32 @@ def test_recorded_episode_is_complete(episode: Episode) -> None:
     assert not episode.done[:-1].any()
     assert episode.cells.shape == (decisions, 99, 8)
     assert episode.aux.shape == (decisions, 51)
+    assert (episode.actions.dtype, episode.cells.dtype) == (torch.uint8, torch.uint8)
+    assert (episode.aux.dtype, episode.reward.dtype) == (torch.int16, torch.int16)
+    assert episode.done.dtype == torch.bool
+    assert (episode.receipt.world_seed, episode.receipt.sampling_seed) == (_LONG, 2)
+    assert (episode.receipt.arm, episode.receipt.split) == (0, 0)
+    assert episode.summary == {}
+
+
+@pytest.mark.parametrize("world_seed", [0, 2**32 - 1])
+def test_every_32_bit_seed_records_and_replays(world_seed: int) -> None:
+    recorded = replay.record(world_seed=world_seed, sampling_seed=2, max_decisions=9)
+    assert replay.verify(recorded) == replay.MATCHED
+
+
+def test_the_reset_world_is_generated_by_the_games_level_recipe() -> None:
+    given: list[tuple[int, tuple[object, ...]]] = []
+
+    def generate(state: EnvState, rng: Array1[np.uint32], *configs: object) -> None:
+        del state
+        given.append((int(rng[0]), configs))
+
+    with eager(generate_world_numba=generate):
+        replay.reset_world(3)
+    ((seed, configs),) = given
+    assert seed == 3
+    assert configs == (SMOOTH_LEVEL_CONFIGS, DUNGEON_LEVEL_CONFIGS)
 
 
 def test_replay_matches_every_hash(short: Episode) -> None:
@@ -240,6 +270,7 @@ def test_a_snapshot_is_the_state_then_the_stream_as_the_c_library_lays_them_out(
     loaded, stream = replay.load(saved)
     assert loaded.tobytes() == states.tobytes()
     assert np.array_equal(stream, rng)
+    assert stream.dtype == rng.dtype == np.uint32
 
 
 def test_initial_snapshot_is_the_reset_world(short: Episode) -> None:
@@ -290,8 +321,9 @@ def test_snapshots_verify_the_whole_episode(short: Episode) -> None:
 def test_segment_and_snapshot_arguments_are_checked(episode: Episode) -> None:
     decisions = len(episode.actions)
     snapshot = replay.snapshots(episode, stride=_STRIDE)[1]
-    with pytest.raises(ValueError, match="stride"):
-        replay.snapshots(episode, stride=_STRIDE + 2)
+    for stride in (_STRIDE + 2, 0):
+        with pytest.raises(ValueError, match=f"stride {stride} is not a multiple"):
+            replay.snapshots(episode, stride=stride)
     with pytest.raises(ValueError, match="segment"):
         replay.segment(episode, start=_STRIDE - 2, stop=_STRIDE + 2, snapshot=snapshot)
     with pytest.raises(ValueError, match="segment"):
@@ -339,7 +371,11 @@ def test_an_end_the_record_lacks_is_named_and_verify_keeps_the_c_librarys_status
     lying = dataclasses.replace(short, truncated=True)
     last = len(short.actions) - 1
     assert replay.verify(lying) == last // _STRIDE + 2
-    with pytest.raises(ValueError, match="end differs from its record's"):
+    following = last // _STRIDE + 1
+    with pytest.raises(
+        ValueError,
+        match=rf"end differs from its record's before hash {following}\.",
+    ):
         replay.replay(lying)
 
 
@@ -398,6 +434,23 @@ def test_origin_at_a_snapshots_own_decision_checks_its_hash(episode: Episode) ->
     wrong = replay.Snapshot(decision=_STRIDE, state=replay.initial(episode).state)
     with pytest.raises(ValueError, match="hash 1 "):
         replay.origin(episode, decision=_STRIDE, snapshot=wrong)
+
+
+def test_a_hash_with_its_top_bit_set_still_restores_its_snapshot(
+    episode: Episode,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record stores such a hash as a negative int64."""
+    snapshot = replay.snapshots(episode, stride=_STRIDE)[1]
+    expected = replay.origin(episode, decision=_STRIDE, snapshot=snapshot)
+
+    def top_bit_set(data: Array1[int]) -> np.uint64:
+        del data
+        return np.uint64(2**64 - 5)
+
+    monkeypatch.setattr(replay, "fnv1a_numba", top_bit_set)
+    negative = dataclasses.replace(episode, hashes=torch.full_like(episode.hashes, -5))
+    assert replay.origin(negative, decision=_STRIDE, snapshot=snapshot) == expected
 
 
 @pytest.mark.parametrize("seed", [0, 73, 8191])

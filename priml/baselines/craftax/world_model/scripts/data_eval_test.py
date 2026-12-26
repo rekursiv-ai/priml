@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, cast
 
 import dataclasses
 import sys
+import time
 
 from treekle import PlainTree, from_plain, json_loads
 
@@ -22,8 +23,10 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.batch import PackedBatch, pack
 from priml.baselines.craftax.world_model.data import EpisodeCache, window
+from priml.baselines.craftax.world_model.metric import MODALITIES
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.scripts import data_eval, data_stats
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
@@ -34,13 +37,21 @@ if TYPE_CHECKING:
 SMOKE: str = "priml.baselines.craftax.world_model.experiments.exp_smoke"
 
 
-@pytest.mark.parametrize(("t_g", "s_max"), [(8, 3), (9, 2), (32, 64)])
+@pytest.mark.parametrize(
+    ("lengths", "t_g", "s_max"),
+    [
+        ([3, 10, 1, 7, 5], 8, 3),
+        ([3, 10, 1, 7, 5], 9, 2),
+        ([3, 10, 1, 7, 5], 32, 64),
+        ([1, 2, 1, 1, 2, 1, 1], 32, 2),
+    ],
+)
 def test_tiles_score_every_action_and_first_frame_exactly_once(
     tmp_path: Path,
+    lengths: list[int],
     t_g: int,
     s_max: int,
 ) -> None:
-    lengths = [3, 10, 1, 7, 5]
     first = [sum(lengths[:i]) for i in range(len(lengths))]
     episodes = [_episode(n, offset=o) for n, o in zip(lengths, first, strict=True)]
     entry = _publish(tmp_path, episodes, split=1)
@@ -98,6 +109,48 @@ def test_evaluate_reports_natural_metrics_strata_and_classes(
     assert sum(shares) == pytest.approx(1)
 
 
+def test_each_decision_of_a_window_is_classed_by_its_own_episode(
+    tmp_path: Path,
+    scored: None,
+) -> None:
+    del scored
+    episodes = [
+        _episode(4, repeat=True),
+        _episode(5, repeat=True, timeout=True),
+        dataclasses.replace(_episode(6), summary={}),
+    ]
+    entry = _publish(tmp_path, episodes, split=1)
+    result = data_eval.score(
+        _MODEL,
+        [(entry, read_summaries(*entry))],
+        [(0, 0, 0)],
+        t_g=64,
+        s_max=4,
+        cached_decisions=100,
+    )
+    classes = cast(dict[str, dict[str, float]], result["classes"])
+    assert {name: row["decisions"] for name, row in classes.items()} == {
+        "arm1/ended/fresh": 1 + 6,
+        "arm1/ended/repeated": 3,
+        "arm1/timeout/fresh": 1,
+        "arm1/timeout/repeated": 4,
+    }
+    for row in classes.values():
+        assert row["share_decisions"] == pytest.approx(row["decisions"] / 15)
+        modalities = sum(row[m] for m in MODALITIES)
+        assert modalities == pytest.approx(row["nats_per_decision"])
+
+
+def test_the_seed_alone_draws_the_tiles(tmp_path: Path, scored: None) -> None:
+    del scored
+    corpus = _smoke_archive(tmp_path) / "corpora" / "smoke.json"
+    reports: list[dict[str, object]] = []
+    for ambient in (1, 2, 3, 4):
+        torch.manual_seed(ambient)
+        reports.append(_evaluate(corpus, count=1))
+    assert all(report == reports[0] for report in reports)
+
+
 def test_a_replay_corpus_scores_as_its_frames(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -114,16 +167,33 @@ def test_a_replay_corpus_scores_as_its_frames(
     assert results[0] == results[1]
 
 
+def test_main_needs_an_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["data_eval.py", "step.pt"])
+    with pytest.raises(SystemExit):
+        data_eval.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(data_eval.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
+
+
 @pytest.mark.parametrize(
-    ("flags", "corpus", "t_g"),
-    [((), "corpora/smoke.json", 32), (("--corpus=c.json", "--t-g=8"), "c.json", 8)],
+    ("flags", "corpus", "t_g", "where"),
+    [
+        ((), "corpora/smoke.json", 32, "new/out/eval.json"),
+        (("--corpus=c.json", "--t-g=8"), "c.json", 8, "eval.json"),
+    ],
 )
 def test_main_scores_the_runs_corpus_and_writes_the_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
     flags: tuple[str, ...],
     corpus: str,
     t_g: int,
+    where: str,
 ) -> None:
     model = torch.nn.Linear(1, 1)
     dataset = SimpleNamespace(
@@ -163,18 +233,22 @@ def test_main_scores_the_runs_corpus_and_writes_the_report(
 
     monkeypatch.setattr(data_eval, "load_trained", load_trained)
     monkeypatch.setattr(data_eval, "evaluate", evaluate)
-    output = tmp_path / "out" / "eval.json"
+    output = tmp_path / where
     argv = ["data_eval.py", str(tmp_path / "step.pt"), "--experiment", SMOKE]
     argv += ["--override", "base_dir=/b", "--device", "cpu", *flags]
     argv += ["--tiles", "5", "--seed", "3", "--output", str(output)]
     monkeypatch.setattr(sys, "argv", argv)
+    clock = time.monotonic()
     assert data_eval.main() == 0
+    elapsed = time.monotonic() - clock
     assert loaded == [(SMOKE, tmp_path / "step.pt", ["base_dir=/b"])]
     assert evaluated == [(Path(corpus), t_g, 4, 5, 3)]
     result = json_loads(output.read_text(), dict[str, object])
     run = from_plain(result.pop("run"), dict[str, object])
     assert result == {"tiles": 5}
-    assert from_plain(run.pop("seconds"), float) >= 0
+    seconds = run.pop("seconds")
+    assert isinstance(seconds, float)
+    assert 0 <= seconds < elapsed
     assert run == {
         "checkpoint": str(tmp_path / "step.pt"),
         "experiment": SMOKE,
@@ -253,21 +327,25 @@ def scored(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _nll(model: torch.nn.Module, media: object) -> torch.Tensor:
     """Stand in for ``craftax_target_nll``: each job's record, a rising NLL per slot."""
-    del model
+    assert model is _MODEL
     assert isinstance(media, PackedBatch)
     schema = craftax_schema()
     width = 1 + len(schema.prefix_names) + schema.frame_slots
     return torch.linspace(0.1, 1.0, len(media.job_at) * width)
 
 
-def _evaluate(corpus: Path) -> dict[str, object]:
-    """Score 100 tiles of ``corpus`` as ``exp_smoke`` would: 32 positions, 4 segments."""
+_MODEL = cast("WorldModel", torch.nn.Linear(1, 1))
+"""The model :func:`_nll` scores for: only its device is read."""
+
+
+def _evaluate(corpus: Path, *, count: int = 100) -> dict[str, object]:
+    """Score ``count`` tiles as ``exp_smoke`` would: 32 positions, 4 segments."""
     report, _ = data_eval.evaluate(
-        cast("WorldModel", torch.nn.Linear(1, 1)),
+        _MODEL,
         corpus,
         t_g=32,
         s_max=4,
-        count=100,
+        count=count,
         seed=0,
         cached_decisions=10_000,
     )

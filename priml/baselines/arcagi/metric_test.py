@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, SupportsIndex, cast, override
 
@@ -16,7 +17,7 @@ from numpy.typing import NDArray
 from packaging.version import Version
 from pyarrow import parquet
 from torch import Tensor
-from treekle import json_loads
+from treekle import ReadError, json_loads
 
 import numpy as np
 import pyarrow as pa
@@ -283,6 +284,38 @@ def _two_input_tree(tmp_path: Path) -> dict[str, object]:
     }
 
 
+def test_canonical_scores_bfloat16_logits_like_float32(tmp_path: Path) -> None:
+    batch = _two_input_tree(tmp_path)
+    logits = batch.pop("logits")
+    assert isinstance(logits, Tensor)
+    config = CanonicalPassK.Config(working_dir=tmp_path, pass_ks=(1, 2))
+    full, half = config.make(), config.make()
+
+    full.update(logits, **batch)
+    half.update(logits.to(torch.bfloat16), **batch)
+
+    assert half.state_dict() == full.state_dict()
+    assert half.compute() == full.compute()
+
+
+@pytest.mark.parametrize("pairless", [{"test": []}, {"train": []}])
+def test_a_task_without_test_pairs_scores_zero(
+    tmp_path: Path,
+    pairless: dict[str, object],
+) -> None:
+    batch = _two_input_tree(tmp_path)
+    solved = {"test": [{"input": [[2]], "output": [[5]]}]}
+    (tmp_path / "test_puzzles.json").write_text(
+        json.dumps({"a": solved, "b": pairless}),
+    )
+    logits = batch.pop("logits")
+    assert isinstance(logits, Tensor)
+    metric = CanonicalPassK.Config(working_dir=tmp_path, pass_ks=(1,)).make()
+    metric.update(logits, **batch)
+
+    assert _pass_at(metric.compute()) == {"pass@1": 0.5}
+
+
 def test_canonical_rules_score_strict_and_per_output(tmp_path: Path) -> None:
     """A half-solved task earns task-mean credit, no strict credit, one output."""
     batch = _two_input_tree(tmp_path)
@@ -484,18 +517,17 @@ def test_global_prediction_gather_merges_every_rank(
     }
 
 
-def test_nccl_gather_places_the_payload_sizes_on_the_current_cuda_device(
+def test_nccl_gather_places_sizes_and_payloads_on_the_current_cuda_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fake accelerator follows the gather up to reading the gathered sizes."""
+    """The fake accelerator follows the gather up to reading the gathered payload."""
     candidate = CanonicalPassK.Config().make()
     digest = "a" * 64
     candidate._preds = {"task": {digest: [(digest, 0.5)]}}
     gathered: list[torch.device] = []
-
-    def all_gather(output: list[Tensor], value: Tensor) -> None:
-        gathered.append(value.device)
-        output[0].copy_(value)
+    # A fake accelerator tensor has no size to read back, so the gather returns this.
+    size = torch.tensor([len(encode_preds(candidate._preds))])
+    all_gather = partial(_gather_known_size, gathered=gathered, size=size)
 
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
@@ -503,13 +535,24 @@ def test_nccl_gather_places_the_payload_sizes_on_the_current_cuda_device(
     monkeypatch.setattr(dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(dist, "all_gather", all_gather)
     with (
-        pytest.raises(UncheckedPlacementError) as caught,
+        pytest.raises(UncheckedPlacementError),
         fake_accelerator("the prediction gather"),
     ):
         candidate._global_preds()
 
-    assert caught.value.operation == "aten::_local_scalar_dense"
-    assert gathered == [torch.device("cuda", 0)]
+    assert gathered == [torch.device("cuda", 0)] * 2
+
+
+def _gather_known_size(
+    output: list[Tensor],
+    value: Tensor,
+    *,
+    gathered: list[torch.device],
+    size: Tensor,
+) -> None:
+    """Record where ``value`` is, then gather it from one rank."""
+    gathered.append(value.device)
+    output[0] = size if value.dtype == torch.int64 else value
 
 
 def test_prediction_wire_format_round_trips_multiple_values() -> None:
@@ -822,6 +865,37 @@ def test_canonical_state_round_trip_preserves_ballots(tmp_path: Path) -> None:
     assert restored.compute() == source.compute()
 
 
+def test_canonical_state_load_drops_the_signal_dump_of_a_used_metric(
+    tmp_path: Path,
+) -> None:
+    batch = _two_input_tree(tmp_path)
+    logits = batch.pop("logits")
+    assert isinstance(logits, Tensor)
+    config = CanonicalPassK.Config(working_dir=tmp_path, pass_ks=(1,))
+    source, used = config.make(), config.make()
+    source.update(logits, **batch)
+    signals = torch.zeros((3, 2))
+    used.update(torch.cat([logits[:, :1], signals, logits[:, 1:]], dim=1), **batch)
+
+    used.load_state_dict(source.state_dict())
+
+    assert used.compute() == source.compute()
+
+
+def test_a_refused_canonical_state_leaves_the_metric_as_it_was(tmp_path: Path) -> None:
+    batch = _two_input_tree(tmp_path)
+    logits = batch.pop("logits")
+    assert isinstance(logits, Tensor)
+    metric = CanonicalPassK.Config(working_dir=tmp_path, pass_ks=(1,)).make()
+    metric.update(logits, **batch)
+    before = metric.state_dict()
+
+    with pytest.raises(ReadError):
+        metric.load_state_dict({"preds": {"a": {"0" * 64: [["1" * 64, "high"]]}}})
+
+    assert metric.state_dict() == before
+
+
 def test_canonical_state_load_defaults_missing_fields_to_empty() -> None:
     metric = CanonicalPassK.Config().make()
 
@@ -1132,7 +1206,7 @@ def test_parquet_metric_scores_full_task_denominators_and_stable_votes(
         recent_window_size=2,
     )
     metric = config.make()
-    wrong = _parquet_packed(candidate=[[9]], q_logit=3.0)
+    wrong = _parquet_packed(candidate=[[9, 7]], q_logit=3.0)
     correct_a = _parquet_packed(candidate=[[3, 4], [5, 6]], q_logit=-3.0)
     correct_b = _parquet_packed(candidate=[[8]], q_logit=0.0)
     metric.update(
@@ -1151,11 +1225,35 @@ def test_parquet_metric_scores_full_task_denominators_and_stable_votes(
     assert result == {"pass@1": 0.5, "pass@2": 0.75}
     submission = metric.submission(submission_k=2)
     assert submission["task-a"][0] == {
-        "attempt_1": [[9]],
+        "attempt_1": [[9, 7]],
         "attempt_2": [[3, 4], [5, 6]],
     }
     assert submission["task-a"][1] == {"attempt_1": [[0]], "attempt_2": [[0]]}
     assert submission["task-b"][0] == {"attempt_1": [[8]], "attempt_2": [[8]]}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_parquet_metric_breaks_vote_ties_by_halt_confidence(
+    tmp_path: Path,
+    dtype: torch.dtype,
+) -> None:
+    """The later ballot wins on its halt logit, also under bfloat16 autocast."""
+    source = tmp_path / "eval.parquet"
+    _write_parquet_eval_source(source)
+    metric = ParquetPassK.Config(eval_source=source, canvas_size=6, pass_ks=(1,)).make()
+    unsure = _parquet_packed(candidate=[[9]], q_logit=-1.0)
+    confident = _parquet_packed(candidate=[[3, 4], [5, 6]], q_logit=2.0)
+    metric.update(
+        torch.stack([unsure, confident]).to(dtype),
+        **_parquet_batch(
+            [("task-a", [[1, 2]], unsure), ("task-a", [[1, 2]], confident)],
+        ),
+    )
+
+    assert metric.submission(submission_k=2)["task-a"][0] == {
+        "attempt_1": [[3, 4], [5, 6]],
+        "attempt_2": [[9]],
+    }
 
 
 def test_metric_inverse_view_and_ignores_only_collate_padding(tmp_path: Path) -> None:
@@ -1355,10 +1453,10 @@ def test_metric_state_load_continues_the_active_event(tmp_path: Path) -> None:
     restored.load_state_dict(metric.state_dict())
     restored.update(wrong.unsqueeze(0), **batch)
 
-    assert restored.submission(submission_k=1)["task-a"][0]["attempt_1"] == [
-        [3, 4],
-        [5, 6],
-    ]
+    assert restored.submission(submission_k=2)["task-a"][0] == {
+        "attempt_1": [[3, 4], [5, 6]],
+        "attempt_2": [[9]],
+    }
 
 
 def test_metric_nonaggregated_voting_keeps_only_latest_event(tmp_path: Path) -> None:
@@ -1378,6 +1476,88 @@ def test_metric_nonaggregated_voting_keeps_only_latest_event(tmp_path: Path) -> 
     metric.update(wrong.unsqueeze(0), **batch)
 
     assert metric.compute() == {"pass@1": 0.0}
+
+
+def test_metric_window_drops_old_events_and_their_grids(tmp_path: Path) -> None:
+    source = tmp_path / "eval.parquet"
+    _write_parquet_eval_source(source)
+    metric = ParquetPassK.Config(
+        eval_source=source,
+        canvas_size=6,
+        pass_ks=(1,),
+        recent_window_size=2,
+    ).make()
+    for color in (7, 8, 9):
+        metric.reset()
+        packed = _parquet_packed(candidate=[[color]], q_logit=0.0)
+        metric.update(
+            packed.unsqueeze(0),
+            **_parquet_batch([("task-a", [[1, 2]], packed)]),
+        )
+    metric.reset()
+
+    state = metric.state_dict()
+    assert list(state["events"]) == [2, 3]
+    assert [grid.tolist() for grid in state["prediction_grids"].values()] == [[[9]]]
+
+
+@pytest.mark.parametrize(
+    ("aggregated_voting", "recent_window_size"),
+    [(False, None), (True, 1)],
+)
+def test_metric_resumed_run_drops_restored_events_outside_the_window(
+    tmp_path: Path,
+    aggregated_voting: bool,
+    recent_window_size: int | None,
+) -> None:
+    source = tmp_path / "eval.parquet"
+    _write_parquet_eval_source(source)
+    config = ParquetPassK.Config(
+        eval_source=source,
+        canvas_size=6,
+        pass_ks=(1,),
+        aggregated_voting=aggregated_voting,
+        recent_window_size=recent_window_size,
+    )
+    correct = _parquet_packed(candidate=[[3, 4], [5, 6]], q_logit=0.0)
+    wrong = _parquet_packed(candidate=[[9]], q_logit=0.0)
+    batch = _parquet_batch([("task-a", [[1, 2]], correct)])
+    metric = config.make()
+    metric.update(correct.unsqueeze(0), **batch)
+    restored = config.make()
+    restored.load_state_dict(metric.state_dict())
+    restored.reset()
+    restored.update(wrong.unsqueeze(0), **batch)
+
+    assert restored.compute() == {"pass@1": 0.0}
+    (rank_state,) = restored.state_dict()["rank_states"]
+    assert list(rank_state["events"]) == [1]
+    assert len(rank_state["prediction_grids"]) == 1
+
+
+def test_metric_keeps_the_saved_counters_of_a_rank_that_restored_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = ParquetPassK.Config(eval_source="unused.parquet")
+    saved = config.make()
+    saved.reset()
+    saved.reset()
+    state = saved.state_dict()
+    restored = config.make()
+    restored.load_state_dict({**state, "rank_states": state["rank_states"] * 2})
+    peer = config.make().state_dict()
+
+    def all_gather_object(output: list[object], value: object) -> None:
+        output[:] = [value, peer]
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
+
+    assert [
+        (rank_state["event_counter"], rank_state["active_event_id"])
+        for rank_state in restored.state_dict()["rank_states"]
+    ] == [(2, 1), (2, 1)]
 
 
 def test_metric_aggregated_voting_keeps_votes_across_events(tmp_path: Path) -> None:
@@ -1493,32 +1673,62 @@ def test_metric_preserves_wide_target_denominator_without_hashing_it(
     }
 
 
-def test_metric_hashes_source_target_that_exceeds_canvas_width(tmp_path: Path) -> None:
+@pytest.mark.parametrize("width", [31, 255])
+def test_metric_hashes_source_target_that_exceeds_canvas_width(
+    tmp_path: Path,
+    width: int,
+) -> None:
     """Hash source targets through byte width even when canvas cannot predict them."""
     source = tmp_path / "canvas-wide.parquet"
-    _write_parquet_wide_output_source(source, width=31)
+    _write_parquet_wide_output_source(source, width=width)
     metric = ParquetPassK.Config(
         eval_source=source,
         canvas_size=30,
         pass_ks=(1,),
     ).make()
 
-    target = np.full((2, 31), 2, dtype=np.uint8)
+    target = np.full((2, width), 2, dtype=np.uint8)
 
     assert metric._ground_truth_pairs()["task-wide-output"][0].output_hash == (
         grid_hash(target)
     )
 
 
-def test_metric_rejects_mismatched_batch_and_unsupported_scale(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("canonical_puzzle_names", list[str]()),
+        ("canonical_inputs", list[NDArray[np.uint8]]()),
+        ("spatial_tags", torch.ones((2, 3), dtype=torch.int64)),
+        ("dih_idxs", torch.zeros(2, dtype=torch.int64)),
+        ("colorperm_slots", torch.arange(18).reshape(2, 9)),
+    ],
+)
+def test_metric_rejects_each_mismatched_batch_field(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
     source = tmp_path / "eval.parquet"
     _write_parquet_eval_source(source)
     metric = ParquetPassK.Config(eval_source=source, canvas_size=6).make()
     packed = _parquet_packed(candidate=[[3]], q_logit=0.0)
     batch = _parquet_batch([("task-a", [[1, 2]], packed)])
-    batch["canonical_puzzle_names"] = list[str]()
+    batch[field] = value
 
     with pytest.raises(ValueError, match="metadata must match packed batch size"):
+        metric.update(packed.unsqueeze(0), **batch)
+
+
+def test_metric_rejects_overlong_valid_count_and_unsupported_scale(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "eval.parquet"
+    _write_parquet_eval_source(source)
+    metric = ParquetPassK.Config(eval_source=source, canvas_size=6).make()
+    packed = _parquet_packed(candidate=[[3]], q_logit=0.0)
+    batch = _parquet_batch([("task-a", [[1, 2]], packed)], valid_count=2)
+    with pytest.raises(ValueError, match="valid_count=2 is outside batch size 1"):
         metric.update(packed.unsqueeze(0), **batch)
 
     batch = _parquet_batch([("task-a", [[1, 2]], packed)])

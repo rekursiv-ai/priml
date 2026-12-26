@@ -69,13 +69,23 @@ def test_generation_ranges_are_disjoint_and_fit_the_games_seed() -> None:
         assert high < 1 << 32
 
 
+def test_a_worker_trains_on_exactly_ten_million_seeds() -> None:
+    last = 10_000_000 * 20 // 19 - 1
+    assert episode_seed(last, arm=0, worker=0, generation=0) == (TRAIN, 109_999_999)
+    with pytest.raises(ValueError, match="seed range"):
+        episode_seed(last + 1, arm=0, worker=0, generation=0)
+
+
 @pytest.mark.parametrize(
     ("ordinal", "arm", "worker", "generation"),
     [
         (-1, 0, 0, 0),
+        (0, -1, 0, 0),
         (0, 4, 0, 0),
+        (0, 0, -1, 0),
         (0, 0, 4, 0),
         (10_000_000 * 20, 0, 0, 0),
+        (0, 0, 0, -1),
         (0, 0, 0, 10),
     ],
 )
@@ -97,20 +107,45 @@ def test_sampling_seed_packs_its_fields() -> None:
     )
 
 
+def test_the_largest_sampling_seed_fills_its_fields() -> None:
+    seed = sampling_seed(
+        (1 << 36) - 1,
+        arm=3,
+        worker=3,
+        environment=(1 << 20) - 1,
+        generation=9,
+    )
+    assert seed == (1 << 64) - 1 - (6 << 36)
+    assert sampling_seed(0, arm=0, worker=0, environment=0, generation=0) == 0
+
+
 @pytest.mark.parametrize(
-    ("ordinal", "environment", "generation"),
-    [(-1, 0, 0), (1 << 36, 0, 0), (0, 1 << 20, 0), (0, 0, 10)],
+    ("ordinal", "arm", "worker", "environment", "generation"),
+    [
+        (-1, 0, 0, 0, 0),
+        (1 << 36, 0, 0, 0, 0),
+        (0, -1, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 0, -1, 0, 0),
+        (0, 0, 4, 0, 0),
+        (0, 0, 0, -1, 0),
+        (0, 0, 0, 1 << 20, 0),
+        (0, 0, 0, 0, -1),
+        (0, 0, 0, 0, 10),
+    ],
 )
 def test_sampling_seed_rejects_out_of_range_fields(
     ordinal: int,
+    arm: int,
+    worker: int,
     environment: int,
     generation: int,
 ) -> None:
     with pytest.raises(ValueError, match="range"):
         sampling_seed(
             ordinal,
-            arm=0,
-            worker=0,
+            arm=arm,
+            worker=worker,
             environment=environment,
             generation=generation,
         )
@@ -124,6 +159,8 @@ def test_rollout_seeds_keep_every_buffer_stream_distinct() -> None:
         for g in range(10)
     ]
     assert seeds[0] == 73
+    last_worker = rollout_seed(arm=2, worker=3, base=73, generation=1)
+    assert last_worker == 73 + 1_000_000 * (16 * 1 + 4 * 2 + 3)
     buffers = {seed + buffer for seed in seeds for buffer in range(64)}
     assert len(buffers) == 16 * 10 * 64
 

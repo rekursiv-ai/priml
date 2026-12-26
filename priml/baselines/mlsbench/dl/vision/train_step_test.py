@@ -333,6 +333,14 @@ def test_a_budget_that_is_not_a_positive_whole_number_is_refused(epochs: float) 
         built(config)
 
 
+def test_a_budget_of_one_pass_is_accepted() -> None:
+    config = tiny_config()
+    config.train_budget_epochs = 1
+    step = built(config)
+    step.train_step(**batch())
+    assert step.optimizer.param_groups[0]["lr"] == 0.1
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

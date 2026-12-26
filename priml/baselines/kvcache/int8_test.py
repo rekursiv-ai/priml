@@ -82,6 +82,15 @@ def test_update_stays_within_half_a_quantization_step() -> None:
     assert cache.seen == 5
 
 
+def test_a_unit_peak_row_keeps_its_smaller_values() -> None:
+    row = torch.tensor([1.0, 0.5, -0.25, 0.0]).expand(2, _NUM_HEADS, 5, 4)
+
+    k_all, v_all = _cache().update(row, row)
+
+    torch.testing.assert_close(k_all, row, rtol=0, atol=0.51 / _CODE_MAX)
+    torch.testing.assert_close(v_all, row, rtol=0, atol=0.51 / _CODE_MAX)
+
+
 def test_update_answers_in_the_incoming_dtype() -> None:
     cache = _cache()
     k = torch.randn(2, _NUM_HEADS, 5, _CHANNELS_HEAD_CACHE, dtype=torch.bfloat16)
@@ -153,7 +162,7 @@ def test_dequantization_preserves_the_inputs_dynamic_range(
     torch.testing.assert_close(v_all, incoming, rtol=1 / _CODE_MAX, atol=0)
 
 
-@pytest.mark.parametrize("value", [1e42, 1e-100])
+@pytest.mark.parametrize("value", [1e42, -1e42, 1e-100])
 def test_float64_values_outside_scale_range_saturate_or_underflow(value: float) -> None:
     incoming = torch.full((2, 3, 5, 4), value, dtype=torch.float64)
     cache = _cache()
@@ -167,10 +176,11 @@ def test_float64_values_outside_scale_range_saturate_or_underflow(value: float) 
     )
     limits = torch.finfo(torch.float32)
     assert torch.all(
-        scales == (limits.max if value > limits.max else limits.tiny * limits.eps),
+        scales == (limits.max if abs(value) > limits.max else limits.tiny * limits.eps),
     )
-    expected = min(value, _CODE_MAX * torch.finfo(torch.float32).max)
-    if value < torch.finfo(torch.float32).tiny * torch.finfo(torch.float32).eps / 2:
+    largest = _CODE_MAX * limits.max
+    expected = max(-largest, min(value, largest))
+    if abs(value) < limits.tiny * limits.eps / 2:
         expected = 0.0
     for actual in (keys, values):
         assert torch.isfinite(actual).all()

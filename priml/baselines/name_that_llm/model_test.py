@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from typing import cast
+from unittest import mock
 
 import numpy as np
 import pytest
 
+from priml.baselines.mlsbench.dl.vision.testing import Returning
+from priml.baselines.name_that_llm.calibration import SigmoidCalibration
 from priml.baselines.name_that_llm.model import (
     DocumentFeatures,
     LogBlend,
@@ -56,6 +59,11 @@ def test_style_features_count_every_column() -> None:
         ],
     )
     assert np.array_equal(actual, a2=expected)
+
+
+def test_style_rates_of_a_single_character_or_word_divide_by_one() -> None:
+    actual = StyleCounts().transform(["A", "?"])
+    assert actual[:, 18:21].tolist() == [[1, 1, 0], [0, 1, 1]]
 
 
 def test_document_features_multiply_standardized_style_on_fit_and_prediction() -> None:
@@ -112,6 +120,15 @@ def test_chunks_consume_one_continuing_generator() -> None:
     assert second.tolist() == ["a_0"] * 3 + ["b_0"] * 3
 
 
+def test_chunks_of_one_separate_every_passage() -> None:
+    chunks = random_chunks(
+        np.array(["a", "b", "a", "a"]),
+        size=1,
+        rng=np.random.default_rng(42),
+    )
+    assert sorted(cast("list[str]", chunks.tolist())) == ["a_0", "a_1", "a_2", "b_0"]
+
+
 @pytest.mark.parametrize("size", argvalues=[0, -1, -5])
 def test_invalid_chunk_sizes_leave_the_random_stream_unchanged(size: int) -> None:
     random = np.random.default_rng(42)
@@ -142,12 +159,19 @@ def test_blend_requires_one_weight_per_branch(branches: list[str]) -> None:
         blend(probabilities)
 
 
-def test_plain_heads_fit_every_layer() -> None:
+def test_plain_heads_average_a_head_fitted_on_every_layer() -> None:
     model = plain_branch().make()
-    probabilities = model(miniature_split(), {})
+    assert model.fitted == []
+    split = miniature_split()
+    probabilities = model(split, {})
     # The miniature predicts three rows over three classes.
     assert probabilities.shape == (3, 3)
     assert len(model.fitted) == 4
+    layers = [
+        head.predict_proba(scaler.transform(split.predict_embeddings[:, layer]))
+        for layer, (scaler, head) in enumerate(model.fitted)
+    ]
+    np.testing.assert_allclose(probabilities, np.mean(layers, axis=0), rtol=1e-6)
 
 
 def test_heads_require_a_saved_layer() -> None:
@@ -177,6 +201,36 @@ def test_centered_heads_fit_all_chunks_and_keep_singletons() -> None:
     assert not np.array_equal(probabilities[:3], a2=plain[:3])
 
 
+def test_centered_heads_stack_each_chunking_and_centre_by_cluster() -> None:
+    config = centred_branch()
+    config.chunk_sizes = [2, 3]
+    config.minimum_cluster = 1
+    split = miniature_split()
+    # miniature_split predicts 3 texts, each over QwenHeads' 3 classes.
+    probabilities = config.make()(split, {"plain": np.zeros((3, 3))})
+    rng = np.random.default_rng(config.seed)
+    centred = [
+        center(split.embeddings, groups=random_chunks(split.groups, size=size, rng=rng))
+        for size in (2, 3)
+    ]
+    expected = config.heads.make().predict(
+        np.concatenate(centred),
+        targets=np.tile(split.targets, reps=2),
+        predict=center(split.predict_embeddings, groups=split.clusters),
+    )
+    assert np.array_equal(probabilities, a2=expected)
+
+
+def test_only_a_singleton_cluster_keeps_the_fallback_probability() -> None:
+    split = miniature_split()
+    assert split.clusters.tolist() == [2, 2, 3]
+    # miniature_split predicts 3 texts, each over QwenHeads' 3 classes.
+    earlier = np.arange(9, dtype=np.float64).reshape(3, 3) + 1
+    with mock.patch.object(QwenHeads, "predict", Returning(np.zeros((3, 3)))):
+        probabilities = centred_branch().make()(split, {"plain": earlier})
+    assert probabilities.tolist() == [[0, 0, 0], [0, 0, 0], [7, 8, 9]]
+
+
 def test_centered_heads_read_their_fallback_from_the_earlier_branches() -> None:
     centred = centred_branch()
     centred.fallback = "other"
@@ -184,10 +238,33 @@ def test_centered_heads_read_their_fallback_from_the_earlier_branches() -> None:
         centred.make()(miniature_split(), {"plain": np.zeros((2, 3))})
 
 
-def test_svm_calibration_uses_prompt_groups() -> None:
+def test_svm_branch_ranks_each_passage_s_own_class_first() -> None:
     model = svm_branch().make()
-    probabilities = model(miniature_split(), {})
+    assert model.fitted is None
+    assert model.calibrators == []
+    split = miniature_split()
+    probabilities = model(split, {})
     assert probabilities.shape == (3, 3)
+    assert np.array_equal(split.predict_texts, a2=split.texts[:3])
+    assert probabilities.argmax(axis=1).tolist() == split.targets[:3].tolist()
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1, rtol=1e-12)
+    assert model.fitted is not None
+    assert len(model.calibrators) == 3
+
+
+def test_svm_branch_normalizes_class_scores_and_spreads_an_all_zero_row() -> None:
+    columns = [
+        np.array([0, 0.25, 0.5]),
+        np.array([0, 0.25, 0.25]),
+        np.array([0, 0.5, 0.25]),
+    ]
+    with mock.patch.object(SigmoidCalibration, "predict", side_effect=columns):
+        probabilities = svm_branch().make()(miniature_split(), {})
+    assert probabilities.tolist() == [
+        [1 / 3, 1 / 3, 1 / 3],
+        [0.25, 0.25, 0.5],
+        [0.5, 0.25, 0.25],
+    ]
 
 
 if __name__ == "__main__":

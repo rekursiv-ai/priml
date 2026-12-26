@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Final, cast
+from unittest.mock import Mock, patch
 
 import copy
 import io
@@ -29,6 +31,8 @@ from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
 
 
@@ -69,12 +73,7 @@ def test_a_minibatch_scores_the_references_clipped_objective() -> None:
     Some ratios and values sit outside the clip, so both clips are exercised.
     """
     torch.manual_seed(0)
-    config = ActorCritic.Config()
-    config.observation_size = 6
-    config.channels_hidden = 4
-    config.num_layers = 1
-    config.num_actions = 3
-    policy = config.make()
+    policy = _small_policy()
     rollout = _rollout(agents=4, rows=3, observation_size=6, num_actions=3)
     agents = torch.arange(4).repeat_interleave(2)
     times = torch.arange(2).repeat(4)
@@ -109,18 +108,119 @@ def test_a_minibatch_scores_the_references_clipped_objective() -> None:
     assert losses[TorchPPO.Config.LOSS_NAMES.index("total_loss")] == total
 
 
+def test_the_diagnostics_measure_the_taken_actions_log_ratio() -> None:
+    torch.manual_seed(0)
+    policy = _small_policy()
+    rollout = _rollout(agents=4, rows=3, observation_size=6, num_actions=3)
+    agents, times = torch.tensor([0, 3]), torch.tensor([1, 0])
+    log_ratio = torch.tensor([0.5, -0.1])
+    with torch.no_grad():
+        logits = policy(rollout.observations[agents, times])[:, :-1]
+    actions = rollout.actions[agents, times].long()
+    rollout.logprobs[agents, times] = (
+        logits.log_softmax(-1)[torch.arange(2), actions] - log_ratio
+    )
+    _, losses = ShuffledTransitions(ShuffledTransitions.Config()).score(
+        policy,
+        rollout,
+        agents=agents,
+        times=times,
+        advantages=torch.tensor([1.0, -2.0]),
+        returns=torch.zeros(2),
+    )
+    ratio = log_ratio.exp()
+    diagnostics = {
+        "old_approx_kl": -log_ratio.mean(),
+        "approx_kl": (ratio - 1 - log_ratio).mean(),
+        "clipfrac": torch.tensor(1 / 2),
+        "importance": ratio.mean(),
+    }
+    for name, expected in diagnostics.items():
+        actual = losses[TorchPPO.Config.LOSS_NAMES.index(name)]
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_a_policys_own_loss_joins_the_objective_scored_on_the_actions_taken() -> None:
+    torch.manual_seed(0)
+    policy = _tiny_policy().make()
+    rollout = _collected(policy)
+    agents, times = torch.tensor([1, 0]), torch.tensor([2, 1])
+    with_own_loss = partial(_forward_with_own_loss, policy.forward_sequence)
+    with patch.object(policy, "forward_sequence", with_own_loss):
+        total, losses = _learner().score(
+            policy,
+            rollout,
+            agents=agents,
+            times=times,
+            advantages=torch.tensor([1.0, -2.0]),
+            returns=torch.tensor([0.5, 0.25]),
+        )
+    own = rollout.actions[agents, times].mean()
+    assert float(own) > 0
+    objective = losses[TorchPPO.Config.LOSS_NAMES.index("total_loss")]
+    torch.testing.assert_close(total.detach(), objective + own)
+
+
+def _forward_with_own_loss(
+    forward: Callable[..., tuple[Tensor, Tensor, Tensor]],
+    observations: Tensor,
+    state: Tensor,
+    episode_start: Tensor,
+    *,
+    actions: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return the forward's output with the actions' mean as the policy's own loss."""
+    decoded, final, _ = forward(observations, state, episode_start)
+    return decoded, final, actions.mean()
+
+
+def test_the_policy_reads_each_transition_as_a_window_of_its_own() -> None:
+    torch.manual_seed(0)
+    policy = _tiny_policy().make()
+    rollout = _collected(policy)
+    agents, times = torch.tensor([1, 0]), torch.tensor([2, 1])
+    forward = Mock(wraps=policy.forward_sequence)
+    with patch.object(policy, "forward_sequence", forward):
+        _learner().score(
+            policy,
+            rollout,
+            agents=agents,
+            times=times,
+            advantages=torch.tensor([1.0, -2.0]),
+            returns=torch.tensor([0.5, 0.25]),
+        )
+    observations, state, starts = cast(
+        "tuple[Tensor, Tensor, Tensor]",
+        forward.call_args.args,
+    )
+    assert torch.equal(observations[:, 0], rollout.observations[agents, times])
+    assert state.shape == (0, 2, 0)
+    assert torch.equal(starts[:, 0], rollout.terminals[agents, times])
+
+
+def test_the_shuffles_live_on_the_steps_device() -> None:
+    policy = _tiny_policy().make()
+    learner = _learner()
+    learner.begin_epoch(
+        _Step(
+            config=_window(),
+            device=torch.device("meta"),
+            model=policy,
+            optimizer=torch.optim.SGD(policy.parameters(), lr=0.5),
+        ),
+        0,
+    )
+    assert learner.order is not None
+    assert learner.order.device.type == "meta"
+
+
 def test_a_policy_with_a_carry_is_refused() -> None:
     """A transition scored alone would read its carry from the rollout's first step."""
-    config = ActorCritic.Config()
-    config.observation_size = 6
-    config.channels_hidden = 4
-    config.num_layers = 1
-    config.num_actions = 3
     rollout = replace(_rollout(agents=4, rows=3), initial_states=torch.zeros(2, 4, 5))
     update = ShuffledTransitions(ShuffledTransitions.Config())
     with pytest.raises(ValueError, match="from no carry"):
         update.score(
-            config.make(),
+            _small_policy(),
             rollout,
             agents=torch.arange(4),
             times=torch.zeros(4, dtype=torch.int64),
@@ -315,8 +415,24 @@ def test_minibatches_that_do_not_split_the_rollout_are_refused() -> None:
 def test_a_coefficient_out_of_range_is_refused(name: str, value: float) -> None:
     config = ShuffledTransitions.Config()
     setattr(config, name, value)
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=f"^{name} must"):
         config.make()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("num_passes", 1),
+        ("num_minibatches", 1),
+        ("discount", 0.0),
+        ("discount", 1.0),
+        ("clip_epsilon", 0.0),
+    ],
+)
+def test_a_coefficient_at_its_bound_is_accepted(name: str, value: float) -> None:
+    config = ShuffledTransitions.Config()
+    setattr(config, name, value)
+    assert getattr(config.make().config, name) == value
 
 
 @pytest.mark.gpu_triton
@@ -477,6 +593,16 @@ def _tiny_policy() -> ActorCritic.Config:
     config.channels_hidden = 4
     config.num_layers = 1
     return config
+
+
+def _small_policy() -> ActorCritic:
+    """Return a feed-forward policy of :func:`_rollout`'s widths."""
+    config = ActorCritic.Config()
+    config.observation_size = 6
+    config.channels_hidden = 4
+    config.num_layers = 1
+    config.num_actions = 3
+    return config.make()
 
 
 def _rollout(

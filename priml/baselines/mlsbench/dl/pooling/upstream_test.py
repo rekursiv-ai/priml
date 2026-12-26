@@ -10,7 +10,9 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, cast
+from pathlib import Path
+from typing import Final, cast
+from unittest import mock
 
 import torch
 
@@ -20,11 +22,16 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
+from priml.baselines.mlsbench.dl.vision.model import GlobalAvgPool
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
+from priml.baselines.mlsbench.dl.vision.train_step import cosine_annealing
+from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
+from priml.testing.golden import read_tensors
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
+_DATA: Final = _CWD / "testdata"
 
 POOL: Final = (
     "class CustomPool(nn.Module):\n"
@@ -34,7 +41,7 @@ POOL: Final = (
 """The three lines of the stand-in's pool, which the baselines' edits replace."""
 
 SCRIPT: Final = (
-    VISION_SCRIPT.replace(
+    SETTINGS_SCRIPT.replace(
         "def compute_loss(logits, targets, config):\n"
         "    return F.cross_entropy(logits, targets)\n",
         "",
@@ -120,6 +127,49 @@ def test_fixed_inputs_are_distinct_and_signed() -> None:
     assert upstream.fixed_cotangent().unique().numel() == 6
 
 
+def test_the_fixed_inputs_are_the_patterns_the_reference_was_run_on() -> None:
+    features = upstream.fixed_features().flatten()[:5]
+    assert features.tolist() == [-1.375, -0.5, 0.375, 1.25, -0.75]
+    assert upstream.fixed_cotangent().tolist() == [
+        [-0.5, -0.25, 0.0],
+        [0.25, 0.5, 0.75],
+    ]
+
+
+def test_a_pool_is_run_forward_and_backward_from_the_fixed_cotangent() -> None:
+    record = upstream.pooled(GlobalAvgPool.Config().make(), "x")
+    features, cotangent = upstream.fixed_features(), upstream.fixed_cotangent()
+    assert record.keys() == {"pool/x/value", "pool/x/grad"}
+    torch.testing.assert_close(record["pool/x/value"], features.mean(dim=(2, 3)))
+    torch.testing.assert_close(
+        record["pool/x/grad"],
+        # GlobalAvgPool spreads each channel's gradient over its 4 x 5 positions.
+        (cotangent / (4 * 5)).view(2, 3, 1, 1).expand(upstream.FEATURES),
+    )
+
+
+def test_lockstep_builds_the_settings_arch(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["avg"]
+    trace = vision_upstream.trace_main(script)
+    building = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", building):
+        upstream.upstream_lockstep(script, "x", trace, arch="vgg16bn")
+    assert building.calls == [(("vgg16bn", reference.CLASSES), {})]
+
+
+def test_lockstep_trains_on_the_cpu_at_the_annealed_rate(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["avg"]
+    trace = vision_upstream.trace_main(script)
+    training = EpochSpy(vision_upstream.narrowed(script, Script).train_epoch)
+    with mock.patch.object(script, "train_epoch", training):
+        upstream.upstream_lockstep(script, "x", trace)
+    assert training.devices == [torch.device("cpu")] * reference.STEPS
+    assert training.rates == [
+        cosine_annealing(epoch, base_lr=0.1, total_epochs=reference.EPOCHS)
+        for epoch in range(reference.STEPS)
+    ]
+
+
 def test_each_variant_carries_its_baselines_pool(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     assert list(variants) == ["avg", *upstream.EDITED]
@@ -159,13 +209,15 @@ def test_the_record_holds_every_pool_and_the_pristine_recipe(tmp_path: Path) -> 
         for name, script in variants.items()
     }
     record = upstream.upstream_record(variants, traces, lockstep)
-    assert {k.split("/")[1] for k in record if k.startswith("pool/")} == set(variants)
-    assert {k for k in record if k.startswith("draws/")} == {
-        f"draws/{name}" for name in variants
+    golden = read_tensors(_DATA / "reference.pt")
+    assert {k: v.dtype for k, v in record.items()} == {
+        k: v.dtype for k, v in golden.items()
     }
     assert record["schedule/lr"].shape == (200,)
     assert record["optimizer/settings"].shape == (len(reference.HYPERPARAMETERS),)
-    assert "lockstep/avg_max/loss" in record
+    assert record["best/accuracy"].item() == traces["avg"].best
+    for name, trace in traces.items():
+        assert record[f"draws/{name}"] is trace.draws
 
 
 if __name__ == "__main__":

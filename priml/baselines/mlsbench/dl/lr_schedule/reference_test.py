@@ -7,14 +7,17 @@ edit produced, written by ``scripts/capture_reference.py``. Equality is exact.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.lr_schedule import reference
 from priml.baselines.mlsbench.dl.lr_schedule.experiments import exp000
-from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision import (
+    experiments,
+    reference as vision_reference,
+)
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision.upstream_test import (
     StoredPart,
@@ -22,6 +25,11 @@ from priml.baselines.mlsbench.dl.vision.upstream_test import (
 )
 from priml.testing.golden import mismatches, read_tensors
 
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -120,7 +128,9 @@ def test_two_updates_of_each_setting_fork_match_the_script(name: str) -> None:
     assert set(expected) == {
         f"{prefix}{kind}" for kind in ("lr", "loss", "logits", "probe")
     }
-    assert_exact(expected, reference.setting_lockstep_record(name))
+    states: list[dict[str, torch.Tensor]] = []
+    assert_exact(expected, reference.setting_lockstep_record(name, states=states))
+    assert len(states) == vision_reference.STEPS
 
 
 def test_the_settings_port_record_joins_every_part_the_golden_holds(
@@ -181,6 +191,22 @@ def test_the_port_record_joins_every_part_the_golden_holds(
             vision_reference: {"draws_record": "draws/"},
         },
     )
+
+
+def test_the_port_record_draws_from_this_tasks_exp000(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def study(
+        factory: Callable[[], VisionTrainLoop] = experiments.exp000,
+    ) -> dict[str, torch.Tensor]:
+        return {f"draws of {factory().study_name}": torch.zeros(2)}
+
+    def nothing(name: str) -> dict[str, torch.Tensor]:
+        return {name: torch.zeros(2)}
+
+    monkeypatch.setattr(vision_reference, "draws_record", study)
+    monkeypatch.setattr(reference, "lockstep_record", nothing)
+    assert "draws of dl_lr_schedule" in reference.port_record()
 
 
 if __name__ == "__main__":

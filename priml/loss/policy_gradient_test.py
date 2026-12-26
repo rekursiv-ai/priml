@@ -24,6 +24,7 @@ from priml.loss.policy_gradient import (
 )
 from priml.math.advantage import observation_aligned_advantage
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden
 from priml.testing.policy_gradient import (
     portable_minibatch,
@@ -86,6 +87,86 @@ def test_clipping_bounds_the_value_term_against_a_far_prediction() -> None:
     assert float(clipped.value) < float(0.5 * (10.0 - 0.5) ** 2)
 
 
+def test_the_policy_term_takes_the_smaller_of_the_raw_and_clipped_products() -> None:
+    ratio = torch.tensor([0.5, 1.0, 2.0, 2.0, 0.5, 0.5], dtype=torch.float64)
+    centered = torch.tensor([1.0, -3.0, 3.0, -1.0, -3.0, 3.0], dtype=torch.float64)
+    terms = clipped_policy_loss(
+        log_probs=ratio.log() - 1.5,
+        behavior_log_probs=torch.full_like(ratio, -1.5),
+        advantages=centered + 2,
+        values=torch.zeros_like(ratio),
+        behavior_values=torch.zeros_like(ratio),
+        targets=torch.zeros_like(ratio),
+        entropy=torch.tensor([0.5, 1.0, 0.25, 0.25, 0.0, 1.0]),
+        clip_epsilon=0.25,
+    )
+    products = 0.5 * 1 + 1 * -3 + 1.25 * 3 + 2 * -1 + 0.75 * -3 + 0.5 * 3
+    expected = -products / 6 / centered.std(unbiased=False)
+    torch.testing.assert_close(terms.policy, expected)
+    torch.testing.assert_close(terms.approx_kl, (ratio - 1 - ratio.log()).mean())
+    assert float(terms.entropy) == 3.0 / 6
+    assert float(terms.clip_fraction) == pytest.approx(5 / 6)
+
+
+@pytest.mark.parametrize(
+    ("value", "target", "error"),
+    [
+        (2.0, 1.0, 1.0),
+        (-1.0, 1.0, 2.0),
+        (1.0, 1.0, 1.0 - 0.25),
+        (-1.0, -1.0, 1.0 - 0.25),
+    ],
+)
+def test_the_value_term_takes_the_larger_of_the_raw_and_clipped_errors(
+    value: float,
+    target: float,
+    error: float,
+) -> None:
+    zero = torch.zeros(1)
+    terms = clipped_policy_loss(
+        log_probs=zero,
+        behavior_log_probs=zero,
+        advantages=zero,
+        values=torch.tensor([value]),
+        behavior_values=zero,
+        targets=torch.tensor([target]),
+        entropy=zero,
+        clip_epsilon=0.25,
+    )
+    assert float(terms.value) == 0.5 * error * error
+
+
+def test_an_unmoved_sample_stays_inside_a_trust_region_of_zero_width() -> None:
+    log_probs = torch.tensor([-0.5, -0.25])
+    terms = clipped_policy_loss(
+        log_probs=log_probs,
+        behavior_log_probs=log_probs,
+        advantages=torch.tensor([1.0, -1.0]),
+        values=torch.zeros(2),
+        behavior_values=torch.zeros(2),
+        targets=torch.zeros(2),
+        entropy=torch.zeros(2),
+        clip_epsilon=0.0,
+    )
+    assert float(terms.clip_fraction) == 0.0
+
+
+def test_the_rule_counts_no_unmoved_sample_as_clipped() -> None:
+    batch = random_minibatch(rows=2, horizon=3)
+    rule = TorchPPO.Config(clip_epsilon=0.0).make()
+    logprobs = rule.log_probs(batch["decoded"], batch["actions"], batch["action_mask"])
+    loss = rule.loss(
+        logprobs,
+        decoded=batch["decoded"],
+        actions=batch["actions"],
+        old_logprobs=logprobs.new_lp,
+        advantages=batch["rewards"],
+        values=batch["values"],
+        returns=batch["values"],
+    )
+    assert loss.losses[TorchPPO.Config.LOSS_NAMES.index("clipfrac")] == 0
+
+
 def test_ratio_leaving_the_trust_region_is_reported() -> None:
     terms = _terms(log_probs=torch.tensor([-0.70, -0.60, -0.80, 0.50]))
     assert float(terms.clip_fraction) == pytest.approx(0.25)
@@ -116,9 +197,17 @@ def test_gradients_reach_both_heads() -> None:
     assert float(values.grad.abs().sum()) > 0.0
 
 
-def test_entropy_matches_closed_form_for_a_uniform_distribution() -> None:
-    log_probs = torch.full((2, 5), -math.log(5.0))
-    assert categorical_entropy(log_probs).tolist() == pytest.approx([math.log(5.0)] * 2)
+@pytest.mark.parametrize("leading", [(), (2,), (3, 2)])
+def test_entropy_matches_closed_form_for_a_uniform_distribution(
+    leading: tuple[int, ...],
+) -> None:
+    entropy = categorical_entropy(torch.full((*leading, 5), -math.log(5.0)))
+    assert entropy.shape == leading
+    assert entropy.flatten().tolist() == pytest.approx(
+        [math.log(5.0)] * entropy.numel(),
+        rel=1e-6,
+        abs=1e-12,
+    )
 
 
 def test_entropy_of_a_deterministic_distribution_is_zero() -> None:
@@ -175,8 +264,11 @@ def test_corrupt_entropy_inputs_remain_nonfinite(corrupt: float) -> None:
     ("field", "value"),
     [
         ("discount", float("nan")),
+        ("discount", -0.5),
         ("trace_decay", 1.5),
         ("clip_epsilon", float("inf")),
+        ("value_clip_epsilon", float("nan")),
+        ("value_coefficient", float("inf")),
         ("entropy_coefficient", -1e-3),
     ],
 )
@@ -186,8 +278,23 @@ def test_the_rule_refuses_a_coefficient_it_would_run_wrongly(
 ) -> None:
     config = TorchPPO.Config()
     setattr(config, field, value)
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match=rf"^{field}\b"):
         config.make()
+
+
+@pytest.mark.parametrize("edge", [0.0, 1.0])
+def test_the_rule_accepts_the_edges_of_each_coefficients_range(edge: float) -> None:
+    rule = TorchPPO.Config(
+        discount=edge,
+        trace_decay=edge,
+        clip_epsilon=edge,
+        value_clip_epsilon=edge,
+        value_coefficient=edge,
+        entropy_coefficient=edge,
+    ).make()
+    assert (rule.discount, rule.trace_decay) == (edge, edge)
+    assert (rule.clip_epsilon, rule.value_clip_epsilon) == (edge, edge)
+    assert (rule.value_coefficient, rule.entropy_coefficient) == (edge, edge)
 
 
 def test_horizon_must_be_positive() -> None:
@@ -405,6 +512,30 @@ def test_calling_the_rule_runs_its_stages_and_backpropagates_their_gradient() ->
     assert decoded.grad is not None
     assert decoded.grad.dtype == torch.bfloat16
     assert torch.equal(decoded.grad, (2 * closed_form).bfloat16())
+
+
+def test_the_rule_makes_its_tensors_where_its_inputs_live() -> None:
+    batch = random_minibatch(rows=2, horizon=3)
+    rule = TorchPPO.Config().make()
+    with fake_accelerator("TorchPPO") as device:
+        placed = {name: value.to(device) for name, value in batch.items()}
+        total, losses = rule(**placed)
+        assert total.device.type == losses.device.type == "cuda"
+
+
+def test_the_rule_rounds_its_coefficients_to_fp32_under_any_default_dtype() -> None:
+    batch = random_minibatch(rows=2, horizon=3)
+    rule = TorchPPO.Config().make()
+    expected = rule(**batch)
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        actual = rule(**batch)
+    finally:
+        torch.set_default_dtype(default_dtype)
+    for ours, theirs in zip(actual, expected, strict=True):
+        assert ours.dtype == torch.float32
+        assert torch.equal(ours, theirs)
 
 
 def test_the_reference_rule_matches_its_golden(regenerate_b4b: bool) -> None:

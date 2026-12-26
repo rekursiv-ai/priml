@@ -65,10 +65,14 @@ def test_a_cuda_device_has_torch_cudas_calls_and_the_host_none() -> None:
     assert cuda_calls_on(torch.device("cpu")) is None
 
 
-def test_the_default_generator_is_the_cuda_devices_own() -> None:
-    """Each device its own generator, and none past the last device, on any host."""
-    generators = torch.cuda.default_generators
+def test_the_default_generator_is_the_cuda_devices_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each device its own, the first where no index is named, none past the last."""
+    generators = (torch.Generator(), torch.Generator())
+    monkeypatch.setattr(torch.cuda, "default_generators", generators)
     default_generator = accelerator_module._default_generator
+    assert default_generator(torch.device("cuda")) is generators[0]
     for index, generator in enumerate(generators):
         assert default_generator(torch.device("cuda", index)) is generator
     with pytest.raises(IndexError):

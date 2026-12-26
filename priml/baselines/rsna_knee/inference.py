@@ -101,6 +101,12 @@ class RankBlend:
                 raise ValueError(
                     "Blend weights and failure fractions must lie in [0, 1].",
                 )
+        if not any(
+            group.weight > 0 and member.weight > 0
+            for group in config.groups
+            for member in group.members
+        ):
+            raise ValueError("A blend requires a member and group of positive weight.")
         self.config = config
 
     def __call__(
@@ -144,17 +150,21 @@ class RankBlend:
             group_valid: list[NDArray[np.bool_]] = []
             for group in self.config.groups:
                 chosen = range(offset, offset + len(group.members))
+                weighted = [
+                    scored[i] & (member.weight > 0)
+                    for i, member in zip(chosen, group.members, strict=True)
+                ]
                 group_ranks.append(
                     _combine(
                         [
                             percentiles_on(scores[i][:, j], valid=scored[i])
                             for i in chosen
                         ],
-                        valid=[scored[i] for i in chosen],
+                        valid=weighted,
                         weights=[member.weight for member in group.members],
                     ),
                 )
-                group_valid.append(np.any([scored[i] for i in chosen], axis=0))
+                group_valid.append(np.any(weighted, axis=0) & (group.weight > 0))
                 offset += len(group.members)
             blended = _combine(
                 group_ranks,
@@ -269,7 +279,7 @@ class EncoderExecution(_BoundFolds):
         """torch.compile mode of every encoder."""
 
         backend: str = "inductor"
-        """torch.compile backend recorded with the acceptance receipt."""
+        """torch.compile backend of every encoder."""
 
         dynamic: bool = False
         """Whether compiled encoders accept varying shapes."""
@@ -297,20 +307,17 @@ class EncoderExecution(_BoundFolds):
         self.eager: list[TensorModule] = []
         self.compiled: list[TensorModule] = []
         self.folds: list[_Fold] = []
-        self.receipt: dict[str, object] = {
-            "requested": True,
-            "active": False,
-            "checked": False,
-            "mode": config.mode,
-            "backend": config.backend,
-            "tol_prob": config.probability_tolerance,
-            "fallback": None,
-        }
+        self.receipt = self._unchecked_receipt()
 
     @override
     def bind(self, models: Sequence[R7], *, score: R7Score) -> None:
         """Take ownership of the loaded folds and the scorer that drives them."""
+        for model, encoder in zip(self.models, self.eager, strict=True):
+            model.enc = encoder
         super().bind(models, score=score)
+        self.active = self.checked = False
+        self.compiled = []
+        self.receipt = self._unchecked_receipt()
         self.eager = [model.enc for model in models]
         self.folds = [_Fold(self, index=index) for index in range(len(models))]
 
@@ -344,6 +351,17 @@ class EncoderExecution(_BoundFolds):
         ):
             return self._run(images, metadata=metadata)
 
+    def _unchecked_receipt(self) -> dict[str, object]:
+        return {
+            "requested": True,
+            "active": False,
+            "checked": False,
+            "mode": self.config.mode,
+            "backend": self.config.backend,
+            "tol_prob": self.config.probability_tolerance,
+            "fallback": None,
+        }
+
     def _run(self, images: Tensor, metadata: Tensor) -> FoldScores:
         if not self.checked:
             self.checked = True
@@ -354,6 +372,7 @@ class EncoderExecution(_BoundFolds):
                     assert isinstance(encoder, nn.Module)
                     compiled = torch.compile(
                         encoder,
+                        backend=self.config.backend,
                         dynamic=self.config.dynamic,
                         mode=self.config.mode,
                     )

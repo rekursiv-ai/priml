@@ -162,10 +162,10 @@ class FirstUpdates:
 
     def _movement(self, owned: set[int]) -> float:
         """Return the size of the updates over that of the parameters, from samples."""
-        before = [self.samples[n] for n, p in self.parameters.items() if id(p) in owned]
-        after = [_sample(p) for p in self.parameters.values() if id(p) in owned]
-        size = torch.cat(before).norm()
-        return float((torch.cat(after) - torch.cat(before)).norm() / size)
+        names = [name for name, p in self.parameters.items() if id(p) in owned]
+        before = torch.cat([self.samples[name] for name in names])
+        after = torch.cat([_sample(self.parameters[name]) for name in names])
+        return float((after - before).norm() / before.norm())
 
 
 def _watched(
@@ -186,12 +186,31 @@ def _local(tensor: Tensor) -> Tensor:
 
 
 def _hash(parameter: Tensor) -> Tensor:
-    """Return a scalar that changes with any bit of this rank's part, on the host."""
+    """Hash this rank's values and their places to a scalar on the host."""
+    flat = _local(parameter).detach().flatten()
+    total = torch.zeros((), dtype=torch.int64, device=flat.device)
+    for start in range(0, len(flat), 1 << 20):
+        x = flat[start : start + (1 << 20)]
+        places = torch.arange(start, start + len(x), device=x.device)
+        # Widened, so that a cast that loses nothing changes no value.
+        x = x.double().view(torch.int64) if x.is_floating_point() else x
+        # SplitMix64 (https://doi.org/10.1145/2660193.2660195). A plain sum or
+        # exclusive-or of the bits cancels when equal elements take equal steps, as
+        # a norm's or a zero-initialized weight's do.
+        x = x + places * -0x61C8864680B583EB
+        for shift, factor in (
+            (30, -0x40A7B892E31B1A47),
+            (27, -0x6B2FB644ECCEEE15),
+            (31, 1),
+        ):
+            x = (x ^ ((x >> shift) & ((1 << (64 - shift)) - 1))) * factor
+        total += x.sum()
     # A run may put a frozen parameter on another device before the verdict.
-    return torch.hash_tensor(_local(parameter).detach()).cpu()
+    return total.cpu()
 
 
 def _sample(parameter: Tensor) -> Tensor:
-    """Copy at most 1,024 evenly spaced elements."""
+    """Copy at most 1,024 evenly spaced elements to the host."""
     flat = _local(parameter).detach().flatten()
-    return flat[:: max(1, -(-len(flat) // 1_024))].float().clone()
+    step = max(1, -(-len(flat) // 1_024))
+    return flat[::step].to("cpu", torch.float32, copy=True)

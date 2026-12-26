@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+from unittest import mock
 
 import copy
 import sys
@@ -29,12 +30,17 @@ from priml.baselines.craftax.world_model.context import (
 )
 from priml.baselines.craftax.world_model.feature import WorldModelFeature
 from priml.baselines.craftax.world_model.model import FrameEncoder, WorldModel
+from priml.baselines.craftax.world_model.schema import craftax_schema, number_id
 from priml.baselines.craftax.world_model.scripts import joint_speed
 from priml.baselines.craftax.world_model.scripts.joint_speed import (
     _rollout,
     synthetic_contexts,
 )
-from priml.baselines.craftax.world_model.scripts.testing import Clock, CpuTorch
+from priml.baselines.craftax.world_model.scripts.testing import (
+    Clock,
+    CpuTorch,
+    help_text,
+)
 from priml.baselines.craftax.world_model.testing import (
     random_contexts,
     shrink_local,
@@ -98,7 +104,89 @@ def test_every_frame_token_is_in_its_fields_range(shape: str) -> None:
     )
     assert contexts.cells.dtype == torch.uint8
     assert contexts.aux.dtype == torch.int16
+    assert contexts.anchored.dtype == torch.bool
     assert contexts.prefix_cells.shape == (2, 511, 99, 8)
+    schema = craftax_schema()
+    for frames in (contexts.cells, contexts.prefix_cells):
+        for index, field in enumerate(schema.cell_fields):
+            assert int(frames[..., index].max()) == field.valid - 1, field.name
+    low, high = torch.tensor(schema.scalar_ranges).T - number_id(0)
+    aux = torch.cat([contexts.aux, contexts.prefix_aux], dim=1).flatten(0, 1)
+    assert bool(((aux >= low) & (aux <= high)).all())
+    few = high - low < 9
+    assert torch.equal(aux.amin(0)[few], low[few])
+    assert torch.equal(aux.amax(0)[few], high[few])
+    actions = torch.cat(
+        [contexts.previous_actions, contexts.prefix_previous_actions],
+        dim=1,
+    )
+    assert actions.unique().tolist() == list(range(43))
+
+
+@pytest.mark.parametrize("shape", ["refill", "sliding"])
+def test_the_contexts_are_the_generators_draws_on_its_device(shape: str) -> None:
+    drawn: list[Contexts] = []
+    for ambient in (1, 2):
+        torch.manual_seed(ambient)
+        generator = torch.Generator().manual_seed(3)
+        with torch.device("meta"):
+            drawn.append(
+                synthetic_contexts(
+                    shape,
+                    agents=5,
+                    horizon=4,
+                    generator=generator,
+                    slots=2,
+                ),
+            )
+    first, second = (cast("dict[str, Tensor]", asdict(c)) for c in drawn)
+    for name, values in first.items():
+        assert values.device == torch.device("cpu"), name
+        assert torch.equal(values, second[name]), name
+
+
+def test_a_sliding_row_enters_1_to_256_decisions_into_its_episode() -> None:
+    contexts = synthetic_contexts(
+        "sliding",
+        agents=4_000,
+        horizon=1,
+        generator=torch.Generator().manual_seed(0),
+        slots=1,
+    )
+    lengths = contexts.lengths[:, 0].view(-1, 4)
+    assert lengths[:, 0].tolist() == [1] * 1_000
+    assert lengths[:, 1:].unique().tolist() == list(range(1, 257))
+    held = contexts.prefix_counts.view(-1, 4)
+    assert torch.equal(held[:, 1:], lengths[:, 1:] - 1)
+
+
+def test_a_restarted_row_counts_its_decisions_from_one() -> None:
+    contexts = synthetic_contexts(
+        "sliding",
+        agents=16,
+        horizon=64,
+        generator=torch.Generator().manual_seed(0),
+        slots=1,
+    )
+    lengths = contexts.lengths
+    longer = lengths[:, 1:] == lengths[:, :-1] + 1
+    row, step = longer.logical_not().nonzero().T
+    assert set(row.tolist()) <= {0, 4, 8, 12}
+    assert len(row) >= 3
+    assert lengths[row, step + 1].tolist() == [1] * len(row)
+
+
+def test_main_refuses_an_unknown_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = ["joint_speed.py", "report.json", "--contexts", "other"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit):
+        joint_speed.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(joint_speed.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 def test_the_synthetic_rollout_is_in_the_joint_learners_layout() -> None:
@@ -225,6 +313,8 @@ def test_main_times_each_epoch_and_reports_its_windows(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fake = CpuTorch()
+    asked = mock.Mock(wraps=fake.device)
+    monkeypatch.setattr(fake, "device", asked)
     monkeypatch.setattr(joint_speed, "torch", fake)
     monkeypatch.setattr(joint_speed, "time", Clock([0.0, 1.0, 2.0, 2.5]))
     monkeypatch.setattr(joint_speed, "exp003", _tiny_exp003)
@@ -253,6 +343,7 @@ def test_main_times_each_epoch_and_reports_its_windows(
 
     assert joint_speed.main() == 0
 
+    asked.assert_called_once_with("cuda")
     assert drawn == [("sliding", 2, 2)]
     [(joint, initial, device)] = built
     assert device == torch.device("cpu")

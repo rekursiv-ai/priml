@@ -50,6 +50,7 @@ from priml.model.special import (
     Dropout,
     Dropout2d,
     Identity,
+    LayerScale,
     Skip,
     TiedLinear,
 )
@@ -671,6 +672,43 @@ def test_tied_linear_head_traces_under_its_root() -> None:
     config.head.tied = "embed"
     tokens = torch.tensor([[1, 2, 3], [4, 0, 2]])
     assert cost(config, tokens).params == 5 * 4
+
+
+def test_layer_scale_scales_each_channel_of_its_sublayer() -> None:
+    config = LayerScale.Config(3, module=Linear.Config(bias=True))
+    layer = config.make()
+    with torch.no_grad():
+        layer.scale.copy_(torch.tensor([2.0, -1.0, 0.5]))
+    x = weyl_randn(2, 5, 3)
+    assert torch.equal(layer(x), layer.module(x) * torch.tensor([2.0, -1.0, 0.5]))
+
+
+def test_layer_scale_starts_and_resets_at_its_initializer() -> None:
+    x = weyl_randn(2, 5, 3)
+    config = LayerScale.Config(3, module=Linear.Config())
+    assert not config.make()(x).any()
+    config.init_scale = nn.init.ones_
+    layer = config.make()
+    assert torch.equal(layer(x), layer.module(x))
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.fill_(7)
+    layer.reset_parameters()
+    assert layer.scale.tolist() == [1.0, 1.0, 1.0]
+    assert not any((parameter == 7).any() for parameter in layer.parameters())
+
+
+def test_layer_scale_hands_its_widths_depth_and_messages_to_its_sublayer() -> None:
+    config = LayerScale.Config(6, module=Attention.Config(num_heads=2))
+    config.depth_index = ((1, 4),)
+    config.init_scale = nn.init.ones_
+    layer = config.make()
+    assert isinstance(layer.module, Attention)
+    assert layer.module.depth_index == ((1, 4),)
+    x = weyl_randn(2, 5, 6)
+    causal = layer(x, is_causal=True)
+    assert torch.equal(causal, layer.module(x, is_causal=True))
+    assert not torch.equal(causal, layer(x))
 
 
 if __name__ == "__main__":

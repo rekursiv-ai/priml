@@ -418,12 +418,15 @@ def compare_lockstep(
 
     """
     run = _Recorded(setting, sides=sides)
-    report = capture_reference.compare_lockstep(lockstep, run=run)
+    prefix = f"settings/{setting}/" if setting else ""
+    report = [
+        f"{prefix}{line}"
+        for line in capture_reference.compare_lockstep(lockstep, run=run)
+    ]
     for name, (theirs, _) in lockstep.items():
         key = f"{reference.lockstep_key(name, setting=setting)}/media"
         report += mismatches({key: theirs[key]}, {key: run.record[key]})
-    prefix = f"settings/{setting}/" if setting else ""
-    return [f"{prefix}{line}" for line in report]
+    return report
 
 
 class _Recorded:

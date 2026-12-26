@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, call
 
 import hashlib
-import inspect
 import os
 import random
 import secrets
@@ -766,6 +765,9 @@ def test_enable_determinism_turns_off_the_nondeterministic_sdpa_kernels(
     algorithms_enabled = torch.are_deterministic_algorithms_enabled()
     warn_only_enabled = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
+        enable_determinism(cudnn=False, sdpa=False)
+        flash.assert_not_called()
+        efficient.assert_not_called()
         enable_determinism(cudnn=False, sdpa=True)
     finally:
         torch.use_deterministic_algorithms(
@@ -774,6 +776,33 @@ def test_enable_determinism_turns_off_the_nondeterministic_sdpa_kernels(
         )
     flash.assert_called_once_with(False)
     efficient.assert_called_once_with(False)
+
+
+def test_enable_determinism_turns_every_nondeterministic_path_off_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flash = MagicMock()
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", flash)
+    monkeypatch.setattr(torch.backends.cuda, "enable_mem_efficient_sdp", MagicMock())
+    monkeypatch.setattr(torch.backends.cudnn, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", True)
+    monkeypatch.setattr(torch.backends.cudnn, "deterministic", False)
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    algorithms_enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only_enabled = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        enable_determinism()
+        assert torch.are_deterministic_algorithms_enabled()
+    finally:
+        torch.use_deterministic_algorithms(
+            algorithms_enabled,
+            warn_only=warn_only_enabled,
+        )
+    assert torch.backends.cudnn.deterministic
+    flash.assert_called_once_with(False)
 
 
 @pytest.mark.parametrize(
@@ -826,6 +855,8 @@ def test_cuda_entries_are_droppable_by_the_caller(
 
     state = get_rng_state()
     assert "cuda" in state
+    assert [device.shape for device in state["cuda"]] == [(8,)]
+    assert state.get("cuda_uuids") == ["cuda:0"]
 
     state.pop("cuda", None)
     state.pop("cuda_uuids", None)
@@ -918,17 +949,6 @@ def test_enable_determinism_warns_when_called_after_cuda_init(
     assert any("after CUDA initialization" in r.message for r in caplog.records), (
         f"expected post-init warning; got: {[r.message for r in caplog.records]}"
     )
-
-
-def test_enable_determinism_disables_sdpa_by_default() -> None:
-    """The default must be deterministic.
-
-    ``sdpa=False`` (i.e. don't disable the nondeterministic SDPA backends) contradicted
-    every explicit caller in the codebase, so flip the default to ``True``.
-    """
-    sig = inspect.signature(enable_determinism)
-    default = cast(bool, sig.parameters["sdpa"].default)
-    assert default is True
 
 
 def test_enable_determinism_sets_cublas_env_when_unset(
@@ -1148,6 +1168,39 @@ def test_set_rng_state_warns_on_cuda_device_identity_mismatch(
     assert len(sink) == 1
 
 
+@pytest.mark.parametrize(
+    ("saved", "warnings"),
+    [(["GPU-0", "GPU-1"], 0), (["GPU-1", "GPU-0"], 1)],
+    ids=["same", "swapped"],
+)
+def test_set_rng_state_warns_only_when_the_devices_moved(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    saved: list[str],
+    warnings: int,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "set_rng_state_all", _record_set_rng_state_all([]))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _distinct_gpu)
+    state = _baseline_state_without_cuda()
+    state["cuda"] = [torch.zeros(16, dtype=torch.uint8) for _ in range(2)]
+    state["cuda_uuids"] = saved
+    set_rng_state(state)
+    assert len(caplog.records) == warnings
+
+
+def test_rng_state_round_trips_python_numpy_rng_and_torch() -> None:
+    set_seed_local(7)
+    state = get_rng_state()
+    set_seed_local(8)
+    assert random.getstate() != state["python"]
+    set_rng_state(state)
+    assert random.getstate() == state["python"]
+    assert numpy_rng.bit_generator.state == state.get("numpy")
+    assert torch.equal(torch.get_rng_state(), state["torch"])
+
+
 def test_set_rng_state_no_warning_when_cuda_uuids_absent(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1281,6 +1334,10 @@ def test_salt_returns_exact_31_bit_md5_value() -> None:
 class _DeviceProperties:
     uuid: str | None
     pci_bus_id: str
+
+
+def _distinct_gpu(index: int) -> _DeviceProperties:
+    return _DeviceProperties(uuid=f"GPU-{index}", pci_bus_id="0000:03:00.0")
 
 
 def _seeded() -> None:

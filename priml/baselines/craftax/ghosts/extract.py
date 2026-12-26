@@ -469,7 +469,7 @@ def _new_trace(
         active=np.zeros(decisions, np.uint8),
         held=np.zeros(_HELD_BYTES, np.uint8),
         health=np.zeros(3 * MOB_SLOTS, np.float32),
-        sleeps=np.zeros((max(1, sleeps), 3), np.int64),
+        sleeps=np.zeros((sleeps, 2), np.int64),
         sleep_samples=np.zeros(2 * _SLEEP_ROOM + 1, np.int64),
         sleep_creatures=np.zeros(
             2 * _SLEEP_ROOM * (1 + CREATURE_BYTES * CREATURE_SLOTS),
@@ -504,10 +504,6 @@ def _ghost(trace: _Trace, *, record: Replayable, ordinal: int, stride: int) -> G
     decisions = counts.item(_END)
     samples = -(-decisions // stride)
     achievements = trace.achievements[: counts.item(_ACHIEVED)].copy()
-    sleeps = trace.sleeps[: counts.item(_SLEEPS)]
-    kept = int(np.searchsorted(sleeps[:, 0], decisions))
-    held = sleeps.item(kept, 2) if kept < len(sleeps) else counts.item(_SLEEP_SAMPLES)
-    changes = trace.sleep_changes[: counts.item(_SLEEP_CHANGES)]
     return Ghost(
         ordinal=ordinal,
         world_seed=record.receipt.world_seed,
@@ -531,10 +527,10 @@ def _ghost(trace: _Trace, *, record: Replayable, ordinal: int, stride: int) -> G
             escapes=trace.escapes[: counts.item(_ESCAPES)].copy(),
         ),
         active=trace.active[:decisions].tobytes(),
-        sleeps=sleeps[:kept, :2].copy(),
-        sleep_samples=trace.sleep_samples[: held + 1].copy(),
-        sleep_creatures=trace.sleep_creatures[: trace.sleep_samples[held]].tobytes(),
-        sleep_changes=changes[changes[:, 0] < held].copy(),
+        sleeps=trace.sleeps[: counts.item(_SLEEPS)].copy(),
+        sleep_samples=trace.sleep_samples[: counts.item(_SLEEP_SAMPLES) + 1].copy(),
+        sleep_creatures=trace.sleep_creatures[: counts.item(_SLEEP_BYTES)].tobytes(),
+        sleep_changes=trace.sleep_changes[: counts.item(_SLEEP_CHANGES)].copy(),
     )
 
 
@@ -648,7 +644,6 @@ def _sleep_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only parame
     state = copy.states[0]
     level = state.player_level
     trace.sleeps[n, 0] = t
-    trace.sleeps[n, 2] = counts[_SLEEP_SAMPLES]
     _, done = play_numba(state, copy.rng, copy.stats[0], action, ticked)
     ticks = 1
     while not done and (state.is_sleeping or state.is_resting):

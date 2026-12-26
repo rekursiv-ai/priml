@@ -20,8 +20,8 @@ from priml import hub
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import RoPE, rotate_activation_dtype
-from priml.model.custom_types import AttentionKernel, TensorModule, stream
-from priml.model.norm import QwenRMSNorm, RMSNorm
+from priml.model.custom_types import AttentionKernel, stream
+from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
@@ -69,8 +69,8 @@ class FrozenQwen:
         device: str = "cpu"
         """Single device holding the frozen native model."""
 
-        norm: Makeable[TensorModule] = field(default_factory=QwenRMSNorm.Config)
-        """Block and final normalization; the checkpoint sets width and epsilon."""
+        norm_dtype_autocast: torch.dtype | None = torch.float32
+        """Dtype every norm computes in; None leaves it to torch's kernel."""
 
         rotate: Callable[[Tensor, Tensor, Tensor, Tensor], tuple[Tensor, Tensor]] = (
             rotate_activation_dtype
@@ -204,6 +204,9 @@ class FrozenQwen:
             layer < 0 or layer > config.num_layers for layer in self.config.layers
         ):
             raise ValueError("Saved hidden-state indices exceed the Qwen stack.")
+        assert isinstance(config.proj_out, Sequential.Config)
+        assert isinstance(config.proj_out.elements, list)
+        norms: list[object] = [config.proj_out.elements[0]]
         assert isinstance(config.block, list)
         for block in config.block:
             assert isinstance(block, TransformerBlock.Config)
@@ -214,14 +217,10 @@ class FrozenQwen:
             block.attn.split_qkv_projection = self.config.split_qkv_projection
             block.attn.attn_kernel = self.config.attention_kernel
             block.ffn.split_gate_projection = self.config.split_gate_projection
-            block.norm1 = self.config.norm.copy_tree().update(block.norm1)
-            block.norm2 = self.config.norm.copy_tree().update(block.norm2)
-            block.attn.norm_qk = self.config.norm.copy_tree().update(block.attn.norm_qk)
-        assert isinstance(config.proj_out, Sequential.Config)
-        assert isinstance(config.proj_out.elements, list)
-        config.proj_out.elements[0] = self.config.norm.copy_tree().update(
-            config.proj_out.elements[0],
-        )
+            norms += [block.norm1, block.norm2, block.attn.norm_qk]
+        for norm in norms:
+            assert isinstance(norm, RMSNorm.Config)
+            norm.dtype_autocast = self.config.norm_dtype_autocast
         # RoPE's dtype marker is not in the checkpoint.
         model = checkpoint_model(
             config,

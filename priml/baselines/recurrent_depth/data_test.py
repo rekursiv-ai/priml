@@ -154,6 +154,32 @@ def test_a_resumed_stream_rereads_its_group_as_theirs_does(tmp_path: Path) -> No
     assert sorted(_firsts(fresh)[:2]) == sorted(expected[:2])
 
 
+def test_a_spent_stream_resumes_spent(tmp_path: Path) -> None:
+    files = _files(tmp_path)
+    stream = RowStream(files, seed=7, shuffle=True, stateful=True)
+    assert len(list(stream)) == 10
+    resumed = RowStream(files, seed=7, shuffle=True, stateful=True)
+    next(iter(resumed))
+    resumed.load_state_dict(stream.state_dict())
+    assert list(resumed) == []
+    assert resumed.state_dict() == stream.state_dict()
+
+
+@pytest.mark.parametrize("served", [6, 7, 8])
+def test_a_stream_saved_inside_a_file_needs_that_file_to_resume(
+    tmp_path: Path,
+    served: int,
+) -> None:
+    files = _files(tmp_path)
+    stream = RowStream(files, seed=7, shuffle=True, stateful=True)
+    rows = iter(stream)
+    for _ in range(served):
+        next(rows)
+    shortened = RowStream(files[:1], seed=7, shuffle=True, stateful=True)
+    with pytest.raises(IndexError):
+        shortened.load_state_dict(stream.state_dict())
+
+
 def test_collate_shifts_and_replaces_pad_in_the_inputs_only() -> None:
     rows = [torch.tensor([1, PAD, 2, 3, PAD]), torch.tensor([PAD, 4, 5, 6, 7])]
     batch = collate(rows, pad_id=PAD, eos_id=EOS)

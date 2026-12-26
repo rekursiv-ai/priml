@@ -953,8 +953,8 @@ class TrainStep:
         finetuning a changed architecture, whose saved optimizer state would
         mismatch. Defaults are a strict, full load (ordinary resume).
 
-        Gradient accumulation resets: per-microbatch gradients are not saved,
-        so a pending accumulation cannot be resumed.
+        Gradient accumulation resets, and pending gradients are dropped: they
+        belong to the replaced weights, and the checkpoint holds none.
 
         Args:
           state_dict: Checkpoint dict (output of state_dict).
@@ -988,6 +988,7 @@ class TrainStep:
         # Absent from a checkpoint written before the counter existed.
         self.skipped_steps = state.get("skipped_steps", 0)
 
+        self.optimizer.zero_grad(set_to_none=True)
         self.accumulation_steps = 0
         self.accumulated_samples = 0
 

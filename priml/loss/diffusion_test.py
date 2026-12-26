@@ -294,6 +294,37 @@ def test_diffusion_loss_min_snr_gamma() -> None:
     assert torch.all(result_snr["loss"] >= 0)
 
 
+@pytest.mark.parametrize("gamma", [0.5, 5.0])
+def test_min_snr_gamma_scales_each_sample_by_its_clipped_snr(gamma: float) -> None:
+    x0 = torch.randn(16, 3, 4, dtype=torch.float64)
+    torch.manual_seed(1)
+    plain = DiffusionLoss.Config().make()(denoiser=_zero_denoiser, x0=x0)
+    torch.manual_seed(1)
+    weighted = DiffusionLoss.Config(snr_gamma=gamma).make()(
+        denoiser=_zero_denoiser,
+        x0=x0,
+    )
+    snr = plain["log_snr"].exp().reshape(16)
+    assert snr.min() < gamma < snr.max()
+    torch.testing.assert_close(
+        weighted["loss"],
+        plain["loss"] * snr.clamp(max=gamma) / snr,
+    )
+
+
+def test_diffusion_loss_hands_the_denoiser_the_corrupted_input_and_its_sigma() -> None:
+    """``x_noisy = alpha x + sigma eps``; a perfect velocity has zero loss."""
+    x0 = torch.randn(2, 3, 4, dtype=torch.float64)
+
+    def perfect(x_noisy: Tensor, sigma: Tensor) -> Tensor:
+        eps = (x_noisy - (1 - sigma) * x0) / sigma
+        return eps - x0
+
+    result = DiffusionLoss.Config().make()(denoiser=perfect, x0=x0)
+    torch.testing.assert_close(result["loss"], torch.zeros_like(result["loss"]))
+    torch.testing.assert_close(result["x_denoised"], x0)
+
+
 def test_diffusion_loss_min_snr_gamma_gradient_flow() -> None:
     """Gradients flow through Min-SNR weighted loss."""
 

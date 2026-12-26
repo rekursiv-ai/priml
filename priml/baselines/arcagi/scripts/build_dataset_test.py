@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import hashlib
 import json
@@ -418,6 +418,48 @@ def test_arc_manifest_lists_every_required_artifact_in_order() -> None:
     ]
 
 
+def test_arc_recipe_keeps_the_format_published_trees_are_stamped_with() -> None:
+    """A renamed key or value would refuse every tree already on disk."""
+    config = ArcAugmentation.Config(spec=ArcSpec(), num_aug=3, seed=7)
+
+    recipe = build_dataset.arc_recipe(
+        config.make(),
+        input_file_prefix="local/arc",
+        subsets=("training2", "evaluation2"),
+        test_set_name="evaluation2",
+    )
+
+    augmentation = cast(dict[str, object], recipe.pop("augmentation"))
+    assert recipe == {
+        "builder": "arc",
+        "source": "local/arc",
+        "subsets": ["training2", "evaluation2"],
+        "test_set_name": "evaluation2",
+    }
+    assert (augmentation["num_aug"], augmentation["seed"]) == (3, 7)
+
+
+def test_ensure_reuses_a_tree_stamped_with_the_same_recipe(
+    tmp_path: Path,
+    source_prefix: Path,
+) -> None:
+    target = tmp_path / "dataset"
+    augmentation = ArcAugmentation.Config(spec=ArcSpec(), num_aug=0).make()
+    build_arc_dataset(
+        target_dir=target,
+        input_file_prefix=str(source_prefix),
+        augmentation=augmentation,
+    )
+
+    result = ensure_arc_dataset(
+        target_dir=target,
+        augmentation=augmentation,
+        input_file_prefix=str(source_prefix),
+    )
+
+    assert result is EnsureResult.PRESENT
+
+
 def test_occupied_destination_is_unchanged(tmp_path: Path, source_prefix: Path) -> None:
     target = tmp_path / "dataset"
     target.mkdir()
@@ -758,6 +800,9 @@ def test_ensure_arc_dataset_returns_and_caches_outcome(
         input_file_prefix=str(source_prefix),
     )
     assert result is EnsureResult.DOWNLOADED
+    assert set(
+        json_loads((target / "test_puzzles.json").read_text(), dict[str, object]),
+    ) == {"evaluation-0", "evaluation-1", "evaluation-2"}
     # A cache hit: the source is not read again, so deleting it changes nothing.
     for source_file in source_prefix.parent.iterdir():
         source_file.unlink()

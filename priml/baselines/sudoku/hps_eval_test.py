@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 import logging
 
 from torch import Tensor
+from torch._inductor import config as inductor_config
 from treekle import json_loads
 
 import pytest
@@ -47,6 +49,19 @@ def test_hps_eval_requires_a_positive_population() -> None:
             checkpoint_path="g.pt",
             evaluation_count=0,
         ).make()
+
+
+@pytest.mark.parametrize("emulate", [True, False])
+def test_building_an_hps_eval_sets_inductors_cast_flag(emulate: bool) -> None:
+    cfg = HpsEval.Config()
+    cfg.experiment_name = "x"
+    cfg.checkpoint_path = "/runs/g.pt"
+    cfg.evaluation_count = 1
+    cfg.runtime.device = "cpu"
+    cfg.emulate_precision_casts = emulate
+    with inductor_config.patch(emulate_precision_casts=not emulate):
+        cfg.make()
+        assert inductor_config.emulate_precision_casts is emulate
 
 
 def test_hps_eval_logs_and_ignores_launcher_args(
@@ -227,11 +242,10 @@ def test_search_pass_joins_solution_visited_in_view_space(
     """An oracle solving the shifted puzzle emits the shifted solution."""
     view = NINE_VIEWS[1]
     assert view.name == "shift1"
-    dataset = PuzzleDataset.Config(
-        working_dir=write_dataset(tmp_path / "data"),
-        batch_size=2,
-        device="cpu",
-    )
+    dataset = _search_dataset(tmp_path)
+    (loaded,) = dataset.eval_dataloader()
+    batches = [{**loaded, "valid_count": 0}, loaded]
+    monkeypatch.setattr(dataset, "eval_dataloader", lambda: batches)
 
     def oracle(
         model: object,
@@ -240,6 +254,7 @@ def test_search_pass_joins_solution_visited_in_view_space(
     ) -> SearchResult:
         del model, search
         label = cast("Tensor", batch["label"])
+        assert torch.equal(cast("Tensor", batch["media"]), view.apply(loaded["media"]))
         rows = label.shape[0]
         return SearchResult(
             accepted=torch.zeros(rows, dtype=torch.bool),
@@ -255,17 +270,60 @@ def test_search_pass_joins_solution_visited_in_view_space(
         )
 
     monkeypatch.setattr("priml.baselines.sudoku.hps_eval.run_search", oracle)
-    rows, _, _ = search_pass(
+    run = partial(
+        search_pass,
         model=cast("latent_recursion.LatentRecursion", object()),
-        dataset=dataset.finalize().make(),
+        dataset=dataset,
         view=view,
         search=HpsSearch.Config(),
         device=torch.device("cpu"),
         deadline_seconds=float("inf"),
         label="probe",
-        join_solution_visited=True,
     )
+    rows, media, labels = run(join_solution_visited=True)
     assert rows[:, 5].tolist() == [1.0, 1.0]
+    solution = loaded["label"].long()
+    assert torch.equal(rows[:, 7:].long(), torch.cat([solution, solution], dim=-1))
+    assert (media.dtype, labels.dtype) == (torch.int64, torch.int64)
+    assert torch.equal(media, loaded["media"].long())
+    assert torch.equal(labels, solution)
+    unjoined, _, _ = run()
+    assert unjoined[:, 5].tolist() == [0.0, 0.0]
+
+
+def test_search_pass_moves_each_batch_to_its_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "priml.baselines.sudoku.hps_eval.run_search",
+        _require_meta_batch,
+    )
+    with pytest.raises(_SearchReachedError):
+        search_pass(
+            model=cast("latent_recursion.LatentRecursion", object()),
+            dataset=_search_dataset(tmp_path),
+            view=NINE_VIEWS[0],
+            search=HpsSearch.Config(),
+            device=torch.device("meta"),
+            deadline_seconds=float("inf"),
+            label="probe",
+        )
+
+
+def _require_meta_batch(
+    model: object,
+    batch: Mapping[str, object],
+    search: object,
+) -> SearchResult:
+    del model, search
+    assert cast("Tensor", batch["media"]).device.type == "meta"
+    assert cast("Tensor", batch["label"]).device.type == "meta"
+    raise _SearchReachedError
+
+
+class _SearchReachedError(Exception):
+    """Raised by a stub search, so a test stops once the batch reaches it."""
 
 
 _RECORDERS: Final[dict[str, Callable[[Harness], dict[str, Tensor]]]] = {

@@ -41,17 +41,19 @@ from priml.model.ae.checkpoint import (
 )
 from priml.model.ae.distribution import PointMass
 from priml.model.ae.latent_norm import ChannelLatentStats, LatentNormalizer
+from priml.model.attention.attention import Attention
+from priml.model.attention.rope import rotate_activation_dtype
 from priml.model.conv import Conv2d
+from priml.model.custom_types import chain, stream
 from priml.model.linear import Linear
 from priml.model.norm import LayerNorm, RMSNorm
 from priml.model.swiglu import SwiGLU
+from priml.model.transformer.block import TransformerBlock
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
     from pathlib import Path
-
-    from priml.model.custom_types import TensorModule
 
 
 _LATENT_STATS_ROOT: Final = (
@@ -177,19 +179,23 @@ class Encoder(nn.Module):
         self.cls_token = nn.Parameter(torch.zeros(1, 1, width))
         self.mask_token = nn.Parameter(torch.zeros(1, width))
         self.rope = _Rotary(width, num_heads=config.heads)
-        self.blocks = nn.ModuleList(
-            _Block(
-                width,
-                num_heads=config.heads,
-                expansion=config.expansion,
-                norm=lambda: RMSNorm.Config(
-                    width,
-                    eps=1e-5,
-                    elementwise_affine=True,
-                ).make(),
-            )
-            for _ in range(config.num_layers)
+        block = TransformerBlock.Config(width)
+        block.norm1 = RMSNorm.Config(eps=1e-5, elementwise_affine=True)
+        block.attn = Attention.Config(
+            num_heads=config.heads,
+            proj_qkv=Linear.Config(bias=True),
+            proj_out=Linear.Config(bias=True),
+            rotate=_rotate,
         )
+        block.norm2 = RMSNorm.Config(eps=1e-5, elementwise_affine=True)
+        block.ffn = SwiGLU.Config(
+            channels_hidden=ceil_multiple(
+                int(int(width * config.expansion) * 2 / 3),
+                multiple=8,
+            ),
+            bias=True,
+        )
+        self.blocks = nn.ModuleList(block.make() for _ in range(config.num_layers))
         self.norm = RMSNorm.Config(width, eps=1e-5, elementwise_affine=True).make()
         self.bottleneck = Linear.Config(width, config.channels_out).make()
         if config.checkpoint is not None:
@@ -205,9 +211,8 @@ class Encoder(nn.Module):
         # ``0 * mask_token`` keeps an inf or NaN mask token visible.
         cls_token = self.cls_token + 0 * self.mask_token
         tokens = torch.cat([cls_token.expand(batch, -1, -1), tokens], dim=1)
-        rope = self.rope(height=height, width=grid_width)
-        for block in self.blocks:
-            tokens = block(tokens, rope=rope)
+        rope = self.rope(height=height, width=grid_width, prefix=1)
+        tokens = stream(chain(self.blocks, tokens, cos_sin=rope))
         patches = self.norm(tokens)[:, 1:]
         latent = self.bottleneck(patches.reshape(-1, width))
         latent = latent.reshape(batch, height * grid_width, -1)
@@ -259,19 +264,23 @@ class Decoder(nn.Module):
             bias=True,
         ).make()
         self.rope = _Rotary(width, num_heads=config.heads)
-        self.blocks = nn.ModuleList(
-            _Block(
-                width,
-                num_heads=config.heads,
-                expansion=config.expansion,
-                norm=lambda: LayerNorm.Config(
-                    width,
-                    eps=1e-6,
-                    elementwise_affine=True,
-                ).make(),
-            )
-            for _ in range(config.num_layers)
+        block = TransformerBlock.Config(width)
+        block.norm1 = LayerNorm.Config(eps=1e-6, elementwise_affine=True)
+        block.attn = Attention.Config(
+            num_heads=config.heads,
+            proj_qkv=Linear.Config(bias=True),
+            proj_out=Linear.Config(bias=True),
+            rotate=_rotate,
         )
+        block.norm2 = LayerNorm.Config(eps=1e-6, elementwise_affine=True)
+        block.ffn = SwiGLU.Config(
+            channels_hidden=ceil_multiple(
+                int(int(width * config.expansion) * 2 / 3),
+                multiple=8,
+            ),
+            bias=True,
+        )
+        self.blocks = nn.ModuleList(block.make() for _ in range(config.num_layers))
         self.norm = LayerNorm.Config(width, eps=1e-6, elementwise_affine=True).make()
         self.proj_out = Conv2d.Config(
             width,
@@ -294,9 +303,7 @@ class Decoder(nn.Module):
         batch, _, height, width = z.shape
         tokens = self.proj_in(z).flatten(2).transpose(1, 2)
         rope = self.rope(height=height, width=width)
-        for block in self.blocks:
-            tokens = block(tokens, rope=rope)
-        tokens = self.norm(tokens)
+        tokens = self.norm(stream(chain(self.blocks, tokens, cos_sin=rope)))
         grid = tokens.transpose(1, 2).reshape(batch, -1, height, width)
         return self.pixel_shuffle(self.proj_out(grid))
 
@@ -330,7 +337,8 @@ class VTP(nn.Module):
         """Autocast dtype for the encoder; ``None`` encodes in the weights' dtype.
 
         Set, ``encode`` returns latents in this dtype, and ``decode`` casts
-        them back to the weights' dtype.
+        them back to the weights' dtype. Not float16: the rotation runs in
+        bfloat16, and autocast refuses to join the two.
         """
 
         latent_norm: Makeable[LatentNormalizer] = field(
@@ -615,20 +623,18 @@ def remap_hf_state_dict(state: Mapping[str, Tensor], *, half: str) -> dict[str, 
             (".mlp.w1.weight", ".mlp.w1.bias", ".mlp.w2.weight", ".mlp.w2.bias"),
         ):
             continue
-        if ".mlp.w3." in name:
-            name = name.replace(".mlp.w3.", ".mlp.down_proj.")
-        elif name == "rope.periods" or name.startswith(_KNOWN):
-            pass
-        else:
+        if name != "rope.periods" and not name.startswith(_KNOWN):
             unknown.append(key)
             continue
+        for published, ours in _BLOCK_RENAMES:
+            name = name.replace(published, ours)
         remapped[name] = tensor
     for key in state:
         if key.startswith(prefix) and ".mlp.w1." in key:
             base = key.removeprefix(prefix).rsplit(".mlp.w1.", 1)[0]
             kind = key.rsplit(".", 1)[1]
             # The published gate ``w1`` and value ``w2``, fused into one projection.
-            remapped[f"{base}.mlp.up_proj.{kind}"] = torch.cat(
+            remapped[f"{base}.ffn.up_proj.{kind}"] = torch.cat(
                 [state[key], state[key.replace(".mlp.w1.", ".mlp.w2.")]],
             )
     if unknown:
@@ -640,6 +646,12 @@ _RENAMES: Final = (
     ("rope_embed.periods", "rope.periods"),
     ("patch_embed.proj.", "patch_embed."),
     ("feature_bottleneck.", "bottleneck."),
+)
+
+_BLOCK_RENAMES: Final = (
+    (".attn.qkv.", ".attn.proj_qkv."),
+    (".attn.proj.", ".attn.proj_out."),
+    (".mlp.w3.", ".ffn.down_proj."),
 )
 
 _KNOWN: Final = (
@@ -714,14 +726,10 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
 
 
 class _Rotary(nn.Module):
-    """Axial 2D rotary angles over coordinates normalized per side to ``[-1, 1]``.
+    """Axial 2D rotary factors over coordinates normalized per side to ``[-1, 1]``."""
 
-    Computed in bfloat16, which rounds the rotated queries and keys to
-    bfloat16 whatever the activation dtype.
-    """
-
-    # Not priml's ``RoPE``: it rotates in the activation dtype, which differs from
-    # the published weights' bfloat16 rotation in a sixth of the rotated values.
+    # Not priml's ``RoPE``: it computes angles in float32, and the published weights
+    # carry these periods and were trained on angles computed in bfloat16.
 
     def __init__(self, width: int, *, num_heads: int, base: float = 100.0) -> None:
         super().__init__()
@@ -739,79 +747,33 @@ class _Rotary(nn.Module):
         )
 
     @override
-    def forward(self, *, height: int, width: int) -> tuple[Tensor, Tensor]:
-        """Return ``(sin, cos)``, each ``[height * width, channels_head]`` bfloat16."""
+    def forward(
+        self,
+        *,
+        height: int,
+        width: int,
+        prefix: int = 0,
+    ) -> tuple[Tensor, Tensor]:
+        """Return bfloat16 ``(cos, sin)``, each ``[prefix + H * W, 1, channels_head / 2]``.
+
+        The ``prefix`` tokens ahead of the grid are not rotated.
+        """
         device, dtype = self.periods.device, torch.bfloat16
         coords_h = torch.arange(0.5, height, device=device, dtype=dtype) / height
         coords_w = torch.arange(0.5, width, device=device, dtype=dtype) / width
         coords = torch.stack(torch.meshgrid(coords_h, coords_w, indexing="ij"), dim=-1)
         coords = 2.0 * coords.flatten(0, 1) - 1.0
         angles = 2 * math.pi * coords[:, :, None] / self.periods[None, None, :]
-        angles = angles.flatten(1, 2).tile(2)
-        return torch.sin(angles), torch.cos(angles)
+        angles = functional.pad(angles.flatten(1), (0, 0, prefix, 0))[:, None]
+        return torch.cos(angles), torch.sin(angles)
 
 
-def _rotate_after_prefix(x: Tensor, *, rope: tuple[Tensor, Tensor]) -> Tensor:
-    """Rotate the trailing ``sin.shape[-2]`` tokens of ``x`` in the table's dtype."""
-    sin, cos = rope
-    rotating = x.to(sin.dtype)
-    prefix = x.shape[-2] - sin.shape[-2]
-    head, tail = rotating[..., :prefix, :], rotating[..., prefix:, :]
-    first, second = tail.chunk(2, dim=-1)
-    rotated = tail * cos + torch.cat([-second, first], dim=-1) * sin
-    return torch.cat((head, rotated), dim=-2).to(x.dtype)
-
-
-class _Attention(nn.Module):
-    """Multi-head attention rotating every token after the leading prefix."""
-
-    def __init__(self, width: int, *, num_heads: int) -> None:
-        super().__init__()
-        self.num_heads = num_heads
-        self.qkv = Linear.Config(width, 3 * width, bias=True).make()
-        self.proj = Linear.Config(width, width, bias=True).make()
-
-    @override
-    def forward(self, x: Tensor, rope: tuple[Tensor, Tensor]) -> Tensor:
-        batch, tokens, width = x.shape
-        qkv = self.qkv(x).reshape(
-            batch,
-            tokens,
-            3,
-            self.num_heads,
-            width // self.num_heads,
-        )
-        q, k, v = (t.transpose(1, 2) for t in torch.unbind(qkv, 2))
-        q, k = (_rotate_after_prefix(t, rope=rope) for t in (q, k))
-        attended = functional.scaled_dot_product_attention(q, k, v)
-        return self.proj(attended.transpose(1, 2).reshape(batch, tokens, width))
-
-
-class _Block(nn.Module):
-    """Pre-norm rotary attention then SwiGLU, each added to the residual stream."""
-
-    def __init__(
-        self,
-        width: int,
-        *,
-        num_heads: int,
-        expansion: float,
-        norm: Callable[[], TensorModule],
-    ) -> None:
-        super().__init__()
-        self.norm1 = norm()
-        self.attn = _Attention(width, num_heads=num_heads)
-        self.norm2 = norm()
-        self.mlp = SwiGLU.Config(
-            width,
-            channels_hidden=ceil_multiple(
-                int(int(width * expansion) * 2 / 3),
-                multiple=8,
-            ),
-            bias=True,
-        ).make()
-
-    @override
-    def forward(self, x: Tensor, rope: tuple[Tensor, Tensor]) -> Tensor:
-        x = x + self.attn(self.norm1(x), rope=rope)
-        return x + self.mlp(self.norm2(x))
+def _rotate(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
+    """Rotate in the factors' bfloat16, as the published weights were trained."""
+    rotated_q, rotated_k = rotate_activation_dtype(
+        q.to(cos.dtype),
+        k.to(cos.dtype),
+        cos,
+        sin,
+    )
+    return rotated_q.to(q.dtype), rotated_k.to(k.dtype)

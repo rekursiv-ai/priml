@@ -16,11 +16,13 @@ from priml.baselines.craftax.ghosts.layout import (
     KEEP_COUNT_COLUMNS,
     MAP_COLUMNS,
     MOVED,
+    SLEEP_COUNT_COLUMNS,
     Events,
     Sleeps,
     World,
     decode_path,
     decode_samples,
+    displayed,
     displayed_sleep,
     encode_events,
     encode_keeps,
@@ -39,6 +41,7 @@ from priml.baselines.craftax.ghosts.layout import (
     read_world,
     world_bytes,
 )
+from priml.baselines.craftax.lib.arrays import int_rows
 
 
 def _world() -> World:
@@ -124,14 +127,79 @@ def test_a_window_keeps_each_run_and_its_empty_ones() -> None:
 
 
 def test_sleeps_read_back_per_episode_with_their_samples_and_changes() -> None:
-    # Episode 0 sleeps twice: 9 ticks (2 samples) and 3 (none); episode 1 never;
-    # episode 2 once for 6 ticks (1 sample, one changed tile).
+    episodes = _slept()
+    back = read_sleep(encode_sleep(episodes), stride=4)
+    for got, want in zip(back, episodes, strict=True):
+        np.testing.assert_array_equal(got.sleeps, want.sleeps)
+        np.testing.assert_array_equal(got.samples, want.samples)
+        assert got.creatures == want.creatures
+        np.testing.assert_array_equal(got.changes, want.changes)
+
+
+def test_a_sleep_file_whose_tables_do_not_add_up_is_refused() -> None:
+    data = encode_sleep(_slept())
+    counts, miscounted = (
+        encode_table(np.array([[3], [0], [1], [last]]), columns=SLEEP_COUNT_COLUMNS)
+        for last in (1, 2)
+    )
+    for wrong, stride in (
+        (data, 2),
+        (data + bytes(4), 4),
+        (miscounted + data.removeprefix(counts), 4),
+    ):
+        with pytest.raises(ValueError, match="do not add up"):
+            read_sleep(wrong, stride=stride)
+
+
+@pytest.mark.parametrize(
+    ("ticks", "samples", "creatures"),
+    [
+        (5, [3, 1], bytes(1)),
+        (5, [1, 2], bytes(2)),
+        (9, [1, 0, 2], bytes(2)),
+        (9, [0, 0, 2], bytes(2)),
+        (4, [0], bytes(1)),
+    ],
+    ids=["past-the-end", "not-from-0", "falling", "empty-run", "no-sample"],
+)
+def test_a_sleep_file_whose_samples_do_not_split_its_runs_is_refused(
+    ticks: int,
+    samples: list[int],
+    creatures: bytes,
+) -> None:
+    episode = Sleeps(
+        sleeps=np.array([[7, ticks]]),
+        samples=np.array(samples),
+        creatures=creatures,
+        changes=np.zeros((0, 6), np.int64),
+    )
+    with pytest.raises(ValueError, match="do not add up"):
+        read_sleep(encode_sleep([episode]), stride=4)
+
+
+def test_a_sleep_of_no_ticks_is_refused_though_the_file_totals_agree() -> None:
+    none = np.zeros((0, 6), np.int64)
     episodes = [
         Sleeps(
-            sleeps=np.array([[5, 9], [20, 3]]),
-            samples=np.array([0, 4, 5]),
-            creatures=bytes([1, 0x10, 3, 4, 0]),
-            changes=np.zeros((0, 6), np.int64),
+            sleeps=np.array([[0, ticks]]),
+            samples=np.arange(samples + 1),
+            creatures=bytes(samples),
+            changes=none,
+        )
+        for ticks, samples in ((0, 0), (13, 2))
+    ]
+    with pytest.raises(ValueError, match="do not add up"):
+        read_sleep(encode_sleep(episodes), stride=4)
+
+
+def _slept() -> list[Sleeps]:
+    """Return four episodes' sleeps, sampled every 4th tick; the second never sleeps."""
+    return [
+        Sleeps(
+            sleeps=np.array([[5, 12], [20, 3], [30, 8]]),
+            samples=np.array([0, 5, 6, 7]),
+            creatures=bytes([1, 0x10, 3, 4, 0, 0, 0]),
+            changes=np.array([[1, 0, 2, 3, 4, 5], [2, 3, 6, 7, 8, 9]]),
         ),
         Sleeps(
             sleeps=np.zeros((0, 2), np.int64),
@@ -145,21 +213,36 @@ def test_sleeps_read_back_per_episode_with_their_samples_and_changes() -> None:
             creatures=bytes([0]),
             changes=np.array([[0, 0, 4, 5, 6, 0]]),
         ),
+        Sleeps(
+            sleeps=np.array([[9, 9]]),
+            samples=np.array([0, 5, 6]),
+            creatures=bytes([1, 0x21, 6, 7, 2, 0]),
+            changes=np.array([[0, 1, 7, 8, 9, 1]]),
+        ),
     ]
-    back = read_sleep(encode_sleep(episodes), stride=4)
-    for got, want in zip(back, episodes, strict=True):
-        np.testing.assert_array_equal(got.sleeps, want.sleeps)
-        np.testing.assert_array_equal(got.samples, want.samples)
-        assert got.creatures == want.creatures
-        np.testing.assert_array_equal(got.changes, want.changes)
-    with pytest.raises(ValueError, match="do not add up"):
-        read_sleep(encode_sleep(episodes), stride=2)
 
 
 def test_the_sleep_view_shows_each_sleeps_samples_after_its_decision() -> None:
-    runs, sleeps = np.array([[0, 3], [5, 7]]), np.array([[1, 9], [6, 4]])
+    # The sleep of 4 ticks ends at the tick its first sample would show: it has none.
+    runs, sleeps = np.array([[0, 3], [5, 7]]), np.array([[1, 9], [5, 4], [6, 8]])
     steps = displayed_sleep(runs, sleeps, stride=4)
-    assert steps.tolist() == [[0, 0], [1, 0], [1, 1], [1, 2], [2, 0], [5, 0], [6, 0]]
+    assert steps.tolist() == [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [1, 2],
+        [2, 0],
+        [5, 0],
+        [6, 0],
+        [6, 1],
+    ]
+
+
+def test_no_kept_runs_show_no_decision() -> None:
+    none = np.zeros((0, 2), np.int64)
+    shown = displayed(none)
+    assert (shown.shape, shown.dtype) == ((0,), np.int64)
+    assert displayed_sleep(none, none, stride=4).shape == (0, 2)
 
 
 def test_samples_decode_class_species_tile_and_facing() -> None:
@@ -175,11 +258,44 @@ def test_the_world_file_reads_back_and_refuses_another_length() -> None:
             cast("np.ndarray", getattr(back, name)),
             cast("np.ndarray", getattr(world, name)),
         )
+    assert back.down_ladders.dtype == back.up_ladders.dtype == np.int64
     with pytest.raises(ValueError, match="bytes"):
         read_world(world_bytes(world)[1:])
 
 
-def test_the_path_follows_moves_turns_ladders_and_escapes() -> None:
+def test_the_path_follows_moves_turns_and_ladders() -> None:
+    world = _world()
+    players = bytes(
+        [
+            Action.LEFT | MOVED,
+            Action.UP,
+            Action.DESCEND,
+            Action.DESCEND | FLOOR_CHANGE,
+            Action.DOWN | MOVED,
+            Action.DESCEND | FLOOR_CHANGE,
+            Action.RIGHT | MOVED,
+            Action.ASCEND | FLOOR_CHANGE,
+            Action.ASCEND | FLOOR_CHANGE,
+        ],
+    )
+    none = np.zeros((0, 5), np.int64)
+    path = decode_path(players, escapes=none, world=world, start=(0, 24, 24, 3))
+    up, down = int_rows(world.up_ladders), int_rows(world.down_ladders)
+    assert path.tolist() == [
+        [0, 24, 24, 3],
+        [0, 24, 23, 1],
+        [0, 24, 23, 3],
+        [0, 24, 23, 3],
+        [1, *up[1], 3],
+        [1, up[1][0] + 1, up[1][1], 4],
+        [2, *up[2], 4],
+        [2, up[2][0], up[2][1] + 1, 2],
+        [1, *down[1], 2],
+        [0, *down[0], 2],
+    ]
+
+
+def test_the_path_follows_moves_turns_ladders_and_a_last_escape() -> None:
     world = _world()
     players = bytes(
         [
@@ -194,7 +310,7 @@ def test_the_path_follows_moves_turns_ladders_and_escapes() -> None:
     )
     escapes = np.array([[6, 2, 10, 11, 2]])
     path = decode_path(players, escapes=escapes, world=world, start=(0, 24, 24, 3))
-    up, down = world.up_ladders, world.down_ladders
+    up, down = int_rows(world.up_ladders), int_rows(world.down_ladders)
     assert path.tolist() == [
         [0, 24, 24, 3],
         [0, 24, 23, 1],
@@ -206,6 +322,21 @@ def test_the_path_follows_moves_turns_ladders_and_escapes() -> None:
         [2, 10, 11, 2],
     ]
     assert interaction_targets(players, path=path) == [(2, 0, 23, 23)]
+
+
+def test_an_escape_puts_the_player_where_its_row_says_and_interactions_follow() -> None:
+    players = bytes([Action.NOOP, Action.UP | MOVED, Action.DO, Action.NOOP, Action.DO])
+    escapes = np.array([[0, 1, 10, 11, 2], [3, 0, 5, 6, 1]])
+    path = decode_path(players, escapes=escapes, world=_world(), start=(0, 24, 24, 3))
+    assert path.tolist() == [
+        [0, 24, 24, 3],
+        [1, 10, 11, 2],
+        [1, 9, 11, 3],
+        [1, 9, 11, 3],
+        [0, 5, 6, 1],
+        [0, 5, 6, 1],
+    ]
+    assert interaction_targets(players, path=path) == [(2, 1, 8, 11), (4, 0, 5, 5)]
 
 
 def test_maps_before_a_decision_apply_only_earlier_events() -> None:

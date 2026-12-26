@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
 
 from torch import Tensor
 
@@ -15,10 +15,6 @@ from priml.testing.cuda_graphs import (
     FakeStream,
     cpu_cuda_graphs,
 )
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 class _Step:
@@ -90,6 +86,23 @@ def test_a_replay_draws_as_the_eager_step_does(monkeypatch: pytest.MonkeyPatch) 
         assert torch.equal(noise, torch.empty(4).uniform_(generator=eager))
 
 
+def test_an_op_whose_meta_run_takes_no_generator_still_draws_from_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generator = torch.Generator().manual_seed(5)
+    cpu_cuda_graphs(monkeypatch)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = torch.ops.aten.exponential.default(torch.empty(4), generator=generator)
+    assert isinstance(graph, FakeGraph)
+    assert isinstance(out, Tensor)
+
+    graph.replay()
+
+    eager = torch.Generator().manual_seed(5)
+    assert torch.equal(out, torch.empty(4).exponential_(generator=eager))
+
+
 def test_each_call_sizes_its_results_by_its_own_arguments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -100,7 +113,9 @@ def test_each_call_sizes_its_results_by_its_own_arguments(
     with torch.cuda.graph(torch.cuda.CUDAGraph()):
         added = (x + 1, y + 1)
         moved = (x.to(torch.float64), x.to(torch.float16))
+        joined = (torch.cat((x, x)), torch.cat((y, y)))
     assert [t.shape for t in added] == [(3,), (2, 3)]
+    assert [t.shape for t in joined] == [(6,), (4, 3)]
     assert [t.dtype for t in moved] == [torch.float64, torch.float16]
 
 
@@ -187,15 +202,51 @@ def test_ops_returning_several_results_or_their_arguments_replay_into_them(
     assert counts[0].tolist() == [1.0, 1.0]
 
 
-def test_a_capture_leaves_the_generator_where_it_was(
+def test_a_capture_leaves_every_generator_where_it_was(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     generator = torch.Generator().manual_seed(7)
     before = generator.get_state()
+    default_before = torch.get_rng_state()
+    weights = torch.ones(2, 3)
     cpu_cuda_graphs(monkeypatch)
     with torch.cuda.graph(torch.cuda.CUDAGraph()):
         torch.rand(3, generator=generator)
+        torch.multinomial(weights, 2, generator=generator)
+        torch.bernoulli(weights, generator=generator)
     assert torch.equal(generator.get_state(), before)
+    assert torch.equal(torch.get_rng_state(), default_before)
+
+
+@pytest.mark.parametrize(
+    "compute",
+    list[Callable[[Tensor], Tensor]](
+        [
+            lambda x: x @ x.mT,
+            # ``x @ x.mT`` is square.
+            lambda x: torch.mm(x, x.mT, out=torch.empty(2, 2, dtype=x.dtype)),
+            lambda x: x.to("cpu", torch.float32),
+            lambda x: x[:, torch.tensor([2, 0])],
+        ],
+    ),
+    ids=["matmul", "out", "named device", "integer index"],
+)
+def test_a_replay_computes_what_the_eager_op_does(
+    compute: Callable[[Tensor], Tensor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    x = torch.arange(6.0, dtype=torch.float64).view(2, 3)
+    expected = compute(x)
+    cpu_cuda_graphs(monkeypatch)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = compute(x)
+    assert isinstance(graph, FakeGraph)
+
+    graph.replay()
+
+    assert out.dtype == expected.dtype
+    assert torch.equal(out, expected)
 
 
 # Defined ahead of the test: ``parametrize`` reads them as the module loads.
@@ -205,6 +256,11 @@ def _item(x: Tensor) -> object:
 
 def _nonzero(x: Tensor) -> object:
     return x.nonzero()
+
+
+def _nonzero_into(x: Tensor) -> object:
+    # ``torch.nonzero`` gives one column for each axis of ``x``, which has one.
+    return torch.nonzero(x, out=torch.empty(3, 1, dtype=torch.int64))
 
 
 def _mask(x: Tensor) -> object:
@@ -224,18 +280,30 @@ def _to_list(x: Tensor) -> object:
 
 
 @pytest.mark.parametrize(
-    "unsafe",
-    [_item, _nonzero, _mask, _branch, _to_numpy, _to_list],
-    ids=["item", "nonzero", "mask", "branch", "numpy", "tolist"],
+    ("unsafe", "operation"),
+    [
+        (_item, "aten::_local_scalar_dense"),
+        (_nonzero, "aten::nonzero"),
+        (_nonzero_into, "aten::nonzero.out"),
+        (_mask, "aten::index.Tensor"),
+        (_branch, "aten::_local_scalar_dense"),
+        (_to_numpy, "Tensor.numpy"),
+        (_to_list, "Tensor.tolist"),
+    ],
+    ids=["item", "nonzero", "nonzero out", "mask", "branch", "numpy", "tolist"],
 )
 def test_a_host_read_or_data_dependent_shape_breaks_the_capture(
     monkeypatch: pytest.MonkeyPatch,
     unsafe: Callable[[Tensor], object],
+    operation: str,
 ) -> None:
     x = torch.arange(3.0)
     cpu_cuda_graphs(monkeypatch)
     with (
-        pytest.raises(CaptureError, match="not permitted while a stream captures"),
+        pytest.raises(
+            CaptureError,
+            match=f"{operation} is not permitted while a stream captures",
+        ),
         torch.cuda.graph(torch.cuda.CUDAGraph()),
     ):
         unsafe(x)
@@ -260,6 +328,7 @@ def test_the_stand_ins_put_cuda_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> N
     assert cuda.graphs == [graph]
     assert isinstance(graph, FakeGraph)
     assert graph.keep_graph
+    assert not cuda.new_graph().keep_graph
     assert graph.pool() == (0, id(graph))
     assert torch.cuda.graph_pool_handle() == (0, 0)
     assert torch.cuda.default_generators[0] is torch.default_generator

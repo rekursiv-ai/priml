@@ -20,7 +20,9 @@ NoisyUpdateBlock.Config(
             proj_out=None,
             init_weight=priml.model.init.kaiming_uniform,
             depth_index=(),
-            attn_kernel=SdpaNaive.Config(),
+            attn_kernel=SdpaNaive.Config(
+                scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+            ),
             compiler=None
         ),
         ffn=SwiGLU.Config(
@@ -49,7 +51,8 @@ NoisyUpdateBlock.Config(
             eps=1e-06,
             elementwise_affine=False,
             device=None,
-            dtype=None
+            dtype=None,
+            dtype_autocast=None
         ),
         norm2=RMSNorm.Config(
             channels_in=16,
@@ -57,7 +60,8 @@ NoisyUpdateBlock.Config(
             eps=1e-06,
             elementwise_affine=False,
             device=None,
-            dtype=None
+            dtype=None,
+            dtype_autocast=None
         ),
         prenorm=True,
         checkpoint=False,

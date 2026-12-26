@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from dataclasses import field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
 from unittest import mock
 
@@ -27,6 +28,7 @@ from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import Shard, distribute_tensor
+from treekle import json_dumps, json_loads
 
 import pytest
 import torch
@@ -386,7 +388,7 @@ def test_sync_storer_rejects_directory_to_file_transition(
     path = temp_checkpoint_dir / "step_00000001.pt"
     path.mkdir()
 
-    with pytest.raises(IsADirectoryError):
+    with pytest.raises(IsADirectoryError, match=path.name):
         SyncLocalStateDictStorer().write(path, {"value": torch.tensor([1])})
 
 
@@ -439,6 +441,16 @@ def test_save_prunes_to_keep_last_n(temp_checkpoint_dir: Path) -> None:
     assert ckpt.available_steps() == [300, 400]
 
 
+def test_keep_every_step_prunes_nothing(temp_checkpoint_dir: Path) -> None:
+    config = Checkpointer.Config(working_dir=temp_checkpoint_dir, save_every=1)
+    config.keep_last_n = 1
+    config.keep_every = 1
+    ckpt = config.make()
+    for step in (1, 2, 3):
+        _save(ckpt, step, {"step": step})
+    assert ckpt.available_steps() == [1, 2, 3]
+
+
 def test_keep_every_exempts_archival_checkpoints(temp_checkpoint_dir: Path) -> None:
     ckpt = Checkpointer(
         Checkpointer.Config(
@@ -468,7 +480,7 @@ def test_keep_every_zero_keeps_prior_behavior(temp_checkpoint_dir: Path) -> None
 
 
 def test_rejects_keep_every_off_cadence(temp_checkpoint_dir: Path) -> None:
-    for keep_every in (-1, 150):
+    for keep_every in (-1, 1, 150):
         with pytest.raises(ValueError, match="keep_every"):
             Checkpointer(
                 Checkpointer.Config(
@@ -550,24 +562,24 @@ def test_sync_storer_distributed_read_fills_and_returns_template(
     assert calls == [(into, str(path))]
 
 
-def test_load_uses_weights_only(
+def test_load_uses_weights_only_and_stages_on_the_cpu(
     temp_checkpoint_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Load must use ``weights_only=True`` (no arbitrary code exec)."""
+    """No arbitrary code runs, and rank 0's devices are not every rank's."""
     ckpt = Checkpointer(Checkpointer.Config(working_dir=temp_checkpoint_dir))
     _save(ckpt, 0, {"step": torch.tensor([1, 2, 3])})
 
-    seen: list[str] = []
+    seen: list[dict[str, object]] = []
     orig = cast(Callable[..., object], torch.load)
 
     def spy(path: object, **kwargs: object) -> object:
-        seen.append(f"weights_only={kwargs.get('weights_only')}")
+        seen.append(kwargs)
         return orig(path, **kwargs)
 
     monkeypatch.setattr(torch, "load", spy)
     ckpt.load(_DictTarget({}), max_steps=1e9, guard=False)
-    assert seen == ["weights_only=True"]
+    assert seen == [{"weights_only": True, "map_location": torch.device("cpu")}]
 
 
 def test_rejects_nonpositive_save_every(temp_checkpoint_dir: Path) -> None:
@@ -967,8 +979,12 @@ def test_failed_best_save_preserves_durable_best(tmp_path: Path) -> None:
     assert checkpointer.best_value == 0.5
 
 
-@pytest.mark.parametrize("filename", ["step_{step:8d}.pt", "step_{step:8}.pt"])
-def test_space_padded_filename_roundtrips(tmp_path: Path, filename: str) -> None:
+@pytest.mark.parametrize(
+    "filename",
+    ["step_{step:8d}.pt", "step_{step:8}.pt", "{{a}}_{{b}}_{step}_{{c}}_{{d}}.pt"],
+    ids=["spaces", "spaces-untyped", "literal-braces"],
+)
+def test_unusual_filenames_roundtrip(tmp_path: Path, filename: str) -> None:
     config = Checkpointer.Config()
     config.working_dir = tmp_path
     config.filename = filename
@@ -1152,6 +1168,23 @@ def test_a_recorded_best_for_another_metric_is_ignored(
     assert resumed.on_eval(t, 60, {"loss": 5.0})
 
 
+@pytest.mark.parametrize("absent", ["metric", "mode"])
+def test_a_best_record_that_does_not_say_what_it_compared_is_ignored(
+    temp_checkpoint_dir: Path,
+    absent: str,
+) -> None:
+    first = _best_checkpointer(temp_checkpoint_dir)
+    assert first.on_eval(_DictTarget({}), 50, {"accuracy": 0.9})
+    path = temp_checkpoint_dir / "best.json"
+    record = json_loads(path.read_text(), dict[str, object])
+    del record[absent]
+    path.write_text(json_dumps(record))
+
+    resumed = _best_checkpointer(temp_checkpoint_dir)
+    assert resumed.load(_DictTarget({}), max_steps=1e9, guard=False)
+    assert resumed.best_step is None
+
+
 def test_on_eval_follows_the_rank_agreed_verdict(
     temp_checkpoint_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1188,9 +1221,11 @@ def test_on_eval_follows_the_rank_agreed_verdict(
 # -- completeness: resume + collisions skip crashed partials ---------------
 
 
-def _incomplete_shard(checkpoint_dir: Path, step: int) -> None:
+def _incomplete_shard(checkpoint_dir: Path, step: int) -> Path:
     """Create a shard directory without its ``.metadata`` completeness marker."""
-    (checkpoint_dir / f"step_{step}.pt").mkdir(parents=True, exist_ok=True)
+    shard = checkpoint_dir / f"step_{step:08d}.pt"
+    shard.mkdir(parents=True)
+    return shard
 
 
 def test_prune_ignores_incomplete_checkpoints(temp_checkpoint_dir: Path) -> None:
@@ -1209,13 +1244,14 @@ def test_prune_ignores_incomplete_checkpoints(temp_checkpoint_dir: Path) -> None
         ),
     )
     _save(ckpt, 10, {"step": 10})
-    _incomplete_shard(temp_checkpoint_dir, 20)  # `partial`; must not be counted.
+    partial = _incomplete_shard(temp_checkpoint_dir, 20)
     _save(ckpt, 30, {"step": 30})
 
     # Saving 30 prunes complete checkpoints to the newest 2 -> {10, 30} both kept
     # (the partial 20 is neither counted nor deleted).
     assert ckpt.available_steps() == [10, 30]
-    assert (temp_checkpoint_dir / "step_20.pt").exists()  # `partial` left intact.
+    (partial / ".metadata").touch()
+    assert ckpt.available_steps() == [10, 20, 30]
 
 
 def test_load_falls_back_past_incomplete_latest(temp_checkpoint_dir: Path) -> None:
@@ -1225,10 +1261,12 @@ def test_load_falls_back_past_incomplete_latest(temp_checkpoint_dir: Path) -> No
     )
     _save(ckpt, 10, {"step": 10})
     _save(ckpt, 20, {"step": 20})
-    _incomplete_shard(temp_checkpoint_dir, 30)  # Crashed, no .metadata.
+    crashed = _incomplete_shard(temp_checkpoint_dir, 30)
 
-    assert ckpt.available_steps() == [10, 20]  # 30 is incomplete.
+    assert ckpt.available_steps() == [10, 20]
     assert _load(temp_checkpoint_dir, save_every=10)["step"] == 20
+    (crashed / ".metadata").touch()
+    assert ckpt.available_steps() == [10, 20, 30]
 
 
 def test_load_guard_detects_checkpoint_at_max_steps(temp_checkpoint_dir: Path) -> None:
@@ -1299,9 +1337,12 @@ def test_load_guard_ignores_incomplete(temp_checkpoint_dir: Path) -> None:
             resume=False,
         ),
     )
-    _incomplete_shard(temp_checkpoint_dir, 20)
+    crashed = _incomplete_shard(temp_checkpoint_dir, 20)
     # No complete checkpoint collides, so the guard does not halt the run.
     assert ckpt.load(_DictTarget({}), max_steps=100, guard=True) is False
+    (crashed / ".metadata").touch()
+    with pytest.raises(RuntimeError, match="would overwrite existing"):
+        ckpt.load(_DictTarget({}), max_steps=100, guard=True)
 
 
 def test_load_guard_finite_with_inf_max_steps(temp_checkpoint_dir: Path) -> None:
@@ -1469,9 +1510,11 @@ def test_partial_shard_not_loadable(temp_checkpoint_dir: Path) -> None:
     ckpt = Checkpointer(
         Checkpointer.Config(working_dir=temp_checkpoint_dir, save_every=1),
     )
-    (temp_checkpoint_dir / "step_0.pt").mkdir(parents=True)  # No .metadata.
+    partial = _incomplete_shard(temp_checkpoint_dir, 0)
     assert ckpt.load(_DictTarget({}), max_steps=1e9, guard=False) is False
-    assert ckpt.available_steps() == []  # Incomplete -> not available.
+    assert ckpt.available_steps() == []
+    (partial / ".metadata").touch()
+    assert ckpt.available_steps() == [0]
 
 
 # -- DTensor-safe checkpointing (round-trip / resharding) ------------------
@@ -1968,6 +2011,31 @@ def test_async_pending_overwrite_is_incomplete_without_join(tmp_path: Path) -> N
     assert not storage._pending.done()
 
 
+def test_an_async_save_ends_with_its_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Torch may answer with a pair of futures; only the upload means durable."""
+    path = tmp_path / "step_1.pt"
+    upload: Future[object] = Future()
+
+    def async_save(state_dict: StateDict, *, checkpoint_id: str) -> SimpleNamespace:
+        _completed_async_save(state_dict, checkpoint_id=checkpoint_id)
+        return SimpleNamespace(upload_completion=upload)
+
+    monkeypatch.setattr(dcp, "async_save", async_save)
+    after: list[bool] = []
+    storage = AsyncLocalStateDictStorer()
+    storage.write(path, {}, after_write=lambda: after.append(True))
+
+    assert not storage.is_complete(path)
+    upload.set_result(None)
+    storage.flush()
+
+    assert storage.is_complete(path)
+    assert after == [True]
+
+
 def test_storer_defaults_to_sync() -> None:
     """The default storer is synchronous local disk -- async is opt-in."""
     storer = Checkpointer.Config(working_dir="/scratch/checkpoints").make().storage
@@ -2447,15 +2515,26 @@ def test_distributed_overwrite_removes_stale_shards(
     assert not stale.exists()
 
 
-def test_load_reclaims_only_canonical_checkpoint_temps(tmp_path: Path) -> None:
+def test_load_reclaims_only_canonical_checkpoint_temps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = Checkpointer.Config()
     config.working_dir = tmp_path
     orphan = tmp_path / "step_00000003.pt.tmp"
+    record = tmp_path / "best.json.tmp"
     unrelated = tmp_path / "other.tmp"
     orphan.write_bytes(b"partial")
+    record.write_bytes(b"partial")
     unrelated.write_bytes(b"other")
+    with monkeypatch.context() as other_rank:
+        other_rank.setattr(checkpointer, "is_rank_zero", lambda: False)
+        assert not config.make().load(_DictTarget({}), max_steps=3)
+    assert orphan.exists()
+    assert record.exists()
     assert not config.make().load(_DictTarget({}), max_steps=3)
     assert not orphan.exists()
+    assert not record.exists()
     assert unrelated.read_bytes() == b"other"
 
 
@@ -2578,8 +2657,9 @@ def test_multi_load_hands_every_part_the_horizon_and_guard() -> None:
     target = _DictTarget({})
     assert multi.load(target, max_steps=9, guard=False) is True
     assert first.calls == second.calls == [("load", target, 9, False)]
-    fresh, _, _ = _multi(_Part.Config(), _Part.Config())
+    fresh, first, _ = _multi(_Part.Config(), _Part.Config())
     assert fresh.load(target, max_steps=9) is False
+    assert first.calls == [("load", target, 9, True)]
 
 
 def test_multi_refuses_two_resuming_parts_by_default() -> None:

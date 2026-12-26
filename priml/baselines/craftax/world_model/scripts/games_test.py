@@ -6,12 +6,13 @@ tiny worlds whose clocks run out after a few decisions.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import dataclasses
 import sys
 
-from treekle import from_plain, json_loads
+from treekle import json_loads
 
 import pytest
 
@@ -20,7 +21,8 @@ from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import Episode, write_shard
 from priml.baselines.craftax.world_model.scripts import games
-from priml.baselines.craftax.world_model.viewer import policy_view
+from priml.baselines.craftax.world_model.scripts.testing import help_text
+from priml.baselines.craftax.world_model.viewer import exact, policy_view
 from priml.baselines.craftax.world_model.viewer.exact import Manifest, read_manifest
 
 
@@ -31,6 +33,8 @@ if TYPE_CHECKING:
     import numpy as np
 
     from priml.baselines.craftax.game.state import Array1, EnvState
+    from priml.baselines.craftax.world_model.replay import Replayable
+    from priml.baselines.craftax.world_model.viewer.exact import Replayed
 
 
 _LENGTHS: Final = {4: 2, 7: 1, 2: 3}
@@ -76,7 +80,7 @@ def archive(tmp_path_factory: pytest.TempPathFactory) -> Path:
     write_shard(
         val,
         index=0,
-        episodes=[_summarized(longer, 9.0), cut, branch],
+        episodes=[cut, _summarized(longer, 9.0), branch],
         provenance={},
     )
     return root
@@ -97,6 +101,18 @@ def test_rank_refuses_an_archive_with_no_complete_episode(tmp_path: Path) -> Non
         games.rank(tmp_path)
 
 
+def test_main_needs_a_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["games.py"])
+    with pytest.raises(SystemExit):
+        games.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(games.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
+
+
 def test_rank_prints_its_choice(
     archive: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -105,11 +121,9 @@ def test_rank_prints_its_choice(
     monkeypatch.setattr(sys, "argv", ["games.py", "rank", str(archive)])
     assert games.main() == 0
     printed = json_loads(capsys.readouterr().out, dict[str, object])
-    assert (
-        from_plain(printed["best"], dict[str, object])["episode"]
-        == "train/arm0/w0/shard-000000/1"
-    )
-    assert printed["complete"] == 3
+    best = {"episode": "train/arm0/w0/shard-000000/1", "score": 9.0, "decisions": 1}
+    mean = (5.0 + 9.0 + 9.0) / 3
+    assert printed == {"complete": 3, "mean_score": mean, "best": best}
 
 
 def test_save_writes_the_best_game_beside_the_archive_average(
@@ -119,7 +133,7 @@ def test_save_writes_the_best_game_beside_the_archive_average(
 ) -> None:
     output = tmp_path / "best"
     argv = ["games.py", "save", str(archive), str(output), "--title", "Best game"]
-    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "argv", [*argv, "--description", "A short one."])
     assert games.main() == 0
     manifest = read_manifest((output / "manifest.json").read_text(), Manifest)
     assert (manifest.title, manifest.actions, manifest.end_label) == (
@@ -128,23 +142,81 @@ def test_save_writes_the_best_game_beside_the_archive_average(
         "Episode end",
     )
     assert manifest.mean_score == (5.0 + 9.0 + 9.0) / 3
-    assert "train/arm0/w0/shard-000000/1" in manifest.provenance
+    assert manifest.description == "A short one."
+    episode = f"Episode train/arm0/w0/shard-000000/1 of {archive} (world seed 7)"
+    assert manifest.provenance.startswith(episode)
     assert "3 complete episodes" in manifest.provenance
 
 
+@pytest.mark.parametrize(
+    ("index", "world_seed", "limit", "flags", "end_label"),
+    [
+        (1, 2, 2, ("--end-label", "Cut here"), "Cut here"),
+        (1, 2, 2, (), "End of recording"),
+        (0, 4, 1, (), "End of recording"),
+    ],
+)
 def test_save_takes_a_named_episode_and_a_prefix(
     archive: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    index: int,
+    world_seed: int,
+    limit: int,
+    flags: tuple[str, ...],
+    end_label: str,
 ) -> None:
     output = tmp_path / "prefix"
-    episode = "val/arm0/w0/shard-000000/0"
+    episode = f"val/arm0/w0/shard-000000/{index}"
     argv = ["games.py", "save", str(archive), str(output), "--episode", episode]
-    monkeypatch.setattr(sys, "argv", [*argv, "--limit", "2"])
+    monkeypatch.setattr(sys, "argv", [*argv, "--limit", str(limit), *flags])
     assert games.main() == 0
     manifest = read_manifest((output / "manifest.json").read_text(), Manifest)
-    assert (manifest.title, manifest.actions) == (episode, 2)
-    assert manifest.end_label == "End of recording"
+    assert (manifest.title, manifest.actions) == (episode, limit)
+    assert f"(world seed {world_seed})" in manifest.provenance
+    assert manifest.end_label == end_label
+
+
+@pytest.mark.parametrize(
+    ("command", "flags", "stride"),
+    [
+        ("panel", (), 4),
+        ("panel", ("--sleep-stride", "7"), 7),
+        ("panel", ("--sleep-stride", "0"), None),
+        ("save", (), None),
+    ],
+)
+def test_only_a_panel_replays_its_sleeps_tick_by_tick(
+    archive: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    command: str,
+    flags: tuple[str, ...],
+    stride: int | None,
+) -> None:
+    replayed: list[int | None] = []
+
+    def replay_episode(
+        record: Replayable,
+        *,
+        limit: int | None,
+        sleep_stride: int | None,
+    ) -> Replayed:
+        replayed.append(sleep_stride)
+        return exact.replay_episode(record, limit=limit, sleep_stride=sleep_stride)
+
+    view = mock.Mock(wraps=policy_view.write_bundle)
+    monkeypatch.setattr(games, "replay_episode", replay_episode)
+    monkeypatch.setattr(policy_view, "write_bundle", view)
+    argv = ["games.py", command, str(archive), str(tmp_path / "out"), *flags]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert games.main() == 0
+    assert replayed == [stride]
+    viewed = [cast("dict[str, object]", call.kwargs) for call in view.call_args_list]
+    expected = [stride] if command == "panel" else []
+    assert [given["sleep_stride"] for given in viewed] == expected
 
 
 def test_panel_writes_a_named_prefix_as_a_policy_view_bundle(
@@ -153,7 +225,7 @@ def test_panel_writes_a_named_prefix_as_a_policy_view_bundle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output = tmp_path / "panel"
-    episode = "val/arm0/w0/shard-000000/0"
+    episode = "val/arm0/w0/shard-000000/1"
     argv = ["games.py", "panel", str(archive), str(output), "--episode", episode]
     monkeypatch.setattr(sys, "argv", [*argv, "--limit", "2"])
     assert games.main() == 0

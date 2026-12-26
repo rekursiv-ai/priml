@@ -92,6 +92,15 @@ def test_cosine_warmup_rate_decays_after_warmup() -> None:
     ) == pytest.approx(0.11)
 
 
+def test_cosine_warmup_rate_peaks_at_the_initial_rate_and_ends_at_zero() -> None:
+    """The peak is the initial rate itself, not one rounded by the warmup ratio."""
+    rates = [
+        cosine_warmup_lr(0.1, step=step, total_steps=10, warmup_steps=3)
+        for step in (3, 10)
+    ]
+    assert rates == [0.1, 0.0]
+
+
 def test_learning_rate_rejects_a_non_numeric_group_value() -> None:
     optimizer = torch.optim.SGD([nn.Parameter(torch.zeros(2))], lr=0.3)
     optimizer.param_groups[0]["lr"] = "invalid"

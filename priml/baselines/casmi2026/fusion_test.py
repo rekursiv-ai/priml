@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
 import math
@@ -123,6 +123,25 @@ def test_tail_limit_and_exhausted_base() -> None:
     assert merge([], [], ["B", "C"], ["b", "c"], slots=[], limit=25) == ["B", "C"]
 
 
+def test_every_ranking_entry_fills_exactly_its_limit() -> None:
+    base, keys = ["A", "B", "C"], ["ka", "kb", "kc"]
+    for limit in (1, 2, 3):
+        assert merge(base, keys, [], [], slots=[], limit=limit) == base[:limit]
+    assert promote(base, keys, ["X"], ["kx"], slots=[2], limit=1) == ["X"]
+    assert safe_extend(["A", "B"], [], identity=identity, limit=1) == ["A"]
+    assert insert_engine_second(["A", "B"], ["c"], key=identity, limit=1) == ["A"]
+    assert vote(window=1).metric(["A", "B"], [], identity=identity) == (
+        ["A"],
+        [1 / 4],
+        0,
+    )
+
+
+def test_merge_requires_one_key_per_proposal() -> None:
+    with pytest.raises(ValueError, match="zip"):
+        merge(["A"], ["ka"], ["X", "Y"], ["kx"], slots=[2], limit=25)
+
+
 @pytest.mark.parametrize("limit", [0, -1])
 def test_every_ranking_entry_rejects_nonpositive_limit(limit: int) -> None:
     with pytest.raises(ValueError, match="limit"):
@@ -191,6 +210,76 @@ def test_reranking_permutes_only_covered_same_formula_groups() -> None:
         top_n=60,
         min_covered=2,
         tie_eps=1e-9,
+    )
+
+
+def test_reranking_passes_over_lone_and_uncovered_formula_groups() -> None:
+    assert rerank_groups(
+        list("vwxyz"),
+        None,
+        [5.0, 4.0, 3.0, 2.0, 1.0],
+        ["lone", "bare", "bare", "scored", "scored"],
+        columns=[{"y": 0.0, "z": 1.0}],
+        weights=[2.0],
+        top_n=5,
+        min_covered=2,
+        tie_eps=1e-9,
+    ) == [0, 1, 2, 4, 3]
+
+
+def test_one_score_under_a_shared_older_key_covers_both_of_its_aliases() -> None:
+    assert rerank_groups(
+        ["a", "b"],
+        ["shared", "shared"],
+        [0.0, 1.0],
+        ["same", "same"],
+        columns=[{"shared": 3.0}],
+        weights=[2.0],
+        top_n=2,
+        min_covered=2,
+        tie_eps=1e-9,
+    ) == [1, 0]
+
+
+@pytest.mark.parametrize(
+    ("columns", "weights", "tie_eps", "expected"),
+    [
+        pytest.param(
+            [[1.0, 0.0], [0.0, 1.0]],
+            [1.0, 1e-12],
+            1e-9,
+            [0, 1],
+            id="two-simulators-tie",
+        ),
+        pytest.param(
+            [[1.0, 0.0], [0.0, 1.0]],
+            [1.0, 1e-12],
+            0.0,
+            [1, 0],
+            id="two-simulators-without-a-grid",
+        ),
+        pytest.param([[1.0, 0.0]], [1.0 - 1e-12], 1e-9, [1, 0], id="one-simulator"),
+    ],
+)
+def test_near_ties_keep_their_order_only_between_multiple_simulators(
+    columns: list[ScoreColumn],
+    weights: list[float],
+    tie_eps: float,
+    expected: list[int],
+) -> None:
+    assert (
+        rerank_groups(
+            ["a", "b"],
+            None,
+            [0.0, 1.0],
+            ["same", "same"],
+            columns=columns,
+            weights=weights,
+            top_n=2,
+            min_covered=2,
+            tie_eps=tie_eps,
+        )
+        == expected
     )
 
 
@@ -343,12 +432,35 @@ def test_fallback_is_a_slot_that_only_the_final_policy_fills() -> None:
         "gap": None,
     }
     policy = config.make()
-    assert policy.fuse("m", ["a", "b"], options=options)[1]["branch"] == "ice_fallback"
-    assert policy.control("m", ["a", "b"], options=options)[1]["branch"] == "unrescored"
+    final = policy.fuse("m", ["a", "b"], options=options)[1]
+    control = policy.control("n", ["a", "b"], options=options)[1]
+    assert (final["molecule_id"], final["branch"]) == ("m", "ice_fallback")
+    assert (control["molecule_id"], control["branch"]) == ("n", "unrescored")
     config.fallback = None
     assert config.make().fuse("m", ["a", "b"], options=options)[1]["branch"] == (
         "unrescored"
     )
+
+
+@pytest.mark.parametrize(("weight", "expected"), [(3.0, ["b", "a"]), (0.0, ["a", "b"])])
+def test_policy_weighs_glacier_against_the_fused_votes(
+    weight: float,
+    expected: list[str],
+) -> None:
+    config = FusionPolicy.Config(glacier_weight=weight)
+    options: FusionInputs = {
+        "prefusion": ["a", "b"],
+        "engine": ["a", "b"],
+        "identity": lambda value: (value, ()),
+        "key": lambda value: value,
+        "formula": lambda _: "same",
+        "ice": {"a": 1.0, "b": 0.0},
+        "glacier": {"a": 0.0, "b": 1.0},
+        "gap": None,
+    }
+    candidates, audit = config.make().fuse("m", ["a", "b"], options=options)
+    assert candidates == expected
+    assert audit["branch"] == "glacier"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -420,6 +532,9 @@ def trio() -> dict[str, float | None]:
         ({}, {}, None, True, "unrescored", UNRESCORED),
         ({"OCC": 0.1}, trio(), None, False, "glacier", RERANKED),
         ({}, trio(), None, True, "unrescored", UNRESCORED),
+        ({}, trio(), trio(), True, "unrescored", UNRESCORED),
+        ({}, {}, {}, True, "unrescored", UNRESCORED),
+        ({}, {}, {"OCC": 1.0}, True, "frag_gap", UNRESCORED),
         (trio(), {}, None, True, "ice_fallback", RERANKED),
         (trio(), {}, None, False, "unrescored", UNRESCORED),
         (
@@ -491,8 +606,17 @@ def test_unprocessed_rows_and_absent_engines_keep_the_original_list() -> None:
             processed=processed,
         )
         assert candidates == list(ORIGINAL)
-        assert audit["branch"] == branch
-        assert audit["processed"] == processed
+        assert audit == {
+            "molecule_id": "m",
+            "processed": processed,
+            "branch": branch,
+            "candidate_count": 0,
+            "collapsed_source_votes": 0,
+            "ice_finite_count": 0,
+            "gl_finite_count": 0,
+            "fallback_changed": False,
+            "fallback_changed_top1": False,
+        }
     _, covered = fuse(
         "m",
         ORIGINAL,
@@ -584,6 +708,20 @@ def test_legacy_cap_ties_missing_keys_and_both_unequal_vote_lengths() -> None:
     ) == (["kept"], ["K"], [0.6 / 9007199254740994.0])
 
 
+def test_legacy_votes_of_one_key_add_up_across_and_within_engines() -> None:
+    prepared = fusion_inputs()
+    assert vote().legacy(
+        ["OCC", "C(C)O", "invalid"],
+        ["CCO", "COC", "OCC"],
+        ["LFQ", "LCG", "LFQ"],
+        key=prepared.key,
+    ) == (
+        ["OCC", "invalid", "COC"],
+        ["LFQ", "invalid", "LCG"],
+        [1 / 4 + 1 / 5 + 0.6 / 4 + 0.6 / 6, 1 / 6, 0.6 / 5],
+    )
+
+
 def test_full_eighty_candidate_window_can_promote_a_late_same_formula_member() -> None:
     names = [f"candidate/{index}" for index in range(80)]
     identities: dict[str, MetricIdentity | None] = {
@@ -636,7 +774,7 @@ def test_insertion_caps_deduplicates_and_keeps_placeholder_tail() -> None:
 
 def test_absent_lists_empty_fusion_and_deferred_formula_staging() -> None:
     prepared = fusion_inputs()
-    original = ["CCO"]
+    original = ["CCO", "OCC"]
     for prefusion, engine in ((None, prepared.names[:1]), ((), ())):
         candidates, audit = fuse(
             "missing",
@@ -751,6 +889,104 @@ def test_gap_credits_each_peak_by_its_least_cleaved_explanation(
     )
 
 
+@pytest.mark.parametrize(
+    ("adduct", "carriers"),
+    [
+        ("[M+H]+", [1.00727645217]),
+        ("[M-H2O+H]+", [1.00727645217]),
+        ("[M-2H2O+H]+", [1.00727645217]),
+        ("[M+NH4]+", [1.00727645217, 18.03382555318]),
+        ("[M+Na]+", [1.00727645217, 22.989220701]),
+        ("[M+K]+", [1.00727645217, 38.9631581001]),
+        ("[M-H]-", [-1.00727645217]),
+        ("[M-H2O-H]-", [-1.00727645217]),
+        ("[M+CH2O2-H]-", [-1.00727645217, 44.99820285117]),
+        ("[M+Cl]-", [-1.00727645217, 34.9694012599]),
+    ],
+)
+def test_fragments_carry_each_ion_the_adduct_leaves_whatever_the_recorded_polarity(
+    adduct: str,
+    carriers: list[float],
+) -> None:
+    opposite = -1 if adduct.endswith("+") else 1
+    model = FragmentGap.Config(h_shifts=[0], tol=1e-6).make()
+    for carrier in carriers:
+        spectrum: GapSpectrum = {
+            **gap_spectrum([17.0 + carrier], [1.0]),
+            "adduct": adduct,
+            "mode": opposite,
+        }
+        assert model.score([spectrum], ["atom"], graphs=lone_atom()) == [1.0]
+
+
+def lone_atom() -> _Graphs:
+    """Prepare one unbreakable 17 Da candidate."""
+    return _Graphs(
+        {
+            "atom": GapGraph(
+                weights=np.array([17.0]),
+                bonds=np.empty((0, 2), dtype=np.int64),
+                pieces=1,
+            ),
+        },
+    )
+
+
+def gap_spectrum(mz: list[float], intensity: list[float]) -> GapSpectrum:
+    """Observe protonated peaks without a recorded precursor."""
+    return {"mz": mz, "it": intensity, "adduct": "[M+H]+", "prec": 0.0, "mode": 1}
+
+
+def test_fragments_may_lose_two_hydrogens_or_gain_three() -> None:
+    proton, hydrogen = 1.00727645217, 1.00782503207
+    peaks = [17.0 + proton + shift * hydrogen for shift in range(-3, 5)]
+    spectrum = gap_spectrum(peaks, [1.0, *[2.0] * 6, 4.0])
+    model = FragmentGap.Config().make()
+    assert model.score([spectrum], ["atom"], graphs=lone_atom()) == [12 / 17]
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (FragmentGap.Config(intensity_power=1.0), 4 / 5),
+        (FragmentGap.Config(intensity_power=0.5), 2 / 3),
+        (FragmentGap.Config(intensity_power=0.0), 1 / 2),
+        (
+            FragmentGap.Config(mz_power=2.0),
+            4 * 18.00727645217**2 / (4 * 18.00727645217**2 + 10.0**2),
+        ),
+    ],
+)
+def test_gap_exponents_weigh_the_audible_peaks_that_have_a_mass(
+    config: FragmentGap.Config,
+    expected: float,
+) -> None:
+    spectrum = gap_spectrum([10.0, 18.00727645217, 40.0], [1.0, 4.0, 0.0, 9.0])
+    assert config.make().score([spectrum], ["atom"], graphs=lone_atom()) == [
+        pytest.approx(expected),
+    ]
+
+
+def test_a_spectrum_whose_weights_underflow_scores_zero() -> None:
+    model = FragmentGap.Config(intensity_power=2.0).make()
+    faint = gap_spectrum([18.00727645217], [1e-200])
+    assert model.score([faint], ["atom"], graphs=lone_atom()) == [0.0]
+
+
+def test_gap_credits_ring_fragments_past_an_empty_first_cleavage() -> None:
+    ring = GapGraph(
+        weights=np.array([10.0, 20.0, 40.0]),
+        bonds=np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int64),
+        pieces=1,
+    )
+    spectrum = gap_spectrum([30.0 + 1.00727645217], [1.0])
+    graphs = _Graphs({"ring": ring})
+    model = FragmentGap.Config(level_weights=[0.5, 0.25]).make()
+    assert model.score([spectrum], ["ring"], graphs=graphs) == [0.25]
+    single = FragmentGap.Config(level_weights=[0.5], max_bonds=[]).make()
+    assert single.score([spectrum], ["ring"], graphs=graphs) == [0.0]
+
+
 def test_default_caps_rounding_and_minimum_cleavage_order() -> None:
     graph = GapGraph(
         weights=np.array([0.1, 0.100003, 0.1000001]),
@@ -771,17 +1007,9 @@ def test_default_caps_rounding_and_minimum_cleavage_order() -> None:
     assert levels is not None
     np.testing.assert_array_equal(levels[0], [3.0, 4.0, 7.0])
     np.testing.assert_array_equal(levels[1], [1.0, 2.0])
-    star = GapGraph(
-        weights=np.array([1000.0, 1.0, 10.0, 100.0]),
-        bonds=np.array([[0, 1], [0, 2], [0, 3]], dtype=np.int64),
-        pieces=1,
-    )
-    levels = fragment_levels(star, max_bonds=[100, 3])
+    levels = fragment_levels(star_graph(), max_bonds=[100, 3])
     assert levels is not None
     np.testing.assert_array_equal(levels[3], [1000.0])
-    limited = fragment_levels(star, max_bonds=[100, 2])
-    assert limited is not None
-    assert len(limited[3]) == 0
     large = GapGraph(
         weights=np.arange(1, 43, dtype=np.float64),
         bonds=np.column_stack((np.zeros(41, dtype=np.int64), np.arange(1, 42))),
@@ -790,6 +1018,44 @@ def test_default_caps_rounding_and_minimum_cleavage_order() -> None:
     levels = fragment_levels(large, max_bonds=[100, 40])
     assert levels is not None
     assert len(levels[3]) == 0
+
+
+@pytest.mark.parametrize(
+    ("max_bonds", "second"),
+    [([100, 2], [1001.0, 1010.0, 1100.0]), ([2, 100], [])],
+)
+def test_a_bond_cap_rules_out_its_own_cleavage_and_every_later_one(
+    max_bonds: list[int],
+    second: list[float],
+) -> None:
+    levels = fragment_levels(star_graph(), max_bonds=max_bonds)
+    assert levels is not None
+    assert [level.tolist() for level in levels] == [
+        [1111.0],
+        [1.0, 10.0, 100.0, 1011.0, 1101.0, 1110.0],
+        second,
+        [],
+    ]
+
+
+def test_a_graph_without_bonds_only_separates_its_atoms() -> None:
+    unbonded = replace(star_graph(), bonds=np.empty((0, 2), dtype=np.int64))
+    levels = fragment_levels(unbonded, max_bonds=[100])
+    assert levels is not None
+    assert [level.tolist() for level in levels] == [
+        [1.0, 10.0, 100.0, 1000.0, 1111.0],
+        [],
+        [],
+    ]
+
+
+def star_graph() -> GapGraph:
+    """Bond a heavy center to three leaves of distinct decimal weight."""
+    return GapGraph(
+        weights=np.array([1000.0, 1.0, 10.0, 100.0]),
+        bonds=np.array([[0, 1], [0, 2], [0, 3]], dtype=np.int64),
+        pieces=1,
+    )
 
 
 def test_carrier_fallbacks_invalid_configs_and_explicit_coverage() -> None:
@@ -884,6 +1150,7 @@ def test_complete_prepared_rows_keep_first_duplicate_and_need_no_rdkit(
     assert last is not None
     np.testing.assert_array_equal(last.weights, [19.0])
     assert last.bonds.shape == (0, 2)
+    assert last.bonds.dtype == np.int64
     assert first.weights.dtype == np.float64
     assert first.bonds.dtype == np.int64
     assert not first.weights.flags.writeable

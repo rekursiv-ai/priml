@@ -43,7 +43,7 @@ class _Table:
 
 def test_isotope_formula_hydrogen_and_mass_properties() -> None:
     elements = ("C", "N", "H", "O")
-    masses = np.array([12.0, 14.0, 1.0, 16.0])
+    masses = np.array([12.0, 14.0, 1.5, 16.0])
     table = _Table(13.5)
     actual = atom_properties(
         cast(
@@ -62,12 +62,12 @@ def test_isotope_formula_hydrogen_and_mass_properties() -> None:
     np.testing.assert_array_equal(actual.elements, [0, 1])
     np.testing.assert_array_equal(actual.hydrogens, [3, 3])
     np.testing.assert_array_equal(actual.masses, [13.5, 14.0])
-    np.testing.assert_array_equal(actual.hydrogenated_masses, [16.5, 17.0])
+    np.testing.assert_array_equal(actual.hydrogenated_masses, [18.0, 18.5])
     np.testing.assert_array_equal(
         actual.atom_formulas,
         [[1.0, 0.0, 3.0, 0.0], [0.0, 1.0, 3.0, 0.0]],
     )
-    assert actual.mass == 33.5
+    assert actual.mass == 36.5
     assert actual.total_hydrogens == 6
     assert table.calls == [("C", 13)]
     assert actual.elements.dtype == actual.hydrogens.dtype == np.int64
@@ -83,7 +83,7 @@ def test_repeated_elements_accumulate_and_a_bare_hydrogen_atom_counts() -> None:
                 _Atom("H", isotope=0, implicit=0, explicit=0),
             ],
         ),
-        formula="C2H7",
+        formula="CH3CH3H",
         elements=("C", "H"),
         masses=np.array([12.0, 1.0]),
         periodic_table=cast("Chem.PeriodicTable", _Table(99.0)),

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from priml.math.custom_types import Tensorable
 
 
-@pytest.mark.parametrize("count", [0, 1, 7, 33, 129])
+@pytest.mark.parametrize("count", [0, 1, 2, 7, 33, 129])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_ordinal_ranks_reuses_shared_inversion_with_stable_order(
     count: int,
@@ -66,6 +66,7 @@ def test_ordinal_ranks_reuses_shared_inversion_with_stable_order(
     [
         [],
         [1.0],
+        [1.0, 2.0],
         [0.0, -0.0, 3.0, 3.0, -2.0],
         [float("nan"), 3.0, float("nan"), -1.0],
         [float("inf"), -float("inf"), 0.0],
@@ -156,6 +157,8 @@ def test_tanimoto_keeps_the_additive_guard_in_binary32() -> None:
     np.testing.assert_array_equal(pairs, np.array([np.float32(0.4), 0.0], np.float32))
     single = tanimoto(np.float32(2.0), np.float32(4.0), right)
     assert single == np.float32(0.4)
+    empty = np.zeros(2, np.float32)
+    assert tanimoto(empty, empty, empty).tolist() == [0.0, 0.0]
 
 
 if __name__ == "__main__":

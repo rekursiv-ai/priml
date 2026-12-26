@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, TypedDict, cast, get_type_hints
 
 import math
@@ -188,6 +189,7 @@ def test_neutral_and_precursor_masses_invert_the_adduct_arithmetic() -> None:
         second_neutral_mass(mz[:3], labels),
         [202.0 + 2.01455290434, (223.0 + 1.00727645217) / 3, math.nan],
     )
+    assert neutral_mass(np.zeros(0), []).shape == (0,)
     assert precursor_mass(100.0, adduct="[M+2H]2+") == (100.0 + 2.01455290434) / 2
     assert precursor_mass(100.0, adduct="[3M-H]-") == 300.0 - 1.00727645217
 
@@ -219,6 +221,8 @@ def test_formula_vectors_retain_repeated_tokens_charges_and_invalid_rows() -> No
     for formula, expected in (
         ("H3C2H3NO", [2, 6, 1, 1, 0, 0, 0, 0, 0, 0]),
         ("H4N+", [0, 4, 1, 0, 0, 0, 0, 0, 0, 0]),
+        ("C2H3O2-", [2, 3, 0, 2, 0, 0, 0, 0, 0, 0]),
+        ("CH3*", [-1] * 10),
         ("+", [0] * 10),
         (None, [-1] * 10),
         ("", [-1] * 10),
@@ -245,13 +249,14 @@ def test_complete_reader_and_malformed_graph_boundaries(
     assert row.element_smiles == "[N]"
     assert row.graph is not None
     assert row.core is not None
-    np.testing.assert_array_equal(row.graph.elements, [7])
-    assert row.graph.bonds.shape == (0, 2)
+    np.testing.assert_array_equal(row.graph.elements, [7, 6])
+    np.testing.assert_array_equal(row.graph.bonds, [[1, 0]])
     np.testing.assert_array_equal(row.core.elements, [7])
+    assert row.core.bonds.shape == (0, 2)
     np.testing.assert_array_equal(row.hashes, np.arange(8, 16))
     np.testing.assert_array_equal(row.numbers, np.arange(8, 16))
     np.testing.assert_array_equal(row.formula, np.arange(10, 20))
-    np.testing.assert_array_equal(row.core_mask, [True])
+    np.testing.assert_array_equal(row.core_mask, [True, False])
     for array in (
         row.hashes,
         row.numbers,
@@ -263,7 +268,11 @@ def test_complete_reader_and_malformed_graph_boundaries(
         row.core.bonds,
     ):
         assert not array.flags.writeable
-    assert table.row(0).core is None
+    first = table.row(0)
+    assert first.core is None
+    assert first.graph is not None
+    np.testing.assert_array_equal(first.graph.elements, [6, 8])
+    np.testing.assert_array_equal(first.graph.bonds, [[0, 1]])
     np.testing.assert_array_equal(table.for_smiles("same").hashes, np.arange(8))
     with pytest.raises(KeyError, match="absent"):
         table.for_smiles("absent")
@@ -290,22 +299,22 @@ def test_complete_reader_and_malformed_graph_boundaries(
         ),
         (
             "graph_atom_off",
-            np.array([0, 3]),
+            np.array([0, 4]),
             r"^Analog ragged offsets differ from the complete graph layout\.$",
         ),
         (
             "graph_atom_off",
-            np.array([1, 2, 3]),
+            np.array([1, 2, 4]),
             r"^Analog ragged offsets differ from the complete graph layout\.$",
         ),
         (
             "graph_atom_off",
-            np.array([0, 2, 4]),
+            np.array([0, 2, 5]),
             r"^Analog ragged offsets differ from the complete graph layout\.$",
         ),
         (
             "graph_atom_off",
-            np.array([0, 4, 3]),
+            np.array([0, 5, 4]),
             r"^Analog ragged offsets differ from the complete graph layout\.$",
         ),
         (
@@ -327,9 +336,28 @@ def test_complete_reader_and_malformed_graph_boundaries(
         )
         with pytest.raises(ValueError, match="Analog data requires format 1"):
             AnalogTable(directory)
+    (directory / "manifest.json").write_text(
+        json_dumps({"format_version": True, "rdkit": IDENTITY_RDKIT}),
+    )
+    with pytest.raises(ReadError):
+        AnalogTable(directory)
 
 
-def _write_graphs(directory: Path) -> None:
+def test_structures_without_an_element_graph_are_absent_not_empty(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "graphs"
+    _write_graphs(directory, element_smiles=("", "[N][C]"))
+    table = AnalogTable(directory)
+    assert table.row(0).graph is None
+    assert table.row(1).graph is not None
+
+
+def _write_graphs(
+    directory: Path,
+    *,
+    element_smiles: tuple[str, str] = ("[C][O]", "[N]"),
+) -> None:
     directory.mkdir()
     parquet.write_table(
         Table.from_pydict(
@@ -337,7 +365,7 @@ def _write_graphs(directory: Path) -> None:
                 "smiles": ["same", "same"],
                 "formula_input": ["CO", None],
                 "core_smiles": ["", "[N]"],
-                "element_smiles": ["[C][O]", "[N]"],
+                "element_smiles": list(element_smiles),
                 "query_smiles": ["", "[N]"],
             },
         ),
@@ -347,15 +375,15 @@ def _write_graphs(directory: Path) -> None:
         ("hashes", np.arange(16, dtype=np.int64).reshape(2, 8)),
         ("numbers", np.arange(16, dtype=np.int16).reshape(2, 8)),
         ("formula", np.arange(20, dtype=np.int16).reshape(2, 10)),
-        ("graph_elements", np.array([6, 8, 7], dtype=np.int16)),
-        ("graph_bonds", np.array([[0, 1]], dtype=np.int32)),
-        ("graph_atom_off", np.array([0, 2, 3])),
-        ("graph_bond_off", np.array([0, 1, 1])),
+        ("graph_elements", np.array([6, 8, 7, 6], dtype=np.int16)),
+        ("graph_bonds", np.array([[0, 1], [1, 0]], dtype=np.int32)),
+        ("graph_atom_off", np.array([0, 2, 4])),
+        ("graph_bond_off", np.array([0, 1, 2])),
         ("core_elements", np.array([7], dtype=np.int16)),
         ("core_bonds", np.empty((0, 2), dtype=np.int32)),
         ("core_atom_off", np.array([0, 0, 1])),
         ("core_bond_off", np.array([0, 0, 0])),
-        ("core_mask", np.array([False, False, True])),
+        ("core_mask", np.array([False, False, True, False])),
     ):
         np.save(directory / f"{name}.npy", values)
     (directory / "manifest.json").write_text(
@@ -383,6 +411,14 @@ def test_both_vocabularies_keep_their_order_and_list_single_plans_first() -> Non
         assert matching_plans(rules, 1000.0, tolerance=0.003, max_reactions=2) == []
     assert (37,) in matching_plans(v4, v4[37].mass, tolerance=0.0, max_reactions=1)
     assert (38,) in matching_plans(v4, v4[37].mass, tolerance=0.0, max_reactions=1)
+
+
+def test_the_public_best_rules_are_the_v6_rules_plus_a_second_dehexosylation() -> None:
+    v6 = {rule.name: rule for rule in v6_reaction_rules()}
+    v4 = {rule.name: rule for rule in reaction_rules()}
+    assert v4.keys() - v6.keys() == {"dehexose2"}
+    assert v4.pop("dehexose2") == replace(v6["dehexose"], name="dehexose2")
+    assert v4 == {name: v6[name] for name in v4}
 
 
 def test_mass_plans_keep_single_before_pair_order_and_cancel_element_counts() -> None:
@@ -503,6 +539,9 @@ def test_intrinsic_reader_keeps_named_rows_and_duplicate_selection(
         "\n".join(str(i) for i in range(22)) + "\n",
     )
     table = IntrinsicTable.load(tmp_path)
+    assert table.smiles == ("A", "B", "C")
+    assert table.record_names == record_fields()
+    assert table.capability_names == tuple(str(i) for i in range(22))
     selected, caps = table.select(["C", "A", "C"])
     np.testing.assert_array_equal(selected, records[[2, 0, 2]])
     np.testing.assert_array_equal(caps, capabilities[[2, 0, 2]])
@@ -544,6 +583,29 @@ def test_intrinsic_reader_keeps_named_rows_and_duplicate_selection(
     np.save(tmp_path / "capabilities.npy", capabilities.astype(np.int32))
     with pytest.raises(ValueError, match="Intrinsic data types"):
         IntrinsicTable.load(tmp_path)
+
+
+def test_intrinsic_reader_accepts_the_released_descriptor_order(tmp_path: Path) -> None:
+    released = (
+        *("scaf_hi", "scaf_lo", "gscaf_hi", "gscaf_lo"),
+        *("n_ring", "n_arom_ring", "n_scaf_heavy", "frac_scaf"),
+        *("charge_pos", "charge_neg", "quat_n", "basic_amine", "amide_n", "arom_n"),
+        *("cooh", "so3h", "po3h", "phenol_oh", "alc_oh"),
+        *("n_N", "n_O", "n_S", "n_P", "n_hal"),
+        *("logp", "tpsa", "hbd", "hba", "n_rotb", "fsp3"),
+        *("glycoside", "ester", "methoxy", "n_heavy"),
+    )
+    parquet.write_table(
+        Table.from_pydict({"smiles": ["A", "B"]}),
+        tmp_path / "molecules.parquet",
+    )
+    np.save(tmp_path / "records.npy", np.zeros((2, 34), np.float32))
+    np.save(tmp_path / "capabilities.npy", np.zeros((2, 22), np.uint8))
+    (tmp_path / "record_names.txt").write_text("\n".join(released) + "\n")
+    (tmp_path / "capability_names.txt").write_text(
+        "\n".join(str(i) for i in range(22)) + "\n",
+    )
+    assert IntrinsicTable.load(tmp_path).record_names == released
 
 
 def test_raw_molecular_data_exposes_real_runtime_annotation_types() -> None:
@@ -671,6 +733,183 @@ def test_mobile_hydrogens_order_by_element_free_valence_and_aryl_neighbor() -> N
         assert aryl["nh"].tolist()[6:] == [1, 1, 0, 3]
 
 
+@pytest.mark.parametrize("hydrogens", [[1, 1, 1, 1, 0], [1, 1, 1, 0, 1]])
+def test_malondialdehyde_places_its_enol_hydrogen_alike_from_either_tautomer(
+    hydrogens: list[int],
+) -> None:
+    enol = atoms(
+        ("C", "C", "C", "O", "O"),
+        hydrogens=hydrogens,
+        bonds=[[0, 1], [1, 2], [0, 3], [2, 4]],
+    )
+    assert placed_hydrogens(enol) == [1, 1, 1, 1, 0]
+
+
+@pytest.mark.parametrize("hydrogens", [[3, 1, 1, 1, 1, 0], [3, 0, 1, 1, 1, 1]])
+def test_a_vinylogous_amide_keeps_its_hydrogen_on_nitrogen_from_either_tautomer(
+    hydrogens: list[int],
+) -> None:
+    amide = atoms(
+        ("C", "N", "C", "C", "C", "O"),
+        hydrogens=hydrogens,
+        bonds=[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+    )
+    assert placed_hydrogens(amide) == [3, 1, 1, 1, 1, 0]
+
+
+def test_a_vinamidine_shares_its_hydrogen_between_methylated_nitrogens() -> None:
+    left, right = (
+        placed_hydrogens(
+            atoms(
+                ("C", "N", "C", "C", "C", "N", "C"),
+                hydrogens=hydrogens,
+                bonds=[[0, 1], [6, 5], [1, 2], [5, 4], [2, 3], [3, 4]],
+            ),
+        )
+        for hydrogens in ([3, 1, 1, 1, 1, 0, 3], [3, 0, 1, 1, 1, 1, 3])
+    )
+    assert left == right
+
+
+def placed_hydrogens(primitives: FragnetAtoms) -> list[int]:
+    """Return each atom's hydrogens once the mobile ones are placed."""
+    record = molecular_record(primitives, masses=ELEMENT_MASSES)
+    assert record is not None
+    return cast(list[int], record["nh"].tolist())
+
+
+def test_a_saturated_carbon_keeps_an_enol_hydrogen_from_an_imine() -> None:
+    primitives = atoms(
+        ("O", "C", "C", "C", "N", "C"),
+        hydrogens=[1, 1, 1, 2, 0, 2],
+        bonds=[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+    )
+    assert placed_hydrogens(primitives) == [1, 1, 1, 2, 0, 2]
+
+
+def test_the_filled_nitrogen_of_dimethylcarbamic_acid_takes_no_hydrogen() -> None:
+    primitives = atoms(
+        ("C", "O", "O", "N", "C", "C"),
+        hydrogens=[0, 0, 1, 0, 3, 3],
+        bonds=[[0, 1], [0, 2], [0, 3], [3, 4], [3, 5]],
+    )
+    placed = placed_hydrogens(primitives)
+    assert placed[3] == 0
+    assert sorted(placed[1:3]) == [0, 1]
+
+
+@pytest.mark.parametrize("bonds", [[[0, 1], [1, 2], [1, 3]], [[0, 1], [1, 3], [1, 2]]])
+def test_acetic_acid_places_its_hydrogen_alike_whatever_its_bond_order(
+    bonds: list[list[int]],
+) -> None:
+    acid = atoms(("C", "C", "O", "O"), hydrogens=[3, 0, 0, 1], bonds=bonds)
+    assert placed_hydrogens(acid) == [3, 0, 1, 0]
+
+
+def test_the_hydroxyl_of_hydroxypyrazole_keeps_its_hydrogen_from_the_ring() -> None:
+    primitives = atoms(
+        ("O", "N", "N", "C", "C", "C"),
+        hydrogens=[1, 0, 0, 1, 1, 1],
+        bonds=[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 1]],
+        aromatic=True,
+    )
+    primitives.aromatic[0] = 0
+    primitives.bond_aromatic[0] = primitives.bond_ring[0] = False
+    assert placed_hydrogens(primitives) == [1, 0, 0, 1, 1, 1]
+
+
+def test_neutral_ring_nitrogens_share_a_hydrogen_past_a_charged_one() -> None:
+    placed: list[list[int]] = []
+    for hydrogens in ([0, 1, 1, 1, 1, 0, 1], [0, 1, 0, 1, 1, 1, 1]):
+        primitives = atoms(
+            ("N", "C", "N", "C", "C", "N", "C"),
+            hydrogens=hydrogens,
+            bonds=[[index, (index + 1) % 7] for index in range(7)],
+            aromatic=True,
+        )
+        primitives.charge[0] = 1
+        placed.append(placed_hydrogens(primitives))
+    assert placed[0] == placed[1]
+
+
+def test_ring_sulfur_carries_no_hydrogen_from_a_hydroxyl_to_a_pyridine() -> None:
+    ring = [[index, index + 1] for index in range(1, 9)]
+    thienopyridine = atoms(
+        ("O", "C", "C", "C", "C", "C", "N", "C", "C", "S"),
+        hydrogens=[1, 0, 1, 0, 1, 1, 0, 1, 0, 0],
+        bonds=[[0, 1], *ring, [9, 1], [3, 8]],
+        aromatic=True,
+    )
+    thienopyridine.aromatic[0] = 0
+    thienopyridine.bond_aromatic[0] = thienopyridine.bond_ring[0] = False
+    assert placed_hydrogens(thienopyridine) == [1, 0, 1, 0, 1, 1, 0, 1, 0, 0]
+
+
+def test_acetate_regains_its_acid_hydrogen() -> None:
+    acetate = atoms(
+        ("C", "C", "O", "O"),
+        hydrogens=[3, 0, 0, 0],
+        bonds=[[0, 1], [1, 2], [1, 3]],
+    )
+    acetate.charge[3] = -1
+    assert placed_hydrogens(acetate) == [3, 0, 1, 0]
+
+
+def test_a_nitrogen_anion_regains_hydrogen_only_below_its_full_valence() -> None:
+    methylamide = atoms(("C", "N"), hydrogens=[3, 1], bonds=[[0, 1]])
+    methylamide.charge[1] = -1
+    assert placed_hydrogens(methylamide) == [3, 2]
+    filled = atoms(("C", "N", "C"), hydrogens=[3, 1, 3], bonds=[[0, 1], [1, 2]])
+    filled.charge[1] = -1
+    assert placed_hydrogens(filled) == [3, 1, 3]
+
+
+def test_a_thiocarbonyl_carbon_shares_the_kind_of_a_carbonyl_one() -> None:
+    thioacetone = molecular_record(
+        atoms(
+            ("C", "C", "S", "C"),
+            hydrogens=[3, 0, 0, 3],
+            bonds=[[0, 1], [1, 2], [1, 3]],
+        ),
+        masses=ELEMENT_MASSES,
+    )
+    assert thioacetone is not None
+    assert thioacetone["kind"].tolist() == [0, 4, 10, 0]
+
+
+def test_the_charged_carbon_of_a_tert_butyl_cation_counts_as_saturated() -> None:
+    primitives = atoms(
+        ("C", "C", "C", "C"),
+        hydrogens=[0, 3, 3, 3],
+        bonds=[[0, 1], [0, 2], [0, 3]],
+    )
+    primitives.charge[0] = 1
+    cation = molecular_record(primitives, masses=ELEMENT_MASSES)
+    assert cation is not None
+    assert cation["kind"].tolist() == [0, 0, 0, 0]
+
+
+def test_records_code_every_halogen_and_unlisted_element_in_the_table_types() -> None:
+    record = molecular_record(
+        atoms(
+            ("Si", "F", "Cl", "Br", "I"),
+            hydrogens=[0] * 5,
+            bonds=[[0, 1], [0, 2], [0, 3], [0, 4]],
+        ),
+        masses=ELEMENT_MASSES,
+    )
+    assert record is not None
+    assert record["el"].tolist() == [6, 5, 5, 5, 5]
+    assert record["el10"].tolist() == [9, 5, 6, 7, 8]
+    assert record["kind"].tolist() == [12] * 5
+    assert record["bonds"].tolist() == [[0, 1], [0, 2], [0, 3], [0, 4]]
+    assert record["amass"].dtype == np.float64
+    assert record["bonds"].dtype == np.int32
+    assert record["el10"].dtype == np.uint8
+    for column in (record["kind"], record["el"], record["nh"], record["bring"]):
+        assert column.dtype == np.int8
+
+
 def test_adjacent_aromatic_nitrogens_share_their_mobile_hydrogen() -> None:
     ring = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]]
     # Pyrazole with the ring hydrogen on either nitrogen is one tautomer.
@@ -769,13 +1008,28 @@ def test_request_identity_materializes_every_default_without_mass_rounding() -> 
         ]
         == 64
     )
-    explicit = header.copy()
-    explicit["max_products"] = 7
+    explicit: ReactionHeader = {
+        "smiles": "parent",
+        "delta": 1.0,
+        "operation": "match",
+        "rule": 3,
+        "tolerance": 0.5,
+        "max_steps": 1,
+        "max_products": 7,
+        "allow_isomerization": False,
+        "application_budget": 9,
+        "stage_parents": 11,
+        "first_products": 13,
+        "later_products": 15,
+    }
     assert normalize_request(explicit, default_products=300) == explicit
     reordered = from_plain(dict(reversed(list(header.items()))), ReactionHeader)
     assert reaction_key(header) == reaction_key(reordered)
     changed = header.copy()
     changed["delta"] = math.nextafter(1.0, 2.0)
+    assert reaction_key(header) != reaction_key(changed)
+    changed = header.copy()
+    changed["tolerance"] = math.nextafter(0.003, 1.0)
     assert reaction_key(header) != reaction_key(changed)
     changed = header.copy()
     changed["stage_parents"] = 25

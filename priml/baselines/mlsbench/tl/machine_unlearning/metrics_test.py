@@ -29,6 +29,10 @@ def test_auc_is_one_when_every_member_outscores_every_nonmember() -> None:
     assert auc_from_scores(scores(1, 2, 3), scores(5, 6)) == 0.0
 
 
+def test_auc_ranks_a_single_pair() -> None:
+    assert auc_from_scores(scores(2), scores(1)) == 1.0
+
+
 def test_auc_breaks_ties_by_the_sort_order_not_by_averaging() -> None:
     # Which of a tied pair argsort ranks first is the host's SIMD kernel's
     # choice, but one of them wins it outright; averaging would give 0.5.

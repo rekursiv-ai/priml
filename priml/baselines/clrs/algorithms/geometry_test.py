@@ -74,7 +74,8 @@ def test_segments_intersect_agrees_with_exact_parameters_on_a_grid() -> None:
     for _ in range(400):
         xs, ys = rng.randint(3, size=4), rng.randint(3, size=4)
         points = [(xs.item(k), ys.item(k)) for k in range(4)]
-        probes = geometry.segments_intersect(xs.astype(float), ys.astype(float))
+        # Unscaled, no cross product falls between 0 and 1, hiding a wrong threshold.
+        probes = geometry.segments_intersect(xs / 4, ys / 4)
         assert probes.final["intersect"].tolist() == int(_meet(points)), points
 
 

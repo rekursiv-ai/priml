@@ -60,7 +60,7 @@ def test_a_bundle_keeps_every_frame_up_to_its_map_and_its_facings(
     record: Record,
     prefix: Replayed,
 ) -> None:
-    output = tmp_path / "view"
+    output = tmp_path / "bundles" / "view"
     manifest = write_bundle(
         prefix,
         output,
@@ -125,9 +125,21 @@ def test_a_bundle_with_sleep_frames_cuts_them_alike_and_indexes_them(
         record=record,
         archive=tmp_path,
         episode="val/arm0/w0/shard-000000/3",
+        sleep_stride=4,
     )
     assert (plain.sleeps, plain.sleep_frames, plain.sleep_stride) == ([], 0, None)
+    assert plain.sleep_frames_sha256 is plain.sleep_gzip_sha256 is None
     assert not (tmp_path / "plain" / "policy-sleep.bin.gz").exists()
+
+
+def test_a_bundles_files_carry_no_write_time(tmp_path: Path, record: Record) -> None:
+    slept = replay_episode(record, limit=_PREFIX, sleep_stride=4)
+    output = tmp_path / "view"
+    write_bundle(slept, output, record=record, archive=tmp_path, episode="")
+    for path in output.glob("*.gz"):
+        with gzip.open(path) as stream:
+            stream.read()
+            assert stream.mtime == 0, path.name
 
 
 def test_the_manifest_names_the_record_the_build_and_the_end(

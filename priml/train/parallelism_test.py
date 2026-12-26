@@ -666,6 +666,36 @@ def test_a_borrower_holds_the_sources_own_tensors_and_draws_the_rest() -> None:
     assert again.get_parameter(factor) is not models[0].get_parameter(factor)
 
 
+def test_a_borrower_shares_tensors_its_source_holds_under_two_names() -> None:
+    source = _Tied()
+    with torch.device("meta"):
+        model = _Tied()
+    share_state(model, source=source, own=matching("lora_"))
+    assert model.second is model.first
+    assert model.first.weight is source.first.weight
+    assert model.first.running_mean is source.first.running_mean
+
+
+class _Tied(nn.Module):
+    """One norm, with parameters and buffers, under two names."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = nn.BatchNorm1d(3)
+        self.second = self.first
+
+
+def test_a_borrower_draws_what_a_filter_picks_by_the_parameter_itself() -> None:
+    source = nn.Sequential(nn.Linear(3, 4, bias=False), nn.LayerNorm(4))
+    with torch.device("meta"):
+        model = nn.Sequential(nn.Linear(3, 4, bias=False), nn.LayerNorm(4))
+    share_state(model, source=source, own=with_ndim(matching("weight"), 2))
+    drawn, shared = model.get_parameter("0.weight"), model.get_parameter("1.weight")
+    assert drawn is not source.get_parameter("0.weight")
+    assert drawn.isfinite().all()
+    assert shared is source.get_parameter("1.weight")
+
+
 def test_a_borrower_must_match_its_source() -> None:
     source = _Adapted(rank=0)
     source.extra = nn.Linear(2, 3)
@@ -713,6 +743,12 @@ def test_omitted_parameters_neither_leave_nor_enter_through_a_state_dict() -> No
     del state["proj.adapters.0.lora_A"]
     with pytest.raises(RuntimeError, match=r"Missing key.*lora_A"):
         second.load_state_dict(state)
+
+
+def test_parameters_are_omitted_from_a_state_dict_by_name() -> None:
+    model = nn.Sequential(nn.Linear(2, 3), nn.Linear(3, 4))
+    omit_from_state(model, matching("0."))
+    assert set(model.state_dict()) == {"1.weight", "1.bias"}
 
 
 def test_no_parallel_materializes_meta_buffer_only_model() -> None:

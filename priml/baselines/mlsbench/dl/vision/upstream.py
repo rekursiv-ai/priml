@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib import machinery, util
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from unittest import mock
 
@@ -40,7 +41,6 @@ from priml.testing.golden import rng_fingerprint
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
-    from types import ModuleType
 
     from torch.utils.data import DataLoader, Dataset
 
@@ -180,6 +180,32 @@ def narrowed[T](script: object, protocol: type[T]) -> T:
         msg = f"{script!r} lacks a member of {protocol.__name__}."
         raise TypeError(msg)
     return script
+
+
+# ``mock.patch.dict(sys.modules)`` would restore the whole table and drop the
+# torchvision submodules a script's import loads, whose re-import then fails to
+# register its operators twice; only the one key is swapped.
+@contextmanager
+def importable_module(name: str, module: object) -> Generator[None]:
+    """Make ``import <name>`` inside the block return ``module``.
+
+    Args:
+      name: The top-level name a script imports.
+      module: A module :func:`load_script` or :func:`edited_script` imported.
+
+    Yields:
+      None: While ``name`` is replaced; what it held before is restored after.
+
+    """
+    previous = sys.modules.get(name)
+    sys.modules[name] = narrowed(module, ModuleType)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del sys.modules[name]
+        else:
+            sys.modules[name] = previous
 
 
 def edited_script(

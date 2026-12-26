@@ -26,7 +26,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -45,7 +46,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -73,7 +75,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -82,7 +85,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -90,7 +94,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -112,7 +117,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -131,7 +137,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -159,7 +166,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -168,7 +176,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -176,7 +185,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -198,7 +208,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -217,7 +228,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -245,7 +257,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -254,7 +267,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -262,7 +276,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -284,7 +299,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -303,7 +319,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -331,7 +348,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -340,7 +358,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -348,7 +367,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -370,7 +390,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -389,7 +410,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -417,7 +439,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -426,7 +449,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -434,7 +458,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -456,7 +481,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -475,7 +501,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -503,7 +530,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -512,7 +540,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -520,7 +549,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -542,7 +572,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -561,7 +592,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -589,7 +621,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -598,7 +631,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -606,7 +640,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -628,7 +663,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           ),
         │   │   │           init_weight=priml.model.init.unit_fan_in_uniform,
         │   │   │           kernel=Sdpa.Config(),
@@ -647,7 +683,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       ffn=OutputNormFeedForward.Config(
@@ -675,7 +712,8 @@ NgramTrainLoop.Config(
         │   │   │               eps=None,
         │   │   │               elementwise_affine=False,
         │   │   │               device=None,
-        │   │   │               dtype=None
+        │   │   │               dtype=None,
+        │   │   │               dtype_autocast=None
         │   │   │           )
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
@@ -684,7 +722,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       norm2=RMSNorm.Config(
         │   │   │           channels_in=768,
@@ -692,7 +731,8 @@ NgramTrainLoop.Config(
         │   │   │           eps=None,
         │   │   │           elementwise_affine=False,
         │   │   │           device=None,
-        │   │   │           dtype=None
+        │   │   │           dtype=None,
+        │   │   │           dtype_autocast=None
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
@@ -763,7 +803,8 @@ NgramTrainLoop.Config(
         │   │       eps=None,
         │   │       elementwise_affine=False,
         │   │       device=None,
-        │   │       dtype=None
+        │   │       dtype=None,
+        │   │       dtype_autocast=None
         │   │   ),
         │   │   lm_head=ScaledSoftCap.Config(
         │   │       channels_in=768,

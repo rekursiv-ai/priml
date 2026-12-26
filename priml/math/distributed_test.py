@@ -47,6 +47,26 @@ def test_rank_zero_value_is_exact_and_ones_own_alone(
     assert rank_zero_value(0.1) == exact
 
 
+def test_rank_zero_value_is_shared_on_the_collectives_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    devices: list[str] = []
+
+    def broadcast(tensor: Tensor, *, src: int) -> None:
+        del src
+        devices.append(tensor.device.type)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "priml.math.distributed.collective_device",
+        lambda: torch.device("meta"),
+    )
+    monkeypatch.setattr(dist, "broadcast", broadcast)
+    with pytest.raises(RuntimeError, match="meta"):
+        rank_zero_value(0.1)
+    assert devices == ["meta"]
+
+
 def test_logsumexp_all_to_all():
     """Test logsumexp_all_to_all without distributed setup."""
     x = torch.randn(2, 3, 4)
@@ -267,6 +287,13 @@ def test_collective_device_rejects_nccl_without_cuda(
 def test_log_reductions_reject_an_empty_dim(reduce: Callable[..., Tensor]) -> None:
     with pytest.raises(ValueError, match="at least one axis"):
         reduce(torch.zeros(2, 3), dim=())
+
+
+def test_log_reductions_default_to_dropping_the_last_axis() -> None:
+    x = torch.arange(6.0).reshape(2, 3)
+    total = torch.logsumexp(x, dim=-1)
+    torch.testing.assert_close(logsumexp_all_to_all(x), total)
+    torch.testing.assert_close(logmeanexp_all_to_all(x), total - math.log(3))
 
 
 def test_log_reductions_reduce_every_axis_for_none() -> None:

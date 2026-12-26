@@ -21,6 +21,7 @@ def _save(tmp_path: Path, array: np.ndarray) -> Path:
 def test_load_array_returns_the_saved_values(tmp_path: Path) -> None:
     path = _save(tmp_path, np.array([[3, 1], [4, 1], [5, 9]], dtype=np.int32))
     loaded = load_array(path, np.int32)
+    assert not isinstance(loaded, np.memmap)
     assert loaded.dtype == np.int32
     assert loaded.tolist() == [[3, 1], [4, 1], [5, 9]]
 

@@ -120,7 +120,7 @@ class CardinalityLoss:
         box_rows, box_cols = spec.box_shape
         if (
             rows != cols
-            or min(rows, cols, box_rows, box_cols) < 1
+            or min(box_rows, box_cols) < 1
             or rows % box_rows
             or cols % box_cols
             or box_rows * box_cols != rows
@@ -163,7 +163,7 @@ class CardinalityLoss:
         """
         per_sample = csp_cardinality_per_sample(
             logits,
-            labels,
+            labels.masked_fill(labels == ignore_index, 0),
             self.groups,
             temperature=self.temperature,
         )

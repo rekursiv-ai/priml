@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import partial, partialmethod
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, TypedDict, cast, override
 
 import csv
 import hashlib
@@ -15,7 +15,7 @@ import re
 import shutil
 
 from torch import Tensor, nn
-from treekle import ReadError, from_plain, json_dumps, json_loads
+from treekle import ReadError, from_plain, json_dumps, json_loads, to_plain
 
 import numpy as np
 import pytest
@@ -38,6 +38,7 @@ from priml.baselines.rsna_knee.inference import (
     R7Stage,
     RankBlend,
     RankGroup,
+    RankMember,
     RaptorScore,
     RaptorStage,
     ReleasedState,
@@ -208,10 +209,70 @@ def test_percentiles_ignore_missing_values_and_rank_infinities() -> None:
     assert np.isnan(percentiles_on(scores, valid=np.zeros(6, dtype=np.bool_))).all()
 
 
-def test_blend_rejects_a_group_without_members() -> None:
-    config = RankBlend.Config(groups=[RankGroup.Config(members=[])])
+@pytest.mark.parametrize("groups", [[], [RankGroup.Config(members=[])]])
+def test_blend_rejects_a_group_without_members(groups: list[RankGroup.Config]) -> None:
+    config = RankBlend.Config(groups=groups)
     with pytest.raises(ValueError, match="at least one member"):
         config.make()
+
+
+def test_each_group_reads_its_own_members_scores() -> None:
+    rising, falling = np.array([[0.1], [0.9]]), np.array([[0.9], [0.1]])
+    everyone = np.ones(2, dtype=np.bool_)
+    blend = _blend([(0.25, [1.0, 1.0]), (0.25, [1.0]), (0.5, [1.0])])
+    result = blend([rising, rising, rising, falling], [everyone] * 4)
+    assert result.tolist() == [[0.5 * 0.5 + 0.5 * 1.0], [0.5 * 1.0 + 0.5 * 0.5]]
+    assert _blend([(1.0, [1.0])])([rising], [everyone]).tolist() == [[0.5], [1.0]]
+
+
+def _blend(weights: list[tuple[float, list[float]]]) -> RankBlend:
+    """Build groups of (group weight, member weights) that may fail any study."""
+    return RankBlend.Config(
+        groups=[
+            RankGroup.Config(
+                weight=weight,
+                members=[
+                    RankMember.Config(weight=member, max_failure_fraction=1.0)
+                    for member in members
+                ],
+            )
+            for weight, members in weights
+        ],
+    ).make()
+
+
+def test_a_weightless_member_or_group_never_decides_a_study() -> None:
+    scores = np.array([[0.1], [0.9]])
+    first, everyone = np.array([True, False]), np.ones(2, dtype=np.bool_)
+    for weights in ([(1.0, [1.0, 0.0])], [(1.0, [1.0]), (0.0, [1.0])]):
+        result = _blend(weights)([scores, scores], [first, everyone])
+        assert result.tolist() == [[1.0], [0.5]]
+
+
+def test_a_weightless_member_s_nan_score_changes_nothing() -> None:
+    scores, broken = np.array([[0.1], [0.9]]), np.array([[np.nan], [0.9]])
+    everyone = [np.ones(2, dtype=np.bool_)] * 2
+    for weights in ([(1.0, [1.0, 0.0])], [(1.0, [1.0]), (0.0, [1.0])]):
+        assert _blend(weights)([scores, broken], everyone).tolist() == [[0.5], [1.0]]
+        weighted_nan = _blend(weights)([broken, scores], everyone)
+        assert np.isnan(weighted_nan).tolist() == [[True], [False]]
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [[(1.0, [0.0])], [(0.0, [1.0])], [(1.0, [0.0]), (0.0, [1.0])]],
+)
+def test_blend_rejects_weights_that_leave_no_member_a_say(
+    weights: list[tuple[float, list[float]]],
+) -> None:
+    with pytest.raises(ValueError, match="positive weight"):
+        _blend(weights)
+
+
+def test_blend_rejects_a_missing_scored_flag() -> None:
+    scores = np.array([[0.1], [0.9]])
+    with pytest.raises(ValueError, match="align by study"):
+        _blend([(1.0, [1.0, 1.0])])([scores] * 2, [np.ones(2, dtype=np.bool_)])
 
 
 class _Encoder(nn.Module):
@@ -265,23 +326,20 @@ class _Model(R7):
         return states.new_zeros(1, 84)
 
 
-def _compile(encoder: _Encoder, *, dynamic: bool, mode: str) -> _Encoder:
+def _compile(encoder: _Encoder, *, backend: str, dynamic: bool, mode: str) -> _Encoder:
+    assert backend == "inductor"
     assert not dynamic
     assert mode == "default"
     return _Encoder(encoder.delta)
 
 
-def _broken(encoder: _Encoder, *, dynamic: bool, mode: str) -> _Encoder:
-    del encoder
-    assert not dynamic
-    assert mode == "default"
+def _broken(encoder: _Encoder, **settings: object) -> _Encoder:
+    del encoder, settings
     return _Encoder(1.0)
 
 
-def _real_difference(encoder: _Encoder, *, dynamic: bool, mode: str) -> _Encoder:
-    del encoder
-    assert not dynamic
-    assert mode == "default"
+def _real_difference(encoder: _Encoder, **settings: object) -> _Encoder:
+    del encoder, settings
     return _Encoder(0.02, real_only=True)
 
 
@@ -342,6 +400,372 @@ def test_broken_compiler_restores_every_fold_before_scoring(
     assert torch.equal(result.logits, torch.zeros(4, 12))
     assert execution.receipt["active"] is False
     assert "synthetic" in str(execution.receipt["fallback"])
+
+
+def test_receipts_open_with_the_requested_settings_and_no_result() -> None:
+    config = EncoderExecution.Config(mode="reduce-overhead", probability_tolerance=0.25)
+    execution = config.make()
+    assert not execution.active
+    assert execution.receipt == {
+        "requested": True,
+        "active": False,
+        "checked": False,
+        "mode": "reduce-overhead",
+        "backend": "inductor",
+        "tol_prob": 0.25,
+        "fallback": None,
+    }
+    assert EagerExecution.Config().make().receipt == {
+        "requested": False,
+        "active": False,
+    }
+
+
+@pytest.mark.parametrize("size", [32, 64, 5])
+def test_the_check_shows_both_encoders_of_each_fold_the_same_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _compile)
+    execution, score = _graded_execution(dtype=torch.bfloat16)
+    execution(*_square_study())
+    assert execution.active
+    calls = [call for call in score.checked if call[1].shape[1] == size]
+    assert {id(encoder) for encoder, *_ in calls} == {
+        id(encoder) for encoder in (*execution.eager, *execution.compiled)
+    }
+    _, *shown, _ = calls[0]
+    for _, images, metadata, mask, dtype in calls:
+        assert all(map(torch.equal, (images, metadata, mask), shown))
+        assert images.shape == (1, size, 3, 4, 4)
+        assert (images.dtype, mask.dtype) == (torch.uint8, torch.bool)
+        assert dtype == torch.bfloat16
+
+
+def test_the_check_crops_the_study_about_its_center(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _compile)
+    execution, score = _graded_execution()
+    study, metadata = _square_study()
+    execution(study, metadata)
+    *_, (_, images, seen_metadata, _, _) = score.checked
+    assert torch.equal(images[0], study[:, :, 3:7, 3:7])
+    assert torch.equal(seen_metadata[0], metadata)
+
+
+def _graded_execution(
+    config: EncoderExecution.Config | None = None,
+    *,
+    dtype: torch.dtype | None = None,
+) -> tuple[EncoderExecution, _RecordingScore]:
+    execution = (config or EncoderExecution.Config()).make()
+    score = _RecordingScore(
+        R7Score.Config(device="cpu", crop=4, chunk_size=64, dtype_autocast=dtype),
+    )
+    execution.bind([_Graded(), _Graded()], score=score)
+    return execution, score
+
+
+class _Graded(_Model):
+    """A fold that multiplies each finding's score by the finding's number."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.chunks: list[int] = []
+
+    @override
+    def forward(
+        self,
+        image: Tensor,
+        meta: Tensor,
+        mask: Tensor,
+        *,
+        chunk: int = 0,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        self.chunks.append(chunk)
+        value, states, binaries = super().forward(image, meta, mask, chunk=chunk)
+        return value * torch.arange(1, 13), states, binaries
+
+    @override
+    def state_readout(self, states: Tensor, binaries: Tensor) -> Tensor:
+        return super().state_readout(states, binaries) + binaries.mean()
+
+
+class _RecordingScore(R7Score):
+    """Record each checked forward: its encoder, inputs, and precision."""
+
+    def __init__(self, config: R7Score.Config) -> None:
+        super().__init__(config)
+        self.checked: list[tuple[object, Tensor, Tensor, Tensor, object]] = []
+
+    @override
+    def forward(
+        self,
+        model: FoldModel,
+        images: Tensor,
+        metadata: Tensor,
+        mask: Tensor,
+        *,
+        dtype: torch.dtype | None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        if isinstance(model, R7):
+            self.checked.append((model.enc, images, metadata, mask, dtype))
+        return super().forward(model, images, metadata, mask, dtype=dtype)
+
+
+def _square_study() -> tuple[Tensor, Tensor]:
+    """Return five ten-pixel windows, cropped to four, and their metadata."""
+    # EncoderExecution cuts its square crop at one offset, so its windows are square.
+    images = (torch.arange(5 * 3 * 10 * 10) % 251).to(torch.uint8)
+    return images.reshape(5, 3, 10, 10), torch.arange(5.0 * 9).reshape(5, 9)
+
+
+@pytest.mark.parametrize(("delta", "active"), [(0.0, True), (1.0, False)])
+def test_every_fold_scores_in_chunks_of_the_configured_size(
+    monkeypatch: pytest.MonkeyPatch,
+    delta: float,
+    active: bool,
+) -> None:
+    shifted = partial(_ShiftedEncoder, shift=delta, size=5)
+    monkeypatch.setattr(torch, "compile", shifted)
+    execution, _ = _graded_execution()
+    execution(*_square_study())
+    assert execution.active is active
+    for model in execution.models:
+        assert isinstance(model, _Graded)
+        assert set(model.chunks) == {64}
+
+
+def test_a_study_rescored_after_a_compiler_failure_keeps_its_chunk_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _compile)
+    execution, _ = _graded_execution()
+    study, metadata = _square_study()
+    execution(study, metadata)
+    execution.compiled[0] = _Encoder(fail=True)
+    # EncoderExecution scores one study at a time.
+    mask = torch.ones(1, 5, dtype=torch.bool)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        execution.folds[0](study[None].float(), metadata[None], mask, chunk=64)
+    assert not execution.active
+    model = execution.models[0]
+    assert isinstance(model, _Graded)
+    assert set(model.chunks) == {64}
+
+
+def test_the_check_scores_on_the_scoring_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _compile)
+    execution, _ = _graded_execution()
+    execution.score = _MetaScore(R7Score.Config(device="meta", crop=4, chunk_size=32))
+    execution(*_square_study())
+    assert execution.active
+
+
+class _MetaScore(R7Score):
+    """Require every input on the ``meta`` device, which computes nothing."""
+
+    @override
+    def forward(
+        self,
+        model: FoldModel,
+        images: Tensor,
+        metadata: Tensor,
+        mask: Tensor,
+        *,
+        dtype: torch.dtype | None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        del model, dtype
+        assert images.is_meta
+        assert metadata.is_meta
+        assert mask.is_meta
+        # R7Score scores one study at a time.
+        return torch.zeros(1, 12), torch.zeros(1, 12, 8), torch.zeros(1, 13)
+
+
+def test_probe_inputs_repeat_and_leave_the_global_rng(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _compile)
+    before = torch.get_rng_state()
+    probes: list[Tensor] = []
+    for _ in range(2):
+        execution, score = _graded_execution()
+        execution(*_square_study())
+        probes.append(score.checked[0][1])
+    assert torch.equal(torch.get_rng_state(), before)
+    assert torch.equal(*probes)
+    assert (int(probes[0].min()), int(probes[0].max())) == (0, 255)
+
+
+def test_the_first_study_receipt_records_the_largest_finding_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shifted = partial(_ShiftedEncoder, shift=0.0625, size=5)
+    monkeypatch.setattr(torch, "compile", shifted)
+    execution, _ = _graded_execution()
+    execution.eager = [_Encoder(0.125) for _ in execution.models]
+    execution(*_square_study())
+    gaps = [
+        _logistic((0.125 + 0.0625) * number) - _logistic(0.125 * number)
+        for number in range(1, 13)
+    ]
+    assert execution.receipt["study_dlogit"] == 0.0625 * 12
+    assert execution.receipt["study_dprob"] == round(max(gaps), 7)
+    assert execution.receipt["fp32_err_compiled"] == round(max(gaps), 7)
+    assert execution.receipt["fp32_err_eager"] == 0.0
+    assert not execution.active
+
+
+class _ShiftedEncoder(_Encoder):
+    """A compiled encoder that differs on inputs of one length."""
+
+    def __init__(
+        self,
+        encoder: _Encoder,
+        *,
+        shift: float,
+        size: int,
+        **settings: object,
+    ) -> None:
+        del settings
+        super().__init__(encoder.delta)
+        self.shift, self.size = shift, size
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return super().forward(x) + self.shift * (x.shape[1] == self.size)
+
+
+@pytest.mark.parametrize(("reference", "active"), [(0.0095, True), (0.0075, False)])
+def test_a_compiled_gap_may_exceed_the_eager_one_by_the_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+    reference: float,
+    active: bool,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _real_difference)
+    execution = _execution()
+    execution.score = _InspectScore(
+        R7Score.Config(
+            device="cpu",
+            crop=4,
+            chunk_size=64,
+            dtype_autocast=torch.bfloat16,
+        ),
+        reference=reference,
+    )
+    execution(torch.zeros(5, 3, 6, 4, dtype=torch.uint8), torch.zeros(5, 9))
+    assert execution.active is active
+    assert execution.receipt["fp32_err_eager"] == round(_logistic(reference) - 0.5, 7)
+
+
+def test_the_synthetic_receipt_keeps_the_largest_gap_over_every_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shifted = partial(_ShiftedEncoder, shift=0.01, size=32)
+    monkeypatch.setattr(torch, "compile", shifted)
+    execution, _ = _graded_execution()
+    execution(*_square_study())
+    gap = _logistic(0.01 * 12) - 0.5
+    assert execution.receipt["synthetic_dlogit"] == pytest.approx(0.01 * 12)
+    assert execution.receipt["synthetic_dprob"] == pytest.approx(gap, abs=1e-6)
+    assert execution.receipt["study_dprob"] == 0.0
+    assert execution.active
+
+
+def test_encoders_nonfinite_alike_are_compared_on_the_study_then_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _nonfinite)
+    execution, _ = _graded_execution()
+    for model in execution.models:
+        model.enc = _Encoder(math.nan)
+    execution.eager = [model.enc for model in execution.models]
+    result = execution(*_square_study())
+    assert not execution.active
+    error = execution.receipt["fp32_err_compiled"]
+    assert isinstance(error, float)
+    assert math.isnan(error)
+    assert torch.isnan(result.logits).all()
+
+
+def test_encoders_compile_once_with_the_declared_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compiled_with: list[dict[str, object]] = []
+
+    def compiled(encoder: _Encoder, **settings: object) -> _Encoder:
+        compiled_with.append(settings)
+        return _Encoder(encoder.delta)
+
+    monkeypatch.setattr(torch, "compile", compiled)
+    settings = {"backend": "eager", "dynamic": True, "mode": "reduce-overhead"}
+    config = EncoderExecution.Config(
+        backend="eager",
+        dynamic=True,
+        mode="reduce-overhead",
+    )
+    execution, _ = _graded_execution(config)
+    for _ in range(2):
+        execution(*_square_study())
+    assert compiled_with == [settings] * 2
+
+
+def test_an_unknown_backend_falls_back_to_the_eager_encoders() -> None:
+    config = EncoderExecution.Config(backend="no-such-backend")
+    execution, _ = _graded_execution(config)
+    execution(*_square_study())
+    assert not execution.active
+    assert "no-such-backend" in str(execution.receipt["fallback"])
+
+
+def test_rebinding_scores_and_checks_the_new_folds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _compile)
+    execution = _execution()
+    study = torch.zeros(5, 3, 6, 4, dtype=torch.uint8), torch.zeros(5, 9)
+    execution(*study)
+    released, encoders = execution.models, execution.eager
+    receipt, opening = execution.receipt, dict(execution.receipt)
+    rebound = [_Model(), _Model()]
+    for model, delta in zip(rebound, (0.5, 0.75), strict=True):
+        model.enc = _Encoder(delta)
+    for _ in range(2):
+        execution.bind(rebound, score=execution.scorer())
+        assert not execution.receipt["checked"]
+        assert execution(*study).logits[:, 0].tolist() == [0.5, 0.75]
+        assert _compiled_scores(execution) == [0.5, 0.75]
+    assert [model.enc for model in released] == encoders
+    assert receipt == opening
+
+
+def _compiled_scores(execution: EncoderExecution) -> list[float]:
+    """Return each fold's score under autocast, where the compiled encoder runs."""
+    # EncoderExecution scores one study of square crops at a time.
+    image, meta = torch.zeros(1, 5, 3, 4, 4), torch.zeros(1, 5, 9)
+    mask = torch.ones(1, 5, dtype=torch.bool)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        return [
+            float(fold(image, meta, mask, chunk=64)[0][0, 0])
+            for fold in execution.folds
+        ]
+
+
+def test_the_receipt_bounds_the_length_of_a_compiler_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failed(encoder: _Encoder, **settings: object) -> _Encoder:
+        del encoder, settings
+        raise RuntimeError("x" * 1_000)
+
+    monkeypatch.setattr(torch, "compile", failed)
+    execution, _ = _graded_execution()
+    execution(*_square_study())
+    assert len(str(execution.receipt["fallback"])) == 400
 
 
 def test_eager_execution_keeps_all_four_complete_readouts() -> None:
@@ -426,8 +850,8 @@ def test_compiled_finiteness_pattern_must_match_eager(
     assert "finiteness" in str(execution.receipt["fallback"])
 
 
-def _nonfinite(encoder: _Encoder, *, dynamic: bool, mode: str) -> _Encoder:
-    del encoder, dynamic, mode
+def _nonfinite(encoder: _Encoder, **settings: object) -> _Encoder:
+    del encoder, settings
     return _Encoder(float("nan"))
 
 
@@ -915,6 +1339,31 @@ def test_bad_state_features_preserve_model_and_fluid_probabilities(
     logits[0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
         postprocess(logits, states, None)
+
+
+@pytest.mark.parametrize(
+    ("intercept", "logit", "expected"),
+    [
+        (-3.0, 0.5, 1 / (1 + math.exp(2.5))),
+        (-0.5, 0.5, 0.5),
+        (-1e3, 0.5, 0.0),
+        (1e3, 0.5, 1.0),
+    ],
+)
+def test_stackers_read_logits_of_either_sign_and_any_size(
+    tmp_path: Path,
+    intercept: float,
+    logit: float,
+    expected: float,
+) -> None:
+    config = postprocess_assets(tmp_path)
+    for field, value in (("b0", intercept), ("b_z", 1.0), ("b_miss", 0.0)):
+        _change(_path(config.fluid_file), ("classes", "Effusion", field), value)
+    logits = torch.full((4, 12), logit)
+    result = config.make()(logits, torch.zeros(4, 84), None)
+    assert not result.failures
+    effusion = result.probabilities.item(FINDINGS.index("Effusion"))
+    assert effusion == pytest.approx(expected, rel=1e-14)
 
 
 def test_asset_layout_prior_and_stacker_overlap_are_verified(tmp_path: Path) -> None:
@@ -1526,6 +1975,89 @@ def test_native_recipe_writes_every_stage_and_final_submission(
     ]
 
 
+def test_a_run_records_its_config_assets_and_failed_studies(tmp_path: Path) -> None:
+    config = _recipe(tmp_path)
+    config.working_dir = tmp_path / "runs" / "first"
+    recipe = config.make()
+    recipe.run()
+    output = Path(config.working_dir)
+    printed = recipe.config.pformat(hide_default_values=False)
+    assert (output / "config.txt").read_text().rstrip() == printed
+    run = json_loads((output / "run_receipt.json").read_text(), _RunReceipt)
+    for file in (
+        config.raptor384.checkpoint.file,
+        config.raptor224.checkpoint.file,
+        *(state.file for state in config.r7.checkpoints),
+        config.r7.side_checkpoint.file,
+        config.r7.anatomy_checkpoint.file,
+        config.r7.postprocess.fluid_file,
+        config.r7.postprocess.state_file,
+        config.r7.postprocess.spec_file,
+    ):
+        asset = {"path": str(file.path), "sha256": file.sha256}
+        assert asset in run["metadata"]["assets"]
+    blend = json_loads((output / "blend_receipt.json").read_text(), _BlendReceipt)
+    assert blend == {
+        "weights": to_plain(recipe.config.blend),
+        "raptor384_failed": 0,
+        "raptor224_failed": 0,
+        "ours_failed": 1,
+    }
+
+
+class _RunMetadata(TypedDict):
+    assets: list[dict[str, str]]
+
+
+class _RunReceipt(TypedDict):
+    metadata: _RunMetadata
+
+
+class _BlendReceipt(TypedDict):
+    weights: object
+    raptor384_failed: int
+    raptor224_failed: int
+    ours_failed: int
+
+
+@pytest.mark.parametrize("seconds", [None, 1e-6])
+def test_each_stage_records_the_studies_it_scored_within_the_budget(
+    tmp_path: Path,
+    seconds: float | None,
+) -> None:
+    config = _recipe(tmp_path)
+    if seconds is not None:
+        config.budget.seconds, config.budget.clock = seconds, lambda: 0.0
+    config.make().run()
+    for name, scored in (
+        ("raptor", ["study", "empty"]),
+        ("raptor224", ["study", "empty"]),
+        ("submission", ["study"]),
+    ):
+        path = Path(config.working_dir) / f"{name}_receipt.json"
+        receipt = json_loads(path.read_text(), _StageReceipt)
+        assert receipt["scored_studies"] == scored
+        assert (receipt["rows"], receipt["scored"]) == (2, len(scored))
+        assert set(receipt["failures"]) == {"study", "empty"} - set(scored)
+        late = any("deadline" in cause for cause in receipt["failures"].values())
+        assert late is (name == "submission" and seconds is not None)
+
+
+class _StageReceipt(TypedDict):
+    rows: int
+    scored: int
+    scored_studies: list[str]
+    failures: dict[str, str]
+
+
+def test_the_output_may_not_alias_a_released_file(tmp_path: Path) -> None:
+    config = _recipe(tmp_path)
+    config.working_dir = tmp_path / "alias"
+    os.link(tmp_path / "fold0.pt", config.working_dir)
+    with pytest.raises(ValueError, match="alias"):
+        config.make().run()
+
+
 def _competition(root: Path, *, ids: list[str], sample: list[str]) -> StudyData:
     """Write competition CSVs without series rows and read them as study data."""
     with (root / "test.csv").open("w", newline="") as handle:
@@ -1564,9 +2096,30 @@ def test_r7_controller_orders_studies_by_file_count_and_interleaves_halves(
         raise OSError("Frozen worker failure.")
 
     monkeypatch.setattr(data, "load", load)
-    assert not r7_stage_config(tmp_path).make()(data).scored.any()
+    result = r7_stage_config(tmp_path).make()(data)
+    assert not result.scored.any()
+    assert np.equal(result.values, 0.5).all()
     # Descending file counts alpha, zeta, beta, empty; even positions run first.
     assert calls == ["alpha", "beta", "zeta", "empty"]
+
+
+def test_a_study_without_files_runs_after_one_with_a_single_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _competition(tmp_path, ids=["absent", "single"], sample=["single", "absent"])
+    directory = tmp_path / "test_series" / "single" / "series"
+    directory.mkdir(parents=True)
+    (directory / "0.dcm").touch()
+    calls: list[str] = []
+
+    def load(uid: str) -> StudyInputs:
+        calls.append(uid)
+        raise OSError("Frozen worker failure.")
+
+    monkeypatch.setattr(data, "load", load)
+    r7_stage_config(tmp_path).make()(data)
+    assert calls == ["single", "absent"]
 
 
 def test_mean_fill_and_decimal_csv_follow_the_sample_order(tmp_path: Path) -> None:
@@ -1705,12 +2258,13 @@ def test_prediction_reader_checks_complete_identity_and_column_order(
     path.write_text("StudyInstanceUID,wrong\nstudy,0.5\n")
     with pytest.raises(ValueError, match="columns differ"):
         _read_scores(path, data=data)
-    with path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["StudyInstanceUID", *data.labels])
-        writer.writerows([["study", *([0.5] * 12)]] * 2)
-    with pytest.raises(ValueError, match="rows differ"):
-        _read_scores(path, data=data)
+    for studies in (("study", "study"), ("study", "empty", "study")):
+        with path.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["StudyInstanceUID", *data.labels])
+            writer.writerows([[uid, *([0.5] * 12)] for uid in studies])
+        with pytest.raises(ValueError, match="rows differ"):
+            _read_scores(path, data=data)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), -0.1, 1.1])
@@ -1776,7 +2330,7 @@ def test_monotone_incorrect_ordinal_csvs_fail_for_either_arm(
     raw[:, constant_column] = 0.2
     parsed, ranks = _rank_csvs(tmp_path, raw=raw)
     incorrect = ranks / 2
-    with pytest.raises(RuntimeError, match=arm + r"_raw_vs_sub.*submission ranks"):
+    with pytest.raises(RuntimeError, match=rf"^{arm}_raw_vs_sub .*submission ranks"):
         _correlations(
             parsed,
             raw224=parsed,
@@ -1846,7 +2400,7 @@ def test_undefined_correlations_cannot_mask_finite_rank_failures(
     raw[:, constant_column] = 0.5
     parsed, ranks = _rank_csvs(tmp_path, raw=raw)
     reversed_ranks = ranks[::-1].copy()
-    with pytest.raises(RuntimeError, match=arm + r"_raw_vs_sub.*submission ranks"):
+    with pytest.raises(RuntimeError, match=rf"^{arm}_raw_vs_sub .*submission ranks"):
         _correlations(
             parsed,
             raw224=parsed,

@@ -14,6 +14,7 @@ import pytest
 
 from priml.baselines.imagenet.data import NUM_CLASSES, NUM_TRAIN_SAMPLES
 from priml.baselines.imagenet.scripts import prepare_data
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 SYNSETS: Final = ("n00000000", "n00000001", "n00000002")
@@ -204,6 +205,12 @@ def test_main_help_shows_description(capsys: pytest.CaptureFixture[str]) -> None
         "Verify an extracted ImageNet and write its validation labels beside it."
         in capsys.readouterr().out.splitlines()
     )
+
+
+def test_main_help_works_without_a_module_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, prepare_data, prepare_data.main)
 
 
 if __name__ == "__main__":

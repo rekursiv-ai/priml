@@ -156,6 +156,20 @@ def test_passes_fill_bins_longest_first_each_into_the_last_bin_while_it_fits() -
     ]
     assert batch.positions.tolist() == [[0, 1, 2, 3, 0], [0, 1, 2, 0, 0]]
     assert batch.frame.tolist() == [[0, 0, 0, 1, 0], [4, 0, 5, 2, 3]]
+    led = contexts.previous_actions.long()
+    assert batch.action.tolist() == [
+        [0, 0, int(led[0, 1]), 0, 0],
+        [0, int(led[2, 1]), 0, 0, 0],
+    ]
+    assert batch.cu_seqlens.tolist() == [0, 4, 5, 8, 9, 10]
+    assert dict(zip(batch.steps.tolist(), batch.reads.tolist(), strict=True)) == {
+        0: 1,
+        1: 3,
+        2: 8,
+        3: 9,
+        4: 5,
+        5: 7,
+    }
 
 
 def test_equal_passes_keep_their_order_however_many() -> None:
@@ -172,6 +186,37 @@ def test_equal_passes_keep_their_order_however_many() -> None:
     plan = plan_replay(contexts, bin_tokens=2 * steps, pass_tokens=2 * steps)
     (batch,) = plan.batches
     assert batch.frame.tolist() == [list(range(2 * steps))]
+
+
+def test_a_plan_lies_on_its_frames_device() -> None:
+    """``meta`` stands in for a GPU: the plan is laid out on the host, then moved."""
+    meta = torch.device("meta")
+    contexts = _contexts(REFILL)
+    contexts = dataclasses.replace(
+        contexts,
+        cells=contexts.cells.to(meta),
+        aux=contexts.aux.to(meta),
+        prefix_cells=contexts.prefix_cells.to(meta),
+        prefix_aux=contexts.prefix_aux.to(meta),
+    )
+    plan = plan_replay(contexts, bin_tokens=1, pass_tokens=16)
+    assert (plan.rows, plan.steps) == (3, 8)
+    assert (plan.frame_cells.device, plan.frame_aux.device) == (meta, meta)
+    for batch in plan.batches:
+        layout = {
+            entry.name: cast("torch.Tensor", getattr(batch, entry.name))
+            for entry in fields(batch)
+        }
+        assert {tensor.device for tensor in layout.values()} == {meta}
+        assert {name: tensor.dtype for name, tensor in layout.items()} == {
+            "kind": torch.uint8,
+            "frame": torch.int64,
+            "action": torch.int64,
+            "positions": torch.int64,
+            "cu_seqlens": torch.int32,
+            "reads": torch.int64,
+            "steps": torch.int64,
+        }
 
 
 @pytest.mark.parametrize("bin_tokens", [1, 30], ids=["longest-pass", "wide"])
@@ -235,14 +280,103 @@ def test_the_backward_is_the_vector_jacobian_product_of_the_forward(
     assert all(reference.get_parameter(name).grad is None for name in untrained)
 
 
+def test_a_joint_copy_tapping_below_the_last_block_trains_to_its_tap(
+    model: WorldModel,
+) -> None:
+    contexts = _contexts(REFILL)
+    joint = JointWorldModel(model, layers=1, replay=_replay())
+    replay = joint.forward(contexts)
+    grad = torch.randn(
+        replay.features.shape,
+        generator=torch.Generator().manual_seed(2),
+    )
+    joint.backward(replay, grad)
+    reference = copy.deepcopy(model).requires_grad_()
+    want = context_reference(reference, contexts, layers=1)
+    (want * grad).sum().backward()
+    torch.testing.assert_close(replay.features, want.detach(), rtol=0, atol=2e-6)
+    names = joint.weights()
+    assert set(names) == {
+        name for name, p in reference.named_parameters() if p.grad is not None
+    }
+    for (name, weight), leaf in zip(names.items(), joint.parameters(), strict=True):
+        gradient = reference.get_parameter(name).grad
+        assert gradient is not None
+        assert leaf.grad is not None, name
+        torch.testing.assert_close(
+            leaf.grad.view(weight.shape),
+            gradient,
+            rtol=0,
+            atol=1e-5 * float(gradient.abs().max()),
+            msg=name,
+        )
+
+
+def test_the_encoder_sees_whole_micro_batches_and_the_replay_only_real_frames(
+    model: WorldModel,
+) -> None:
+    replay = _replay()
+    encode = replay.kernels.encode
+    shapes: list[torch.Size] = []
+
+    def noting(
+        model: WorldModel,
+        encoder: FrameEncoder,
+        cells: Tensor,
+        aux: Tensor,
+    ) -> Tensor:
+        shapes.append(cells.shape)
+        return encode(model, encoder, cells, aux)
+
+    replay.kernels = dataclasses.replace(replay.kernels, encode=noting)
+    replayed = replay.forward(model, _contexts(REFILL), layers=1)
+    frames = len(replayed.plan.frame_cells)
+    assert frames % 5
+    assert shapes == [(5, 3, 8)] * (frames // 5 + 1)
+    assert replayed.frames.shape == (frames, 36)
+
+
+def test_a_context_may_reach_a_full_prefixs_first_slot() -> None:
+    lengths = torch.tensor(((SLOTS + 1, SLOTS + 2), (1, 2)))
+    contexts = random_contexts(
+        lengths,
+        torch.zeros_like(lengths, dtype=torch.bool),
+        schema=small_schema(),
+        slots=SLOTS,
+        counts=torch.tensor((SLOTS, 0)),
+        seed=7,
+    )
+    plan = plan_replay(contexts, bin_tokens=1, pass_tokens=16)
+    assert plan.passes == 2
+    assert len(plan.frame_cells) == SLOTS + 2 + 2
+
+
+def test_a_replay_clamps_actions_into_the_table_as_the_actor_does(
+    model: WorldModel,
+) -> None:
+    features: dict[int, Tensor] = {}
+    for action in (-7, 0, 1, 41, 42, 99):
+        contexts = _contexts(REFILL)
+        contexts.previous_actions.fill_(action)
+        contexts.prefix_previous_actions.fill_(action)
+        features[action] = _replay().forward(model, contexts, layers=1).features
+    assert torch.equal(features[-7], features[0])
+    assert torch.equal(features[99], features[42])
+    assert not torch.equal(features[0], features[1])
+    assert not torch.equal(features[41], features[42])
+
+
 def test_a_window_of_some_rows_replays_as_those_rows_of_the_whole(
     model: WorldModel,
 ) -> None:
     contexts = _contexts(REFILL)
     replay = _replay()
     whole = replay.forward(model, contexts, layers=2).features
-    part = replay.forward(model, contexts.rows(1, 2), layers=2).features
-    torch.testing.assert_close(part, whole[1:3], rtol=0, atol=2e-6)
+    for offset, count in ((1, 2), (0, 2)):
+        rows = contexts.rows(offset, count)
+        part = replay.forward(model, rows, layers=2).features
+        expected = whole[offset : offset + count]
+        torch.testing.assert_close(part, expected, rtol=0, atol=2e-6)
 
 
 def test_a_backward_through_no_pass_is_refused(model: WorldModel) -> None:
@@ -338,6 +472,7 @@ def test_the_trained_copy_publishes_into_its_source(model: WorldModel) -> None:
     """A fused QKV ensemble trains as its matrix of rows; the source keeps its shapes."""
     source = copy.deepcopy(model).requires_grad_(requires_grad=False)
     joint = JointWorldModel(source, layers=1, replay=_replay())
+    assert joint.source is source
     shapes = [tuple(leaf.shape) for leaf in joint.parameters()]
     assert (15 * 4, 36) in shapes
     assert all(len(shape) <= 2 for shape in shapes)

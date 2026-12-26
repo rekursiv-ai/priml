@@ -43,7 +43,7 @@ from priml.model.swiglu import (
     tanh,
 )
 from priml.testing import golden
-from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.bfb import assert_bfb_against_golden, host_agnostic_numerics
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -614,8 +614,8 @@ def test_split_gate_projection_casts_its_parameters_to_the_input(
     assert bias is not None
     with torch.no_grad():
         bias.copy_(torch.arange(1, 7) / 8)
-    gate = torch.matmul(x, weight[:3].T) + bias[:3].to(dtype)
-    hidden = torch.matmul(x, weight[3:].T) + bias[3:].to(dtype)
+    gate = nn.functional.linear(x, weight[:3], bias[:3].to(dtype))
+    hidden = nn.functional.linear(x, weight[3:], bias[3:].to(dtype))
     expected = ffn.down_proj(ffn.act(gate) * hidden)
     actual = ffn(x)
     assert actual.dtype == dtype
@@ -631,16 +631,18 @@ def test_split_gate_projection_matches_its_separate_biased_matmuls() -> None:
         init_weight_out=nn.init.ones_,
         split_gate_projection=True,
     ).make()
-    x = torch.randn(2, 3, 4)
+    x = weyl_randn(5, 7, 4)
     weight = ffn.up_proj.weight
     bias = ffn.up_proj.bias
     assert bias is not None
     with torch.no_grad():
-        bias.copy_(torch.arange(1, 7) / 8)
-    gate = torch.matmul(x, weight[:3].T) + bias[:3]
-    hidden = torch.matmul(x, weight[3:].T) + bias[3:]
-    expected = ffn.down_proj(ffn.act(gate) * hidden)
-    torch.testing.assert_close(ffn(x), expected, rtol=0, atol=0)
+        weight.copy_(weyl_randn(6, 4, salt=1))
+        bias.copy_(weyl_randn(6, salt=2))
+    with host_agnostic_numerics():
+        gate = nn.functional.linear(x, weight[:3], bias[:3])
+        hidden = nn.functional.linear(x, weight[3:], bias[3:])
+        expected = ffn.down_proj(ffn.act(gate) * hidden)
+        assert torch.equal(ffn(x), expected)
 
 
 @pytest.mark.parametrize(

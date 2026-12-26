@@ -365,8 +365,9 @@ class PuzzleBatches:
             torch.full_like(labels, -100),
             labels,
         )
-        puz_ids = np.asarray(np.take(self.puzzle_identifiers, puz_idx), dtype=np.int64)
-        puzzle_identifiers = torch.from_numpy(puz_ids.astype(np.int64)).to(self.device)
+        puzzle_identifiers = torch.from_numpy(
+            np.take(self.puzzle_identifiers, puz_idx).astype(np.int64),
+        ).to(self.device)
         spatial_tags = torch.from_numpy(self.spatial_tags[puz_idx].astype(np.int64)).to(
             self.device,
         )
@@ -482,6 +483,13 @@ class PuzzleData:
             raise ValueError(
                 f"epochs_per_iter must be positive, got {config.epochs_per_iter}.",
             )
+        eval_batch_size = (
+            config.batch_size
+            if config.eval_batch_size is None
+            else config.eval_batch_size
+        )
+        if min(config.batch_size, eval_batch_size) <= 0:
+            raise ValueError("Batch sizes must be positive.")
         self.dataset_dir = Path(config.working_dir)
         if config.num_puzzle_identifiers > 0:
             self._ensure_tree(config)
@@ -496,7 +504,7 @@ class PuzzleData:
                 )
         self.config = config
         self.batch_size = config.batch_size
-        self.eval_batch_size = config.eval_batch_size or config.batch_size
+        self.eval_batch_size = eval_batch_size
         self.rank, self.num_replicas = resolve_rank(config.rank, config.num_replicas)
         self.timer_epoch = CheckpointableStepTimer()
         """Passes over the data; ticked by the loop when the loader runs out."""
@@ -1629,7 +1637,6 @@ def _source_indices(
     source = selection.source
     sample_count = 0
     for row_idx, _ in enumerate(source.puzzle_names):
-        aug_start = _array_int(source.row_augmentation_starts, index=row_idx)
         aug_count = _array_int(source.row_augmentation_counts, index=row_idx)
         pair_count = _array_int(source.row_train_counts, index=row_idx)
         if selection.pair_selection == "both":
@@ -1874,8 +1881,6 @@ def _validate_runtime_config(config: ArcParquetData.Config) -> None:
         or config.p_translate > 1
     ):
         raise ValueError("p_translate must lie in [0, 1].")
-    if (config.rank < 0) != (config.num_replicas < 0):
-        raise ValueError("rank and num_replicas must both be set or both be -1.")
     if config.num_tasks is not None and config.num_tasks < 0:
         raise ValueError("num_tasks cannot be negative.")
     if config.num_instances is not None and config.num_instances < 0:

@@ -8,6 +8,7 @@ port's own round trip.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import Final
 
@@ -29,7 +30,6 @@ from priml.model.ae.latent_norm import ChannelLatentStats
 from priml.model.ae.vtp import (
     PUBLISHED,
     VTP,
-    _rotate_after_prefix,
     published_latent_norm,
     remap_hf_state_dict,
     vtp_base,
@@ -107,12 +107,18 @@ def _published_layout(state: dict[str, Tensor]) -> dict[str, Tensor]:
             if name.startswith(ours):
                 name = published + name.removeprefix(ours)
                 break
-        if ".mlp.up_proj." in name:
+        if ".ffn.up_proj." in name:
             gate, value = tensor.chunk(2)
-            out[prefix + name.replace(".mlp.up_proj.", ".mlp.w1.")] = gate.contiguous()
-            out[prefix + name.replace(".mlp.up_proj.", ".mlp.w2.")] = value.contiguous()
+            out[prefix + name.replace(".ffn.up_proj.", ".mlp.w1.")] = gate.contiguous()
+            out[prefix + name.replace(".ffn.up_proj.", ".mlp.w2.")] = value.contiguous()
             continue
-        out[prefix + name.replace(".mlp.down_proj.", ".mlp.w3.")] = tensor.contiguous()
+        for ours, published in (
+            (".attn.proj_qkv.", ".attn.qkv."),
+            (".attn.proj_out.", ".attn.proj."),
+            (".ffn.down_proj.", ".mlp.w3."),
+        ):
+            name = name.replace(ours, published)
+        out[prefix + name] = tensor.contiguous()
     return out
 
 
@@ -240,27 +246,11 @@ def test_remap_fuses_a_gate_named_up_to_its_last_marker() -> None:
         "trunk.a.mlp.w2.b.mlp.w2.weight": torch.zeros(3),
     }
     remapped = remap_hf_state_dict(state, half="encoder")
-    assert list(remapped) == ["a.mlp.w1.b.mlp.up_proj.weight"]
+    assert list(remapped) == ["a.mlp.w1.b.ffn.up_proj.weight"]
     assert torch.equal(
-        remapped["a.mlp.w1.b.mlp.up_proj.weight"],
+        remapped["a.mlp.w1.b.ffn.up_proj.weight"],
         torch.tensor([1, 1, 0, 0, 0.0]),
     )
-
-
-def test_rotation_reads_the_token_axis_from_the_end_at_any_rank() -> None:
-    """A rank-3 input rotates as the rank-4 input's first batch.
-
-    Heads, then 5 tokens of which the last 4 are rotated, 8 channels.
-    """
-    generator = torch.Generator().manual_seed(0)
-    x = torch.randn(2, 3, 5, 8, generator=generator)
-    rope = (
-        torch.randn(4, 8, generator=generator).to(torch.bfloat16),
-        torch.randn(4, 8, generator=generator).to(torch.bfloat16),
-    )
-    rotated = _rotate_after_prefix(x, rope=rope)
-    assert rotated.shape == x.shape
-    assert torch.equal(_rotate_after_prefix(x[0], rope=rope), rotated[0])
 
 
 def test_each_half_loads_only_its_own_tensors(tmp_path: Path) -> None:
@@ -386,6 +376,24 @@ def test_dtype_autocast_reaches_the_encoder_and_decode_casts_back() -> None:
     assert latent.dtype == torch.bfloat16
     assert tiny().make().encode(_image()).mode().dtype == torch.float32
     assert torch.equal(model.decode(latent), model.decode(latent.float()))
+
+
+def test_the_encoder_runs_under_the_configured_autocast_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tiny()
+    # Not the CPU's default autocast dtype, which would hide one left out.
+    config.dtype_autocast = torch.float16
+    model = config.make()
+    seen: list[torch.dtype] = []
+
+    def forward(pixels: Tensor) -> Tensor:
+        seen.append(torch.get_autocast_dtype(pixels.device.type))
+        return pixels
+
+    monkeypatch.setattr(model.encoder, "forward", forward)
+    model.encode(_image())
+    assert seen == [torch.float16]
 
 
 @pytest.mark.parametrize(
@@ -564,6 +572,25 @@ def test_each_half_places_its_forward_and_traces_on_meta(
     assert cost(selected, inputs).params == sum(p.numel() for p in module.parameters())
 
 
+@pytest.mark.parametrize(
+    ("half", "shape", "expected"),
+    [
+        ("encoder", (2, 3, 8, 12), (2, 4, 2, 3)),
+        ("decoder", (3, 4, 2, 5), (3, 3, 8, 20)),
+    ],
+)
+def test_each_half_runs_on_the_meta_device(
+    half: str,
+    shape: tuple[int, ...],
+    expected: tuple[int, ...],
+) -> None:
+    config = tiny()
+    selected = config.encoder if half == "encoder" else config.decoder
+    assert selected is not None
+    module = selected.make().to("meta")
+    assert module(torch.empty(shape, device="meta")).shape == expected
+
+
 def test_round_trip_places_its_forward() -> None:
     def decode_encode(module: nn.Module, image: Tensor) -> Tensor:
         assert isinstance(module, VTP)
@@ -612,11 +639,18 @@ def test_load_of_a_published_repository_takes_its_statistics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, revision = PUBLISHED["small"][:2]
+    sources: list[object] = []
 
-    monkeypatch.setattr("priml.model.ae.vtp.read_json", _published_small_config)
+    monkeypatch.setattr(
+        "priml.model.ae.vtp.read_json",
+        partial(_published_small_config, sources),
+    )
     monkeypatch.setattr(VTP.Config, "make", _built_config)
     loaded = VTP.load(repo, revision=revision)
     assert isinstance(loaded, VTP.Config)
+    assert sources == [
+        HubFile.Config(repo_id=repo, filename="config.json", revision=revision),
+    ]
     assert loaded.latent_norm == published_latent_norm("small")
     assert loaded.encoder is not None
     assert loaded.decoder is not None
@@ -632,9 +666,9 @@ def _built_config(config: VTP.Config) -> VTP.Config:
     return config
 
 
-def _published_small_config(source: object) -> dict[str, object]:
-    """Stand in for ``read_json``: the pinned VTP-Small ``config.json``."""
-    del source
+def _published_small_config(sources: list[object], source: object) -> dict[str, object]:
+    """Stand in for ``read_json``: record the source, return VTP-Small's ``config.json``."""
+    sources.append(source)
     return _json("vtp_small_config.json")
 
 

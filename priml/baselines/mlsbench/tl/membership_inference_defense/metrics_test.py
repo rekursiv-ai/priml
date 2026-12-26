@@ -49,12 +49,13 @@ def update(metric: MembershipInference, logits: torch.Tensor, split: str) -> Non
 
 def test_the_attack_publishes_accuracy_auc_gap_and_score() -> None:
     metric = MembershipInference.Config().make()
-    update(metric, torch.tensor([[2.0, 0.0], [0.0, 1.0]]), "test")
+    update(metric, torch.tensor([[2.0, 0.0], [0.0, 1.0], [0.0, 1.0]]), "test")
+    update(metric, torch.tensor([[1.0, 0.0]]), "test")
     update(metric, torch.tensor([[3.0, 0.0], [2.0, 0.0]]), "member")
     update(metric, torch.tensor([[1.0, 0.0], [0.0, 0.0]]), "nonmember")
     result = metric.compute()
     member, nonmember = metric.split_scores("member"), metric.split_scores("nonmember")
-    assert result["test_acc"] == 0.5
+    assert result["test_acc"] == (1 + 1) / (3 + 1)
     assert result["mia_auc"] == 1.0
     assert result["privacy_gap"] == pytest.approx(
         float(member.mean() - nonmember.mean()),

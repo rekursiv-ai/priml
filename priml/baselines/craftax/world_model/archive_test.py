@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import cast
 
 import dataclasses
+import os
 import re
 import struct
 import sys
@@ -105,19 +106,31 @@ def test_shard_round_trip_through_manifest(tmp_path: Path) -> None:
 
 
 def test_manifest_lists_shards_in_close_order(tmp_path: Path) -> None:
-    first = write_shard(
-        tmp_path,
-        index=0,
-        episodes=[_episode(3, seed=1)],
-        provenance={},
-    )
-    second = write_shard(
-        tmp_path,
-        index=1,
-        episodes=[_episode(4, seed=2)],
-        provenance={},
-    )
-    assert read_manifest(tmp_path) == [first, second]
+    lines = [
+        write_shard(
+            tmp_path,
+            index=index,
+            episodes=[_episode(3 + index, seed=index)],
+            provenance={},
+        )
+        for index in range(3)
+    ]
+    assert read_manifest(tmp_path) == lines
+
+
+def test_a_published_shard_and_its_directory_are_synced_to_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    synced: set[int] = set()
+
+    def record(fd: int) -> None:
+        synced.add(os.fstat(fd).st_ino)
+
+    monkeypatch.setattr(os, "fsync", record)
+    write_shard(tmp_path, index=0, episodes=[_episode(3, seed=1)], provenance={})
+    for path in (tmp_path, *tmp_path.iterdir()):
+        assert path.stat().st_ino in synced, path.name
 
 
 def test_leftover_temporary_files_are_ignored(tmp_path: Path) -> None:
@@ -140,7 +153,7 @@ def test_corrupted_shard_is_rejected(tmp_path: Path) -> None:
 
 def test_existing_shard_index_is_refused(tmp_path: Path) -> None:
     write_shard(tmp_path, index=0, episodes=[_episode(3, seed=1)], provenance={})
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match="shard-000000"):
         write_shard(tmp_path, index=0, episodes=[_episode(3, seed=2)], provenance={})
 
 
@@ -236,7 +249,7 @@ def test_summaries_and_corpora_are_written_untagged(tmp_path: Path) -> None:
     written = [*shard_dir.glob("*.meta.jsonl"), *corpora.iterdir()]
     assert len(written) == 4
     for path in written:
-        assert "py/" not in path.read_text(), path.name
+        assert '"py/' not in path.read_text(), path.name
 
 
 def _replay_episode(episode: Episode, *, snapshots: bytes) -> ReplayEpisode:
@@ -417,12 +430,28 @@ def test_origin_truncation_and_win_end_round_trip_in_a_version_2_record(
     ]
 
 
-def test_frame_shard_keeps_a_truncated_episodes_flag(tmp_path: Path) -> None:
-    episode = dataclasses.replace(_episode(30, seed=1), truncated=True)
+@pytest.mark.parametrize("origin", [b"", b"start"], ids=["reset", "branch"])
+def test_frame_shard_keeps_a_truncated_episodes_flag_and_origin(
+    tmp_path: Path,
+    origin: bytes,
+) -> None:
+    episode = dataclasses.replace(_episode(30, seed=1), truncated=True, origin=origin)
     line = write_shard(tmp_path, index=0, episodes=[episode], provenance={})
     (read,) = read_shard(tmp_path, line)
     assert read.truncated
-    assert read.origin == b""
+    assert read.origin == origin
+
+
+def test_a_token_frame_is_the_same_bytes_whatever_dtype_holds_its_columns() -> None:
+    episode = _episode(3, seed=1)
+    wide = dataclasses.replace(
+        episode,
+        cells=episode.cells.long(),
+        aux=episode.aux.long(),
+        reward=episode.reward.long(),
+        done=episode.done.long(),
+    )
+    assert token_frame(wide) == token_frame(episode)
 
 
 def test_a_replay_shards_frame_stored_episode_is_not_replayed(tmp_path: Path) -> None:
@@ -567,7 +596,7 @@ def test_a_stride_zero_line_over_a_replayed_episode_is_refused(tmp_path: Path) -
         read_shard(tmp_path, dataclasses.replace(line, snapshot_stride=0))
 
 
-def test_frames_longer_than_their_record_are_refused(tmp_path: Path) -> None:
+def test_frames_that_do_not_fit_their_record_are_refused(tmp_path: Path) -> None:
     line = write_shard(
         tmp_path,
         index=0,
@@ -575,9 +604,12 @@ def test_frames_longer_than_their_record_are_refused(tmp_path: Path) -> None:
         provenance={},
     )
     short, long = read_summaries(tmp_path, line)
-    mixed = dataclasses.replace(short, frames=long.frames)
+    outrunning = dataclasses.replace(short, frames=long.frames)
     with pytest.raises(ValueError, match="frames outrun its decisions"):
-        read_episodes(tmp_path, line, summaries=[mixed])
+        read_episodes(tmp_path, line, summaries=[outrunning])
+    falling_short = dataclasses.replace(long, frames=short.frames)
+    with pytest.raises(ValueError, match="buffer"):
+        read_episodes(tmp_path, line, summaries=[falling_short])
 
 
 @pytest.mark.parametrize(

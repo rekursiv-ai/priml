@@ -55,13 +55,18 @@ def test_exp001_changes_only_the_schedule(tmp_path: Path) -> None:
     assert fork.copy_tree().finalize() == base.copy_tree().finalize()
 
 
-@pytest.mark.parametrize(("factory", "learning_rate"), [(exp002, 3e-4), (exp003, 1e-3)])
+@pytest.mark.parametrize(
+    ("factory", "name", "learning_rate"),
+    [(exp002, "exp002", 3e-4), (exp003, "exp003", 1e-3)],
+)
 def test_rate_experiments_change_only_the_starting_rate(
     factory: Callable[[], Etth1TrainLoop.Config],
+    name: str,
     learning_rate: float,
 ) -> None:
     base = exp000()
     fork = factory()
+    assert fork.experiment_name == name
     assert fork.step.optimizer == PartialConfig(torch.optim.Adam, lr=learning_rate)
     adam = fork.step.optimizer
     assert isinstance(adam, PartialConfig)
@@ -169,6 +174,18 @@ def test_schedule_matches_source_epoch_boundaries() -> None:
     ]
     assert dlinear_type1(1 / 10 - 1e-6) == 1
     assert dlinear_type1(2 / 10 - 1e-6) == 1
+
+
+def test_smoke_shrinks_only_the_budget_and_geometry() -> None:
+    smoke, base = exp_smoke(), exp000()
+    assert smoke.experiment_name == "exp_smoke"
+    assert (smoke.max_epochs, smoke.max_steps, smoke.num_steps_eval) == (1, 3, 3)
+    assert smoke.eval_every_epoch is False
+    assert smoke.checkpointer is None
+    data = smoke.dataset
+    assert (data.seq_len, data.pred_len) == (5, 3)
+    assert (data.batch_size, data.eval_batch_size) == (2, 2)
+    assert smoke.step == base.step
 
 
 def test_smoke_runs_end_to_end(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from priml.baselines.craftax.world_model.capture.control import CaptureHaltedErr
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.scripts import freeze_corpus
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 
 
 def test_each_arm_takes_the_fewest_whole_shards_of_its_own_for_its_share(
@@ -60,6 +61,22 @@ def test_the_seed_fixes_each_split_and_arms_own_draw(tmp_path: Path) -> None:
     # Arms with equal shard counts must not draw the same shard positions.
     arm0, arm1 = ([(d.name, line.shard) for d, line in first[TRAIN, a]] for a in (0, 1))
     assert arm0 != arm1
+
+
+def test_the_two_splits_of_an_arm_are_drawn_apart(tmp_path: Path) -> None:
+    for split in (TRAIN, VALIDATION):
+        _publish(tmp_path, split=split, arm=0, decisions=[1] * 25)
+    selection = freeze_corpus.select_shards(
+        [tmp_path],
+        decisions=None,
+        shares=(1, 0, 0, 0),
+        seed=0,
+    )
+    train, val = (
+        [line.shard for _, line in selection[split, 0]] for split in (TRAIN, VALIDATION)
+    )
+    assert sorted(train) == sorted(val)
+    assert train != val
 
 
 def test_a_workers_early_shards_of_short_episodes_are_not_favoured(
@@ -183,6 +200,17 @@ def test_shares_name_four_nonnegative_arms(
         freeze_corpus.select_shards([tmp_path], decisions=100, shares=shares, seed=0)
 
 
+def test_a_corpus_of_no_decisions_is_refused(tmp_path: Path) -> None:
+    _mixture(tmp_path)
+    with pytest.raises(ValueError, match="decisions 0"):
+        freeze_corpus.select_shards(
+            [tmp_path / "a"],
+            decisions=0,
+            shares=(1, 1, 1, 1),
+            seed=0,
+        )
+
+
 def test_main_freezes_the_corpus_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -213,8 +241,24 @@ def test_main_freezes_the_corpus_once(
     out = capsys.readouterr().out
     assert "train arm 0: 3 shards, " in out
     assert "drawn with seed 7." in out
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=r"corpora/base\.json"):
         freeze_corpus.main()
+
+
+@pytest.mark.parametrize("flag", ["--all", "--corpus=c"])
+def test_main_needs_a_corpus_name_and_a_size(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["freeze_corpus.py", "root", flag])
+    with pytest.raises(SystemExit):
+        freeze_corpus.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(freeze_corpus.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 def test_main_parses_comma_separated_shares(
@@ -249,7 +293,7 @@ def test_main_freezes_every_published_shard_with_all(
     assert freeze_corpus.main() == 0
     entries = read_corpus(tmp_path / "a" / "corpora" / "full.json")
     assert len(entries) == 5 + 3 * 3 + 2 + 3
-    assert "train arm 0: 5 shards, 130 decisions" in capsys.readouterr().out
+    assert "train arm 0: 5 shards, 130 decisions (70.7%)" in capsys.readouterr().out
     monkeypatch.setattr(sys, "argv", [*argv[:-1], "--all", "--decisions=100"])
     with pytest.raises(SystemExit):
         freeze_corpus.main()

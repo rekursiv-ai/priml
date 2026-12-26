@@ -19,7 +19,7 @@ import torch
 
 from priml.model.lora import LoraLinear
 from priml.optimizers.composite import CompositeOptimizer
-from priml.optimizers.first_updates import FirstUpdates
+from priml.optimizers.first_updates import FirstUpdates, _hash, _sample
 from priml.optimizers.parameter_filter import matching
 from priml.testing.fixtures import single_rank_group
 
@@ -60,6 +60,18 @@ def test_a_run_that_learns_is_reported_once_and_left_alone(
     # Nothing watches any more, so a rate may later reach zero.
     optimizer.param_groups[0]["lr"] = 0.0
     _update(model, optimizer)
+
+
+def test_the_report_sizes_the_updates_against_the_parameters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    weight = nn.Parameter(torch.full((4,), 2.0))
+    optimizer = torch.optim.SGD([weight], lr=0.5)
+    FirstUpdates(nn.ParameterList([weight]), optimizer, updates=1)
+    weight.grad = torch.ones(4)
+    with caplog.at_level(logging.INFO):
+        optimizer.step()
+    assert "moved by 2.5e-01 of their size" in caplog.text
 
 
 def test_other_hooks_still_run_when_the_watch_ends() -> None:
@@ -109,6 +121,161 @@ def test_a_resumed_run_is_not_judged_by_its_first_updates() -> None:
     resumed.param_groups[0]["lr"] = 0.0
     for _ in range(4):
         _update(model, resumed)
+
+
+@pytest.mark.parametrize(
+    "gradient",
+    [[1.0, 1.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0], [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0]],
+)
+def test_a_parameter_whose_elements_move_alike_has_moved(gradient: list[float]) -> None:
+    weight = nn.Parameter(torch.ones(len(gradient)))
+    optimizer = torch.optim.SGD([weight], lr=0.5)
+    FirstUpdates(nn.ParameterList([weight]), optimizer, updates=1)
+    weight.grad = torch.tensor(gradient)
+    optimizer.step()
+    assert torch.equal(weight, 1 - 0.5 * weight.grad)
+
+
+@pytest.mark.parametrize("moved", [[1], [1, 2], [1, 3, 4_998, 4_999]])
+def test_a_step_by_few_elements_of_many_is_seen(moved: list[int]) -> None:
+    weight = nn.Parameter(torch.zeros(5_000))
+    optimizer = torch.optim.SGD([weight], lr=0.5)
+    FirstUpdates(nn.ParameterList([weight]), optimizer, updates=1)
+    weight.grad = torch.zeros(5_000)
+    weight.grad[moved] = 1.0
+    optimizer.step()
+    assert torch.count_nonzero(weight) == len(moved)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "bits"),
+    [
+        (torch.float16, torch.int16),
+        (torch.bfloat16, torch.int16),
+        (torch.float32, torch.int32),
+        (torch.float64, torch.int64),
+    ],
+)
+@pytest.mark.parametrize("change", [[0, 0, 1], [1, 1, 0], [1, -2, 1]])
+def test_a_change_of_bits_in_a_strided_frozen_weight_stops_the_run(
+    dtype: torch.dtype,
+    bits: torch.dtype,
+    change: list[int],
+) -> None:
+    weight = nn.Parameter(torch.ones(2))
+    frozen = nn.Parameter(torch.ones(2, 3_000, dtype=dtype).mT, requires_grad=False)
+    optimizer = torch.optim.SGD([weight], lr=0.5)
+    FirstUpdates(nn.ParameterList([weight, frozen]), optimizer, updates=1)
+    weight.grad = torch.ones(2)
+    frozen.detach().view(bits)[:3, 1] += torch.tensor(change, dtype=bits)
+    with pytest.raises(RuntimeError, match=r"1 .* moved though frozen, e\.g\. 1"):
+        optimizer.step()
+
+
+def test_the_hash_sums_the_published_splitmix64_sequence() -> None:
+    # The first five outputs for seed 1234567, https://rosettacode.org/wiki/
+    # Pseudo-random_numbers/Splitmix64, whose first state is one increment on.
+    outputs = (
+        6_457_827_717_110_365_317,
+        3_203_168_211_198_807_973,
+        9_817_491_932_198_370_423,
+        4_593_380_528_125_082_431,
+        16_408_922_859_458_223_821,
+    )
+    seeds = torch.full((5,), 1_234_567 - 0x61C8864680B583EB)
+    assert int(_hash(seeds)) % 2**64 == sum(outputs) % 2**64
+
+
+def test_the_hash_reads_every_element_once_across_its_pieces() -> None:
+    count = (1 << 20) + 2
+    alike = torch.arange(count) * 0x61C8864680B583EB
+    assert int(_hash(alike)) == 0
+    once = int(_hash(torch.tensor([1])))
+    assert (int(_hash(alike + 1)) - count * once) % 2**64 == 0
+
+
+def test_a_sample_is_at_most_1024_evenly_spaced_float32_values_on_the_host() -> None:
+    few = torch.arange(5.0, dtype=torch.bfloat16)
+    assert _sample(few).tolist() == [0, 1, 2, 3, 4]
+    many = torch.arange(2_049.0, dtype=torch.float16)
+    sample = _sample(many)
+    assert sample.dtype == torch.float32
+    assert torch.equal(sample, many[::3].float())
+    with FakeTensorMode():
+        assert _sample(torch.empty(5, device="cuda")).device.type == "cpu"
+
+
+def test_a_step_in_an_earlier_hashed_piece_alone_is_seen() -> None:
+    weight = nn.Parameter(torch.zeros((1 << 20) + 2, dtype=torch.float16))
+    optimizer = torch.optim.SGD([weight], lr=1.0)
+    FirstUpdates(nn.ParameterList([weight]), optimizer, updates=1)
+    weight.grad = torch.zeros_like(weight)
+    weight.grad[1] = -1.0
+    optimizer.step()
+    assert weight.nonzero().tolist() == [[1]]
+
+
+def test_a_value_that_moves_a_whole_hashed_piece_along_is_seen() -> None:
+    weight = nn.Parameter(torch.zeros((1 << 20) + 2, dtype=torch.float16))
+    weight.data[1] = 1.0
+    optimizer = torch.optim.SGD([weight], lr=1.0)
+    FirstUpdates(nn.ParameterList([weight]), optimizer, updates=1)
+    weight.grad = torch.zeros_like(weight)
+    weight.grad[1], weight.grad[-1] = 1.0, -1.0
+    optimizer.step()
+    assert weight.nonzero().tolist() == [[(1 << 20) + 1]]
+
+
+def test_a_swap_of_two_values_is_seen() -> None:
+    weight = nn.Parameter(torch.arange(5_000.0))
+    optimizer = torch.optim.SGD([weight], lr=1.0)
+    FirstUpdates(nn.ParameterList([weight]), optimizer, updates=1)
+    weight.grad = torch.zeros(5_000)
+    weight.grad[1], weight.grad[2] = -1.0, 1.0
+    optimizer.step()
+    assert weight[:4].tolist() == [0.0, 2.0, 1.0, 3.0]
+
+
+def test_a_frozen_nan_has_not_moved() -> None:
+    weight = nn.Parameter(torch.ones(3))
+    mask = nn.Parameter(torch.full((2,), float("nan")), requires_grad=False)
+    optimizer = torch.optim.SGD([weight], lr=0.5)
+    FirstUpdates(nn.ParameterList([weight, mask]), optimizer, updates=1)
+    weight.grad = torch.ones(3)
+    optimizer.step()
+    assert mask.isnan().all()
+
+
+def test_a_cast_that_loses_nothing_moves_no_frozen_parameter() -> None:
+    weight = nn.Parameter(torch.ones(3))
+    frozen = nn.Parameter(torch.randn(7, dtype=torch.float16), requires_grad=False)
+    model = nn.ParameterList([weight, frozen])
+    optimizer = torch.optim.SGD([weight], lr=0.5)
+    FirstUpdates(model, optimizer, updates=1)
+    model.to(torch.float32)
+    weight.grad = torch.ones(3)
+    optimizer.step()
+    assert frozen.dtype == torch.float32
+
+
+def test_a_cast_that_loses_nothing_is_not_learning() -> None:
+    weight = nn.Parameter(torch.randn(7, dtype=torch.float16))
+    model = nn.ParameterList([weight])
+    optimizer = torch.optim.SGD([weight], lr=0.0)
+    FirstUpdates(model, optimizer, updates=1)
+    model.to(torch.float32)
+    weight.grad = torch.ones(7)
+    with pytest.raises(RuntimeError, match=r"1 parameter\(s\) did not move"):
+        optimizer.step()
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_a_complex_parameter_is_refused_when_the_optimizer_is_built(
+    dtype: torch.dtype,
+) -> None:
+    model = nn.ParameterList([nn.Parameter(torch.ones(2, dtype=dtype))])
+    with pytest.raises(NotImplementedError):
+        _optimizer(model, lr=1e-2)
 
 
 def test_a_schedule_may_start_at_zero() -> None:

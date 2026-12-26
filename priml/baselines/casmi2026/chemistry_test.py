@@ -157,6 +157,62 @@ def test_clean_block_keeps_the_strongest_ties_in_encounter_order() -> None:
     )
 
 
+def test_clean_block_bounds_each_spectrum_by_its_own_precursor_and_base_peak() -> None:
+    offsets, mz, intensity = clean_block(
+        np.array([0, 3, 3, 5], dtype=np.int64),
+        mz=np.array([10.0, 20.0, 30.0, 10.0, 40.0]),
+        intensity=np.array([1.0, 4.0, 100.0, 0.06, 0.5]),
+        precursor=np.array([20.0, 50.0, 40.0]),
+        floor=0.1,
+        topk=2,
+        over=2.0,
+    )
+    assert offsets.tolist() == [0, 2, 2, 4]
+    assert mz.tolist() == [10.0, 20.0, 10.0, 40.0]
+    assert intensity.tolist() == [0.25, 1.0, float(np.float32(0.06 / 0.5)), 1.0]
+
+
+def test_a_peak_cap_among_equal_intensities_keeps_the_last_or_when_merging_the_first() -> (
+    None
+):
+    masses = np.arange(10, 50, dtype=np.float64)
+    tied = np.array([1.0, 2.0] * 20)
+    strongest = masses[1::2]
+    _, mz, _ = clean_block(
+        np.array([0, 40], dtype=np.int64),
+        mz=masses,
+        intensity=tied,
+        precursor=np.array([100.0]),
+        floor=0.0,
+        topk=7,
+        over=0.0,
+    )
+    assert mz.tolist() == strongest[-7:].tolist()
+    main = MainSearch.Config(max_peaks=7).make()
+    assert main.prepare((masses, tied))[0].tolist() == strongest[-7:].tolist()
+    merged = merge_main([(masses, tied)], tolerance=0.005, max_peaks=7)
+    assert merged[0].tolist() == strongest[:7].tolist()
+
+
+def test_peaks_of_equal_mass_keep_their_encounter_order() -> None:
+    tied = np.array([1.0, 2.0] * 20)
+    values = np.arange(10, 50, dtype=np.float64)
+    ordered = np.concatenate([values[::2], values[1::2]]) / values.max()
+    _, mz, intensity = clean_block(
+        np.array([0, 40], dtype=np.int64),
+        mz=tied,
+        intensity=values,
+        precursor=np.array([100.0]),
+        floor=0.0,
+        topk=40,
+        over=0.0,
+    )
+    assert mz.tolist() == [1.0] * 20 + [2.0] * 20
+    assert intensity.tolist() == ordered.astype(np.float32).tolist()
+    merged = merge_main([(tied, values)], tolerance=0.0, max_peaks=None)
+    assert merged[1].tolist() == ordered.astype(np.float32).tolist()
+
+
 def test_instrument_labels_map_to_the_six_main_engine_families() -> None:
     labels = (
         None,
@@ -175,6 +231,10 @@ def test_instrument_labels_map_to_the_six_main_engine_families() -> None:
         "triple",
         "unmapped",
         "Orbitrap TOF",
+        "QFT",
+        "Hybrid FT",
+        "QIT",
+        "QqQ",
     )
     assert [instrument_family(label) for label in labels] == [
         5,
@@ -193,6 +253,10 @@ def test_instrument_labels_map_to_the_six_main_engine_families() -> None:
         4,
         5,
         1,
+        1,
+        1,
+        3,
+        4,
     ]
 
 
@@ -478,8 +542,26 @@ def test_complete_provided_pool_and_library_state(tmp_path: Path) -> None:
     ]
     assert library.order.tolist() == [3, 8, 0, 1, 2, 7, 4, 5, 6]
     assert np.array_equal(library.mass_sorted, np.sort(library.mass))
-    assert library.mode.dtype == np.int8
+    assert library.structure_mass.tolist() == [100.0, 100.001, 99.999, 150.0, 300.0]
+    assert library.mz.tolist() == [index / 8 + 10 for index in range(42)]
+    assert library.intensity.tolist() == [
+        float(np.float32(index % 5 + 1) / np.float32(5)) for index in range(42)
+    ]
+    assert library.library.tolist() == [0, 1, 2] * 3
+    assert library.mode.tolist() == [1, 1, -1, 1, -1, 1, -1, 1, 1]
+    assert library.instrument.tolist() == [0, 1, 2, 3, 4, 5, 0, 1, 2]
+    assert library.adduct.tolist() == list(range(9))
+    assert library.precursor.tolist() == [index / 8 + 101 for index in range(9)]
+    assert library.peak_count.tolist() == counts.tolist()
+    assert [
+        column.dtype for column in (library.library, library.mode, library.instrument)
+    ] == [np.int8] * 3
     assert library.adduct.dtype == np.int16
+    assert library.peak_count.dtype == pool.heavy_atoms.dtype == np.int32
+    assert pool.heavy_atoms.tolist() == list(range(1, 10))
+    assert pool.source.tolist() == [0, 1, 2] * 3
+    assert pool.source.dtype == np.int8
+    assert pool.train_sid.tolist() == [0, 1, 2, -1, -1, 3, 4, -1, -1]
     excluded = np.isin(np.arange(9), [1, 3])
     near = library.window(100.0, ppm=20.0)
     assert near.tolist() == [3, 8, 0, 1, 2, 7]
@@ -490,6 +572,8 @@ def test_complete_provided_pool_and_library_state(tmp_path: Path) -> None:
     assert not len(library.window(40.0, ppm=10.0, mode=1))
     assert pool.window(100.0, ppm=20.0).tolist() == [0, 1, 2]
     assert pool.window(150.0, ppm=10.0).tolist() == [4]
+    assert library.window(150.0, ppm=0.0).tolist() == [4]
+    assert pool.window(150.0, ppm=0.0).tolist() == [4]
     default = library.representatives()
     assert default.indices.tolist() == [3, 1, 2, 7, 4, 6, 5]
     assert default.sid.tolist() == [2, 0, 1, 1, 3, -1, 4]
@@ -500,6 +584,7 @@ def test_complete_provided_pool_and_library_state(tmp_path: Path) -> None:
     everything = np.ones(9, dtype=np.bool_)
     assert not len(library.representatives(excluded=everything, key="empty").indices)
     assert library.representatives(excluded=everything) is default
+    assert library.representatives(key="default") is default
     assert pool.fingerprints(np.array([8, 1, 2, 1], dtype=np.int64)).tolist() == [
         [1, 1, 0, 1, 0, 0, 0, 0, 1],
         [0, 0, 0, 1, 1, 0, 1, 0, 0],
@@ -522,6 +607,8 @@ def test_complete_provided_pool_and_library_state(tmp_path: Path) -> None:
         None,
         [0, 0, 0, 0, 0, 0, 1, 2, 1, 1],
     ]
+    assert vectors[0] is not None
+    assert vectors[0].dtype == np.int64
     assert library.representatives().indices is library.representatives().indices
     assert pool.formula_vector(0) is pool.formula_vector(0)
     assert pool.fingerprints(np.empty(0, dtype=np.int64)).shape == (0, 9)
@@ -705,6 +792,8 @@ def test_second_search_keeps_encounter_order_and_takes_the_better_shift() -> Non
     assert shifted.item(4) > direct.item(4)
     cleaned = search.clean_store(store, indices=candidates)
     assert cleaned.offsets.tolist() == [0, 3, 5, 5, 5, 8]
+    assert cleaned.mz.tolist() == [10, 20, 30, 110, 120, 20, 30, 40]
+    assert cleaned.mz.dtype == cleaned.intensity.dtype == np.float32
     assert np.array_equal(
         search.score_prepared(query, store=cleaned, start=1, stop=5, shifts=shifts[1:]),
         search.score(query, store=store, candidates=candidates[1:], shifts=shifts[1:]),
@@ -721,6 +810,18 @@ def test_merging_keeps_the_stronger_near_duplicate_then_caps_by_intensity() -> N
     assert _merged([([10], [2]), ([10.003, 30], [4, 8])]) == [[10.0, 30.0], [1.0, 1.0]]
     assert _merged([([10, 20, 30], [1, 3, 2])], maximum=1) == [[20.0], [1.0]]
     assert _merged([([3, 4], [0, 0])]) == _merged([]) == [[], []]
+    assert _merged([([10, 10.004], [0.5, 0.5])]) == [[later[0][0]], [1.0]]
+
+
+def test_a_merged_peak_absorbs_what_lies_strictly_within_the_tolerance_of_it() -> None:
+    survivor = float(np.float32(10.004))
+    assert _merged([([10, 10.004, 10.007], [1, 4, 2])]) == [[survivor], [1.0]]
+    masses, _ = merge_main(
+        [(np.array([10.0, 10.5]), np.ones(2))],
+        tolerance=0.5,
+        max_peaks=None,
+    )
+    assert masses.tolist() == [10.0, 10.5]
 
 
 def _merged(
@@ -820,6 +921,58 @@ def test_main_preparation_normalizes_reweights_low_entropy_and_caps_peaks() -> N
     assert _prepared([], MainSearch.Config()) == [[], []]
 
 
+@pytest.mark.parametrize("scale", [2.0**-10, 2.0**10])
+def test_the_floor_and_weights_are_relative_to_the_base_peak(scale: float) -> None:
+    mass = np.array([10.0, 11.0, 12.0])
+    intensity = np.array([1.0, 0.003, 0.0015])
+    main = MainSearch.Config().make()
+    expected = main.prepare((mass, intensity))
+    actual = main.prepare((mass, intensity * scale))
+    assert actual[0].tolist() == expected[0].tolist() == [10.0, 11.0]
+    assert actual[1].tolist() == expected[1].tolist()
+    second = SecondSearch.Config().make()
+    narrow = mass.astype(np.float32)
+    reference = second.prepare((narrow, intensity.astype(np.float32)))
+    scaled = second.prepare((narrow, (intensity * scale).astype(np.float32)))
+    assert scaled[0].tolist() == reference[0].tolist() == [10.0, 11.0]
+    assert scaled[1].tolist() == reference[1].tolist()
+
+
+def test_spectra_of_entropy_three_or_more_keep_their_linear_weights() -> None:
+    intensity = np.array([1.0, 2.0] * 15)
+    mass = np.arange(10, 40, dtype=np.float64)
+    linear = intensity / 45
+    assert -(linear * np.log(linear)).sum() > 3
+    main = MainSearch.Config().make().prepare((mass, intensity))[1]
+    np.testing.assert_allclose(main, linear, rtol=1e-15)
+    second = (
+        SecondSearch.Config()
+        .make()
+        .prepare((mass.astype(np.float32), intensity.astype(np.float32)))[1]
+    )
+    assert second.tolist() == linear.astype(np.float32).tolist()
+    assert second.dtype == np.float32
+
+
+def test_second_preparation_applies_its_power_and_optional_reweighting() -> None:
+    peaks = (np.array([10.0, 11.0], np.float32), np.array([4.0, 1.0], np.float32))
+    for power, expected in ((1.0, [4 / 5, 1 / 5]), (0.5, [2 / 3, 1 / 3])):
+        search = SecondSearch.Config(entropy_weight=False, power=power).make()
+        weights = search.prepare(peaks)[1]
+        assert weights.tolist() == np.array(expected, np.float32).tolist()
+
+
+def test_a_zero_floor_keeps_silent_peaks_without_spoiling_the_weights() -> None:
+    peaks = (np.array([10.0, 11.0], np.float32), np.array([2.0, 0.0], np.float32))
+    for search in (
+        MainSearch.Config(floor=0.0).make(),
+        SecondSearch.Config(floor=0.0).make(),
+    ):
+        masses, weights = search.prepare(peaks)
+        assert masses.tolist() == [10.0, 11.0]
+        assert weights.tolist() == [1.0, 0.0]
+
+
 def _prepared(intensity: list[float], config: MainSearch.Config) -> list[list[float]]:
     """Prepare peaks at masses 10, 11, ... and return masses and weights as lists."""
     values = np.array(intensity, np.float64)
@@ -859,6 +1012,7 @@ def test_unmatched_query_peaks_enter_both_mixtures_at_their_own_weight() -> None
     assert (
         main.score(query, store=direct, candidates=rows, shifts=np.array([10.0]))
     ).tolist() == expected
+    assert main.score(query, store=direct, candidates=rows).tolist() == expected
     search = SecondSearch.Config().make()
     prepared = search.prepare(
         (query[0].astype(np.float32), query[1].astype(np.float32)),
@@ -873,6 +1027,117 @@ def test_unmatched_query_peaks_enter_both_mixtures_at_their_own_weight() -> None
         ).tolist()
         == expected
     )
+
+
+def test_unmatched_candidate_peaks_enter_both_mixtures_at_their_own_weight() -> None:
+    expected = [float(np.float32(0.75 * math.log2(3) - 0.5))]
+    store, rows = spectrum_store([10.0, 20.0]), np.array([0], np.int64)
+    single = (np.array([10.0], np.float32), np.ones(1, np.float32))
+    main = MainSearch.Config().make()
+    assert main.score(single, store=store, candidates=rows).tolist() == expected
+    second = SecondSearch.Config().make()
+    assert second.score(single, store=store, candidates=rows).tolist() == expected
+
+
+def spectrum_store(*rows: list[float]) -> PeakStore:
+    """Hold equal-intensity spectra at the given masses."""
+    return PeakStore(
+        offsets=np.cumsum([0, *[len(row) for row in rows]]).astype(np.int64),
+        mz=np.concatenate([np.array(row, np.float32) for row in rows]),
+        intensity=np.ones(sum(len(row) for row in rows), np.float32),
+    )
+
+
+@pytest.mark.parametrize(("shift", "expected"), [(-0.5, [1.0, 0.0]), (0.5, [0.0, 1.0])])
+def test_precursor_shifts_are_searched_in_both_directions(
+    shift: float,
+    expected: list[float],
+) -> None:
+    query = (np.array([10.0], np.float32), np.ones(1, np.float32))
+    store, rows = spectrum_store([10.5], [9.5]), np.arange(2)
+    main = MainSearch.Config().make()
+    shifts = np.array([shift, shift])
+    hybrid = main.score(query, store=store, candidates=rows, shifts=shifts)
+    assert hybrid.tolist() == expected
+    second = SecondSearch.Config().make()
+    shifted = second.score(
+        query,
+        store=store,
+        candidates=rows,
+        shifts=shifts.astype(np.float32),
+    )
+    assert shifted.tolist() == expected
+
+
+def test_a_shift_within_rounding_carries_no_near_miss_into_the_tolerance() -> None:
+    query = (np.array([10.0], np.float32), np.ones(1, np.float32))
+    main = MainSearch.Config().make()
+    miss = main.config.tolerance_da + 5e-5
+    assert main.score(
+        query,
+        store=spectrum_store([10.0 + miss], [10.0 - miss]),
+        candidates=np.arange(2),
+        shifts=np.array([-9e-5, 9e-5]),
+    ).tolist() == [0.0, 0.0]
+    second = SecondSearch.Config().make()
+    miss = second.config.tolerance_da + 5e-4
+    assert second.score(
+        query,
+        store=spectrum_store([10.0 + miss], [10.0 - miss]),
+        candidates=np.arange(2),
+        shifts=np.array([-9e-4, 9e-4], np.float32),
+    ).tolist() == [0.0, 0.0]
+
+
+def test_a_neighbour_one_dalton_away_needs_a_shift_to_match() -> None:
+    query = (np.array([10.0], np.float32), np.ones(1, np.float32))
+    second = SecondSearch.Config().make()
+    store = spectrum_store([9.0], [11.0])
+    unshifted = second.score(query, store=store, candidates=np.arange(2))
+    assert unshifted.tolist() == [0.0, 0.0]
+
+
+def test_hybrid_search_credits_direct_and_shifted_peaks_together() -> None:
+    query = (np.array([10.0, 20.0]), np.ones(2))
+    actual = (
+        MainSearch.Config()
+        .make()
+        .score(
+            query,
+            store=spectrum_store([10.0, 15.0]),
+            candidates=np.array([0], np.int64),
+            shifts=np.array([5.0]),
+        )
+    )
+    assert actual.tolist() == [1.0]
+
+
+def test_heavy_peaks_match_within_ppm_in_the_main_engine_only() -> None:
+    query = (np.array([1024.0]), np.ones(1))
+    store, rows = spectrum_store([1024.015625], [1014.015625]), np.arange(2)
+    main = MainSearch.Config().make()
+    assert main.score(query, store=store, candidates=rows).tolist() == [1.0, 0.0]
+    assert main.score(
+        query,
+        store=store,
+        candidates=rows,
+        shifts=np.array([0.0, 10.0]),
+    ).tolist() == [1.0, 1.0]
+    assert main.similarity(query, (np.array([1024.015625]), np.ones(1))) == 1.0
+    second = SecondSearch.Config().make()
+    heavy = (np.array([16384.0], np.float32), np.ones(1, np.float32))
+    assert second.score(
+        heavy,
+        store=spectrum_store([16384.015625]),
+        candidates=rows[:1],
+    ).tolist() == [0.0]
+
+
+@pytest.mark.parametrize("neighbour", [9.5, 10.5])
+def test_peaks_exactly_at_the_tolerance_match(neighbour: float) -> None:
+    search = MainSearch.Config(tolerance_da=0.5).make()
+    query, other = (np.array([10.0]), np.ones(1)), (np.array([neighbour]), np.ones(1))
+    assert search.similarity(query, other) == 1.0
 
 
 def test_prepared_spectra_compare_without_narrowing_to_float32() -> None:
@@ -892,6 +1157,36 @@ def test_prepared_similarity_clips_a_rounded_excess_to_one() -> None:
     query = search.prepare((masses, np.array([6.0, 2.0])))
     near = search.prepare((masses, np.array([6.0, 2.0 + 2.0**-31])))
     assert search.similarity(query, near) == 1.0
+
+
+def test_a_wholly_shifted_near_copy_clips_a_rounded_excess_to_one() -> None:
+    search = MainSearch.Config().make()
+    hybrid = search.score(
+        (np.array([100.0, 200.0]), np.array([1.0, 1.0 + 2.0**-31])),
+        store=spectrum_store([105.0, 205.0]),
+        candidates=np.array([0], np.int64),
+        shifts=np.array([-5.0]),
+    )
+    assert hybrid.tolist() == [1.0]
+
+
+def test_disjoint_spectra_clip_a_rounded_deficit_to_zero() -> None:
+    search = MainSearch.Config().make()
+    query = (np.array([10.0, 20.0]), np.array([1.0, 1.0]))
+    other = (np.array([40.0, 50.0]), np.array([1.0, 7.0]))
+    assert search.similarity(search.prepare(query), search.prepare(other)) == 0.0
+    store = PeakStore(
+        offsets=np.array([0, 2], np.int64),
+        mz=other[0].astype(np.float32),
+        intensity=other[1].astype(np.float32),
+    )
+    hybrid = search.score(
+        query,
+        store=store,
+        candidates=np.array([0], np.int64),
+        shifts=np.array([100.0]),
+    )
+    assert hybrid.tolist() == [0.0]
 
 
 if __name__ == "__main__":

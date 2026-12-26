@@ -99,10 +99,10 @@ def test_writer_retains_duplicate_rows_full_layouts_and_empty_requests(
         source,
         output=destination,
         version=IDENTITY_RDKIT,
-        batch_rows=4,
+        batch_rows=1,
     )
     metadata = parquet.ParquetFile(destination / "molecules.parquet")
-    assert metadata.num_row_groups == 2
+    assert metadata.num_row_groups == len(smiles)
     rows = metadata.read().to_pylist()
     assert [row["smiles"] for row in rows] == smiles
     assert [row["parsed"] for row in rows] == [True] * 3 + [False] + [True] * 3

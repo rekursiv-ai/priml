@@ -13,6 +13,7 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 from treekle import from_plain
 
@@ -62,13 +63,18 @@ from torchvision import datasets, transforms
 
 
 class BasicBlock(nn.Module):
-    pass
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("block", torch.ones(1))
 
 
 class ResNet(nn.Module):
     def __init__(self, block, num_blocks, num_classes=10):
         super().__init__()
         self.conv = nn.Conv2d(3, 2, 3, padding=1)
+        self.stages = nn.ModuleList(
+            nn.ModuleList(block() for _ in range(count)) for count in num_blocks
+        )
         self.linear = nn.Linear(2, num_classes)
 
     def forward(self, x):
@@ -76,6 +82,8 @@ class ResNet(nn.Module):
 
 
 def build_model(model_name, num_classes, device):
+    if model_name not in ("resnet20", "resnet56", "vgg11"):
+        raise ValueError(model_name)
     return ResNet(BasicBlock, [1, 1, 1], num_classes).to(device)
 
 
@@ -133,7 +141,8 @@ def evaluate(model, test_loader, device):
 def train(args):
     torch.manual_seed(args.seed)
     train_loader, test_loader, num_classes = get_dataloaders(args.dataset, args.batch_size)
-    model = build_model(args.model, num_classes, torch.device("cpu"))
+    device = torch.device("cpu")
+    model = build_model(args.model, num_classes, device)
     optimizer = optim.SGD(model.parameters(), lr=args.lr, momentum=0.9,
                           weight_decay=args.weight_decay)
     compressor = Compressor(compress_ratio=args.compress_ratio)
@@ -151,8 +160,9 @@ def train(args):
                 param.grad.data = compressor.decompress(compressed, ctx)
             optimizer.step()
         if (epoch + 1) % 10 == 0 or epoch == 0 or epoch == args.epochs - 1:
-            best_acc = max(best_acc, evaluate(model, test_loader, None)[0])
-    test_acc, test_loss = evaluate(model, test_loader, None)
+            best_acc = max(best_acc, evaluate(model, test_loader, device)[0])
+            print(f"epoch={epoch + 1} best_acc={best_acc:.2f} so far")
+    test_acc, test_loss = evaluate(model, test_loader, device)
     best_acc = max(best_acc, test_acc)
     print(f"TEST_METRICS test_acc={test_acc:.2f} best_acc={best_acc:.2f}")
 
@@ -179,7 +189,7 @@ CLASSES: Final = {
         "        self.compress_ratio = compress_ratio\n        self.residuals = {}\n",
     ).replace(
         "        return [tensor.clone()], tensor.shape\n",
-        "        self.residuals[name] = tensor / 2\n"
+        "        self.residuals[name] = tensor * self.compress_ratio\n"
         "        return [tensor / 2], tensor.shape\n",
     ),
     "qsgd": COMPRESSOR.replace(
@@ -243,7 +253,7 @@ def test_a_stateful_compressor_records_its_residuals(tmp_path: Path) -> None:
     last = reference.COMPRESSION_STEPS - 1
     assert torch.equal(
         record["compressor/topk_ef/residual/weight"],
-        reference.fixed_gradients(last)["weight"] / 2,
+        reference.fixed_gradients(last)["weight"] * upstream.COMPRESS_RATIO,
     )
 
 
@@ -261,6 +271,42 @@ def test_lockstep_records_one_update_per_epoch(tmp_path: Path) -> None:
     assert record["lockstep/none/probe"].shape == (epochs, 2, vision_reference.CLASSES)
     assert len(states) == epochs
     assert not torch.equal(states[0]["conv.weight"], states[1]["conv.weight"])
+    for index in range(epochs):
+        torch.testing.assert_close(
+            record["lockstep/none/loss"][index],
+            torch.nn.functional.cross_entropy(
+                record["lockstep/none/logits"][index],
+                vision_reference.fixed_label(index),
+            ),
+        )
+
+
+def test_lockstep_trains_one_basic_block_per_stage(tmp_path: Path) -> None:
+    _, states = upstream.upstream_lockstep(scripts(tmp_path)["none"], "none")
+    blocks = [name for name in states[0] if name.endswith(".block")]
+    assert blocks == [f"stages.{stage}.0.block" for stage in range(3)]
+
+
+def test_lockstep_warms_up_for_the_lockstep_epochs(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["none"]
+    record, _ = upstream.upstream_lockstep(script, "none")
+    run = upstream.run_train(
+        script,
+        epochs=reference.LOCKSTEP_EPOCHS,
+        scripted=False,
+        warmup=reference.LOCKSTEP_WARMUP,
+    )
+    assert torch.equal(record["lockstep/none/loss"], torch.stack(run.losses))
+
+
+def test_a_scripted_run_reports_each_evaluated_epoch_once(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["none"]
+    run = upstream.run_train(script, epochs=12, scripted=True)
+    assert run.eval_epochs == [1, 10, 12, 12]
+    assert run.accuracies == [
+        100.0 * correct / vision_reference.SCRIPTED_TOTAL
+        for correct in vision_reference.SCRIPTED_CORRECT[:3]
+    ]
 
 
 def test_the_trace_sees_the_schedule_cadence_and_best_accuracy(
@@ -308,17 +354,42 @@ def test_the_trace_runs_at_the_scripts_own_argument_defaults(
 def test_metrics_run_the_scripts_evaluate(tmp_path: Path) -> None:
     record = upstream.upstream_metrics(scripts(tmp_path)["none"])
     assert record.keys() == {"metric/accuracy", "metric/loss"}
+    assert {value.dtype for value in record.values()} == {torch.float64}
     assert record["metric/loss"].item() > 0
+
+
+def network_size(
+    model: torch.nn.Module,
+    test_loader: object,
+    device: torch.device,
+) -> tuple[float, float]:
+    """Stand in for the script's ``evaluate``: the network's class and block counts."""
+    del test_loader, device
+    return len(model.get_parameter("linear.weight")), len(list(model.buffers()))
+
+
+def test_metrics_evaluate_the_shallowest_network(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["none"]
+    with mock.patch.object(script, "evaluate", network_size):
+        record = upstream.upstream_metrics(script)
+    assert record["metric/accuracy"].item() == vision_reference.CLASSES
+    assert record["metric/loss"].item() == len([1, 1, 1])
 
 
 def test_the_network_record_matches_the_ports_keys(tmp_path: Path) -> None:
     record, state = upstream.upstream_network(scripts(tmp_path)["none"], "exp004")
+    assert record["draws/exp004"].shape == (8,)
     assert set(record) == {
         "draws/exp004",
         "forward/exp004/train",
         "forward/exp004/eval",
     }
-    assert list(state) == ["conv.weight", "conv.bias", "linear.weight", "linear.bias"]
+    assert [name for name in state if not name.startswith("stages.")] == [
+        "conv.weight",
+        "conv.bias",
+        "linear.weight",
+        "linear.bias",
+    ]
 
 
 def test_loaders_and_transforms_read_the_synthetic_split(tmp_path: Path) -> None:
@@ -331,13 +402,11 @@ def test_loaders_and_transforms_read_the_synthetic_split(tmp_path: Path) -> None
     assert record["transform/exp000"].shape == reference.TEST_IMAGE_SHAPE
 
 
-def test_batches_come_from_the_scripts_two_worker_loaders(
-    tmp_path: Path,
+def requested_workers(
+    script: upstream.Script,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The script's own count: each worker seeds its own transforms, so the crops
-    # a pass draws depend on it. Recording the request avoids spawning workers.
-    script = scripts(tmp_path)["none"]
+) -> list[int]:
+    """Serve ``script``'s loaders in this process; return the counts it is asked for."""
     requested: list[int] = []
     get_dataloaders = script.get_dataloaders
 
@@ -354,10 +423,31 @@ def test_batches_come_from_the_scripts_two_worker_loaders(
         return get_dataloaders(dataset_name, batch_size, num_workers=0)
 
     monkeypatch.setattr(script, "get_dataloaders", recording)
+    return requested
+
+
+def test_batches_come_from_the_scripts_two_worker_loaders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The script's own count: each worker seeds its own transforms, so the crops
+    # a pass draws depend on it. Recording the request avoids spawning workers.
+    script = scripts(tmp_path)["none"]
+    requested = requested_workers(script, monkeypatch)
     train, evaluation = upstream.upstream_batches(script, "cifar10")
     assert requested == [2]
     assert [set(batch) for batch in train[0]] == [{"media", "label"}] * 4
     assert [set(batch) for batch in evaluation[0]] == [{"media", "label"}]
+
+
+def test_draws_are_counted_with_the_loaders_in_this_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    variants = scripts(tmp_path)
+    requested = requested_workers(variants["none"], monkeypatch)
+    upstream.upstream_sites(variants["none"], variants["qsgd"])
+    assert requested == [0]
 
 
 def test_the_sites_name_the_edit_not_its_scratch_directory(tmp_path: Path) -> None:

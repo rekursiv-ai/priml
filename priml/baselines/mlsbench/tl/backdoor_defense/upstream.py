@@ -13,7 +13,6 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 from unittest import mock
 
@@ -245,7 +244,7 @@ def variants(root: Path, scratch: Path) -> dict[str, Upstream]:
                 edits=EDITS,
             )
         )
-        with _defense_module(defense):
+        with upstream.importable_module("custom_backdoor_defense", defense):
             scripts[name] = upstream.load_script(root / DRIVER)
     return scripts
 
@@ -527,13 +526,7 @@ def setting_record(
         model = task.build_model(spec.arch, spec.classes)
         task.initialize_weights(model)
         draws = rng_fingerprint()
-    record = upstream.tiny_setting_record(
-        script,
-        spec.arch,
-        setting,
-        build=_initialized_tiny,
-    )
-    return model, draws, record
+    return model, draws, upstream.tiny_setting_record(script, spec.arch, setting)
 
 
 def lockstep(script: Upstream, trace: DriverTrace) -> Lockstep:
@@ -551,46 +544,30 @@ def lockstep(script: Upstream, trace: DriverTrace) -> Lockstep:
     task = upstream.narrowed(script, Driver)
     settings = trace.networks[0].settings
     criterion = upstream.CriterionSpy()
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        with upstream.narrowed_widths(script):
-            model = task.ResNet(task.BasicBlock, [1, 1, 1], vision_reference.CLASSES)
-        task.initialize_weights(model)
-        optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=settings["lr"],
-            momentum=settings["momentum"],
-            dampening=settings["dampening"],
-            weight_decay=settings["weight_decay"],
-            nesterov=bool(settings["nesterov"]),
+        model = upstream.initialized_tiny(
+            script,
+            reference.SETTINGS[reference.FIRST].arch,
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=vision_reference.EPOCHS,
+        optimizer = upstream.sgd(model.parameters(), settings)
+        probes, states = upstream.train_updates(
+            model,
+            lambda _, batch: task.train_epoch(
+                model,
+                batch,
+                criterion,
+                optimizer,
+                torch.device("cpu"),
+            ),
+            scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=vision_reference.EPOCHS,
+            ),
         )
-        for index in range(vision_reference.STEPS):
-            batch = [
-                (
-                    vision_reference.fixed_media(index),
-                    vision_reference.fixed_label(index),
-                ),
-            ]
-            task.train_epoch(model, batch, criterion, optimizer, torch.device("cpu"))
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    vision_reference.model_logits(
-                        model,
-                        vision_reference.fixed_media(vision_reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
-            scheduler.step()
     record = {
         "lockstep/loss": torch.stack(criterion.losses),
         "lockstep/logits": torch.stack(criterion.logits),
-        "lockstep/probe": torch.stack(probes),
+        "lockstep/probe": probes,
     }
     return record, states
 
@@ -820,13 +797,6 @@ class _MainGraySplit(upstream.FakeCifar100):
         self.media, self.label = reference.main_split("fmnist")
 
 
-def _initialized_tiny(script: Upstream, arch: str) -> nn.Module:
-    """Build an ``--arch``'s shallowest network and initialize it as the driver does."""
-    model = upstream.tiny_model(script, arch, vision_reference.CLASSES)
-    upstream.narrowed(script, Driver).initialize_weights(model)
-    return model
-
-
 @contextmanager
 def _main_split(script: Upstream, dataset: str) -> Generator[None]:
     """Make the driver's torchvision class for ``dataset`` serve :func:`reference.main_split`."""
@@ -846,21 +816,3 @@ def _pair(item: object) -> tuple[Tensor, Tensor]:
     """Return an image-and-label item of the driver's dataset or loader as tensors."""
     media, label = from_plain(item, tuple[Tensor, Tensor | int])
     return media, torch.as_tensor(label)
-
-
-# ``mock.patch.dict(sys.modules)`` would restore the whole table and drop the
-# torchvision submodules the driver's import loads, whose re-import then fails to
-# register its operators twice; only the defense's own key is swapped.
-@contextmanager
-def _defense_module(module: object) -> Generator[None]:
-    """Make ``import custom_backdoor_defense`` inside the block return ``module``."""
-    assert isinstance(module, ModuleType)
-    previous = sys.modules.get("custom_backdoor_defense")
-    sys.modules["custom_backdoor_defense"] = module
-    try:
-        yield
-    finally:
-        if previous is None:
-            del sys.modules["custom_backdoor_defense"]
-        else:
-            sys.modules["custom_backdoor_defense"] = previous

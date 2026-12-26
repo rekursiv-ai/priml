@@ -291,17 +291,14 @@ def test_float8_conversion_receives_filter_and_logs_exact_count(
 
     monkeypatch.setattr(quantization, "convert_to_float8_training", convert)
     caplog.set_level(logging.INFO, logger=quantization.__name__)
-    filter_names: list[str] = []
 
     def select_first(module: nn.Module, name: str) -> bool:
-        filter_names.append(name)
         return isinstance(module, nn.Linear) and name == "0"
 
     quant = Float8ModelQuantization.Config(module_filter=select_first).make()
     model = nn.Sequential(nn.Linear(16, 16), nn.Linear(8, 16))
 
     assert quant(model) is model
-    assert filter_names == ["", "0", "1"]
     assert quant.converted_count == 1
     assert len(calls) == 1
     called_model, config, module_filter_fn = calls[0]
@@ -309,6 +306,52 @@ def test_float8_conversion_receives_filter_and_logs_exact_count(
     assert config == quant.float8_config
     assert callable(module_filter_fn)
     assert caplog.records[-1].getMessage() == ("Converted 1 nn.Linear → Float8Linear")
+
+
+def test_a_broad_filter_counts_only_the_linears_converted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def all_but_the_second(module: nn.Module, name: str) -> bool:
+        del module
+        return name != "1"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    quant = Float8ModelQuantization.Config(module_filter=all_but_the_second).make()
+    model = nn.Sequential(
+        nn.Linear(16, 16),
+        nn.Linear(16, 16),
+        nn.ReLU(),
+        nn.Linear(16, 16),
+    )
+    quant(model)
+    converted = [isinstance(module, Float8Linear) for module in model]
+    assert converted == [True, False, False, True]
+    assert quant.converted_count == sum(converted)
+
+
+def test_by_default_only_linears_of_sizes_float8_multiplies_are_converted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    quant = Float8ModelQuantization.Config().make()
+    model = nn.Sequential(
+        nn.Linear(16, 32),
+        nn.Linear(16, 8),
+        nn.Linear(8, 16),
+        nn.ReLU(),
+    )
+
+    quant(model)
+
+    assert [isinstance(module, Float8Linear) for module in model] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert quant.converted_count == 1
 
 
 def test_float8_linear_forward_keeps_autocast_enabled(

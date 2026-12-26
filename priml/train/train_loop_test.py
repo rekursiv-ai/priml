@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
 from unittest import mock
@@ -29,7 +30,7 @@ import torch
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -260,9 +261,9 @@ class _WeightedEvalDataset:
         self.tensor_counts = config.tensor_counts
         self.timer_epoch = CheckpointableStepTimer()
 
-    def train_dataloader(self) -> list[dict[str, Tensor]]:
+    def train_dataloader(self) -> Iterable[dict[str, object]]:
         """Return an unused train loader."""
-        return []
+        return ()
 
     def eval_dataloader(self) -> list[dict[str, object]]:
         """Return eval batches with uneven valid counts."""
@@ -616,6 +617,7 @@ def test_train_loop_with_max_epochs():
         loop = config.make()
         loop.train()
         assert loop.current_epoch == 2
+        assert loop.dataset.timer_epoch.local_count == 2
 
 
 def _binary_cross_entropy_with_logits(
@@ -1725,7 +1727,9 @@ def test_eval_weights_scalar_metrics_by_valid_count(*, tensor_counts: bool) -> N
 
     loop = config.make()
 
-    assert loop.eval()["score"] == 0.8
+    results = loop.eval()
+    assert results["score"] == 0.8
+    assert results["total_loss"] == 0.8
 
 
 class _IntKeyEvalDataset(_WeightedEvalDataset):
@@ -1981,6 +1985,7 @@ def test_train_loop_skips_runtime_init_when_caller_already_initialized(
         assert not loop._owns_runtime, (
             "TrainLoop must not claim ownership when runtime already initialized",
         )
+        assert runtime_initialized(), "TrainLoop destroyed its caller's runtime"
     finally:
         runtime.destroy()
 
@@ -2311,6 +2316,7 @@ def test_result_line_shows_seconds_a_budget_declined_to_charge(
     """
     monkeypatch.setattr("priml.train.train_loop.is_rank_zero", lambda: True)
     clock = _FakeClock()
+    clock.now = 1_000.0
     monkeypatch.setattr(time, "perf_counter", clock)
     config = _make_step_logging_loop_config()
     config.num_steps_eval = 100  # Finite (RESULT fires) but no cadence eval in 2 steps.
@@ -2559,6 +2565,7 @@ def test_max_time_wall_counts_first_step_compile(
 ) -> None:
     """Default "wall": the first step's compile time eats the whole budget."""
     clock = _FakeClock()
+    clock.now = 1_000.0
     monkeypatch.setattr(time, "perf_counter", clock)
     loop = _make_max_time_loop_config().make()
     monkeypatch.setattr(
@@ -2662,6 +2669,7 @@ def test_train_metrics_include_pure_train_elapsed(
     """Trackers get ``train/elapsed``: pure-train seconds, compile excluded."""
     monkeypatch.setattr("priml.train.train_loop.is_rank_zero", lambda: True)
     clock = _FakeClock()
+    clock.now = 1_000.0
     monkeypatch.setattr(time, "perf_counter", clock)
     config = _make_step_logging_loop_config()
     config.tracker = _RecordingTracker.Config()
@@ -2686,6 +2694,12 @@ def test_train_metrics_include_pure_train_elapsed(
         for payload, step in tracker.metrics_by_step
         if "train/time_since_start" in payload
     }
+    seconds_by_step = {
+        step: payload["train/step_time"]
+        for payload, step in tracker.metrics_by_step
+        if "train/step_time" in payload
+    }
+    assert seconds_by_step == {1: 100.0, 2: 1.0}
     # Step 1's 100s compile is excluded from the pure-train clock (rebased to
     # zero); step 2's 1s counts. The wall clock keeps counting both.
     assert elapsed_by_step == {1: 0.0, 2: 1.0}
@@ -3851,12 +3865,12 @@ def test_close_refuses_while_train_is_active() -> None:
     assert loop.local_step == 0
 
 
-def test_legacy_epoch_fetch_override_cannot_train_past_cap() -> None:
+def test_legacy_epoch_fetch_override_cannot_train_past_cap(tmp_path: Path) -> None:
     config = _LegacyFetchingLoop.Config(
         step=_WarmupStep.Config(),
         dataset=_ScopedEvalDataset.Config(),
     )
-    config.checkpointer = None
+    config.checkpointer = Checkpointer.Config(base_dir="/", working_dir=tmp_path)
     config.max_epochs = 1
     config.num_steps_eval = 0
     config.eval_every_epoch = False
@@ -3864,6 +3878,8 @@ def test_legacy_epoch_fetch_override_cannot_train_past_cap() -> None:
     loop.train()
     assert loop.step.global_step == 2
     assert loop.local_step == 2
+    assert loop.checkpointer is not None
+    assert loop.checkpointer.available_steps() == [2]
 
 
 def test_epoch_eval_logs_eval_time_to_tracker() -> None:
@@ -4000,13 +4016,11 @@ def test_phase_timer_publishes_interval_and_summary_metrics() -> None:
 
     tracker = loop.tracker
     assert isinstance(tracker, _RecordingTracker)
-    timing_payloads = [
-        metrics
-        for metrics, _step in tracker.metrics_by_step
-        if any(key.startswith("timing/") for key in metrics)
-    ]
-    assert any("timing/interval_wall_sec" in payload for payload in timing_payloads)
-    assert any("timing/total_sec" in payload for payload in timing_payloads)
+    steps_by_key = {
+        key: [step for metrics, step in tracker.metrics_by_step if key in metrics]
+        for key in ("timing/interval_wall_sec", "timing/total_sec")
+    }
+    assert steps_by_key == {"timing/interval_wall_sec": [1, 2], "timing/total_sec": [2]}
     assert tracker.closed
 
 
@@ -5517,8 +5531,10 @@ def _gloo_backend(group: object = None) -> str:
     return "gloo"
 
 
+@pytest.mark.parametrize("reached", [10.0, 11.0])
 def test_time_limit_is_synced_on_the_log_cadence_and_latched(
     monkeypatch: pytest.MonkeyPatch,
+    reached: float,
 ) -> None:
     """Rank 0 reads the clock; the verdict is broadcast, then sticks."""
     monkeypatch.setattr("priml.train.train_loop.is_rank_zero", lambda: True)
@@ -5538,7 +5554,7 @@ def test_time_limit_is_synced_on_the_log_cadence_and_latched(
         step.timer_step.global_count = 5
         clock.now = 5.0
         assert not loop._time_limit_reached()
-        clock.now = 11.0
+        clock.now = reached
         assert loop._time_limit_reached()
         clock.now = 0.0
         assert loop._time_limit_reached()  # Latched.
@@ -6091,11 +6107,10 @@ def test_an_infinite_heartbeat_interval_arms_nothing(
 def test_phase_heartbeat_uses_fault_dump_interval_verbatim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    armed: list[float] = []
+    armed: list[tuple[float, object]] = []
 
     def arm(timeout: float, **kwargs: object) -> None:
-        del kwargs
-        armed.append(timeout)
+        armed.append((timeout, kwargs["repeat"]))
 
     monkeypatch.setattr(faulthandler, "dump_traceback_later", arm)
     with _phase_heartbeat(
@@ -6104,7 +6119,7 @@ def test_phase_heartbeat_uses_fault_dump_interval_verbatim(
         fault_dump_interval_sec=23.0,
     ):
         pass
-    assert armed == [23.0]
+    assert armed == [(23.0, True)]
 
 
 def test_phase_heartbeat_rejects_a_fault_dump_inside_the_interval() -> None:
@@ -6169,6 +6184,8 @@ def test_cuda_event_pairs_are_recorded_into_the_phase_timer(
     assert isinstance(end, _FakeCudaEvent)
     assert start.recorded == 1
     assert end.recorded == 0
+    assert start.enable_timing is True
+    assert end.enable_timing is True
     loop._record_cuda_timing("eval_metric_acc_update", events)
     assert end.recorded == 1
     timer = loop.phase_timer
@@ -6551,6 +6568,448 @@ def test_hf_export_refuses_a_step_without_hf_state_after_one_update(
     with pytest.raises(TypeError, match="ExportsHFState"):
         loop.train()
     assert loop.step.global_step == 1
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """Install a clock only the test's fakes advance; its origin is arbitrary."""
+    fake = _FakeClock()
+    fake.now = 1_000.0
+    monkeypatch.setattr(time, "perf_counter", fake)
+    return fake
+
+
+def test_eval_averages_over_examples_and_times_over_batches(clock: _FakeClock) -> None:
+    dataset = _SuppliedDataset()
+    loop = TrainLoop(_supplied_config(), step=_SlowStep(clock), dataset=dataset)
+    assert loop.eval() == {
+        "total_loss": 0.25,
+        "score": 0.25,
+        "mean_batch_time": ((1.0 + 2.0) + (1.0 + 4.0)) / 2,
+    }
+
+
+def test_eval_metrics_get_the_batch_time_and_every_extra_vote(
+    clock: _FakeClock,
+) -> None:
+    config = _supplied_config()
+    config.metrics_eval = {"seen": _BatchRecordingMetric.Config()}
+    loop = TrainLoop(config, step=_SlowStep(clock), dataset=_SuppliedDataset())
+    loop.eval()
+    metric = loop.metrics_eval["seen"]
+    assert isinstance(metric, _BatchRecordingMetric)
+    assert [batch["step_sec"] for batch in metric.batches] == [3.0, 3.0, 5.0, 5.0]
+    assert [batch.get("vote") for batch in metric.batches] == [None, 7, None, 7]
+
+
+def test_an_overdue_eval_reports_what_it_scored(clock: _FakeClock) -> None:
+    config = _supplied_config()
+    config.max_eval_time = 2.0
+    config.eval_stop_on_time_limit = True
+    loop = TrainLoop(config, step=_SlowStep(clock), dataset=_SuppliedDataset())
+    assert loop.eval()["total_loss"] == 1.0
+
+
+def test_each_fetch_reports_the_time_its_loader_took(clock: _FakeClock) -> None:
+    config = _supplied_config()
+    config.tracker = _RecordingTracker.Config()
+    dataset = _SuppliedDataset(train=_SlowLoader(clock, num_batches=2))
+    loop = TrainLoop(config, step=_SlowStep(clock), dataset=dataset)
+    loop.train()
+    assert isinstance(loop.tracker, _RecordingTracker)
+    batch_times = {
+        step: metrics["train/batch_time"]
+        for metrics, step in loop.tracker.metrics_by_step
+        if "train/batch_time" in metrics
+    }
+    assert batch_times == {0: 2.0, 1: 2.0, 2: 2.0}
+
+
+def test_a_spent_pass_ends_its_epoch_and_starts_the_next() -> None:
+    clock = _FakeClock()
+    loader = _SlowLoader(clock, num_batches=2)
+    step = _SlowStep(clock)
+    dataset = _SuppliedDataset(train=loader)
+    TrainLoop(_supplied_config(), step=step, dataset=dataset).train()
+    assert loader.dataset.epochs == [0, 1]
+    assert step.epoch_ends == 1
+
+
+def test_only_the_last_epochs_eval_is_final() -> None:
+    clock = _FakeClock()
+    config = _supplied_config()
+    config.max_steps = 9
+    config.max_epochs = 2
+    config.num_steps_eval = -1
+    config.eval_every_epoch = True
+    config.metrics_eval = {"": _ExtrasMetric.Config()}
+    config.tracker = _RecordingTracker.Config()
+    loader = _SlowLoader(clock, num_batches=1)
+    dataset = _SuppliedDataset(train=loader)
+    loop = TrainLoop(config, step=_SlowStep(clock), dataset=dataset)
+    loop.train()
+    assert isinstance(loop.tracker, _RecordingTracker)
+    evals = [
+        (step, "eval/extras" in metrics)
+        for metrics, step in loop.tracker.metrics_by_step
+        if "eval/metric_score" in metrics
+    ]
+    assert evals == [(1, False), (2, True)]
+
+
+def test_logged_tensors_are_means_over_the_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    config = _supplied_config()
+    config.tracker = _RecordingTracker.Config()
+    config.max_steps = 1
+    dataset = _SuppliedDataset(train=_SlowLoader(clock, num_batches=1))
+    loop = TrainLoop(config, step=_SlowStep(clock), dataset=dataset)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 3)
+    monkeypatch.setattr(torch.distributed, "all_reduce", _sum_of_three_ranks)
+    loop.train()
+    assert isinstance(loop.tracker, _RecordingTracker)
+    [logged] = [
+        metrics
+        for metrics, _ in loop.tracker.metrics_by_step
+        if "train/total_loss" in metrics
+    ]
+    assert logged["train/total_loss"] == 1.0 * 6 / 3
+    assert logged["train/grad_norm"] == 2.0 * 6 / 3
+    assert logged["train/param_norm"] == 5.0 * 6 / 3
+    assert logged["train/rate"] == 0.5
+
+
+def _sum_of_three_ranks(values: Tensor) -> None:
+    """Reduce in place as if the other two ranks held 2 and 3 times these values."""
+    values.mul_(1 + 2 + 3)
+
+
+def test_a_resumed_run_logs_its_first_steps_too() -> None:
+    clock = _FakeClock()
+    config = _supplied_config()
+    config.tracker = _RecordingTracker.Config()
+    config.max_steps = 14
+    config.num_steps_log = 100
+    config.early_train_log_steps = 2
+    step = _SlowStep(clock)
+    step.global_step = 10
+    dataset = _SuppliedDataset(train=_SlowLoader(clock, num_batches=9))
+    loop = TrainLoop(config, step=step, dataset=dataset)
+    loop.train()
+    assert _logged_steps(loop) == [11, 12]
+
+
+def test_the_early_steps_logged_are_updates_not_microbatches() -> None:
+    config = _make_accum_epoch_loop_config(
+        drop_partial=True,
+        samples=8,
+        batch_size=1,
+        accumulate=2,
+    )
+    config.tracker = _RecordingTracker.Config()
+    config.num_steps_log = 100
+    config.early_train_log_steps = 3
+    loop = config.make()
+    loop.train()
+    assert loop.step.global_step == 4
+    assert _logged_steps(loop) == [1, 2, 3]
+
+
+def test_a_resumed_accumulating_run_logs_its_first_updates_too() -> None:
+    config = _make_accum_epoch_loop_config(
+        drop_partial=True,
+        samples=8,
+        batch_size=1,
+        accumulate=2,
+    )
+    config.tracker = _RecordingTracker.Config()
+    config.num_steps_log = 100
+    config.early_train_log_steps = 2
+    source, resumed = config.make(), config.make()
+    assert isinstance(source.step, TrainStep)
+    source.step.timer_step.global_count = 10
+    resumed.load_state_dict(source.state_dict())
+    resumed.train()
+    assert resumed.step.global_step == 14
+    assert _logged_steps(resumed) == [11, 12]
+
+
+def _logged_steps(loop: TrainLoop) -> list[int]:
+    assert isinstance(loop.tracker, _RecordingTracker)
+    return [
+        step
+        for metrics, step in loop.tracker.metrics_by_step
+        if "train/total_loss" in metrics
+    ]
+
+
+def test_every_train_step_reports_its_own_time_and_which_was_first(
+    clock: _FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timed: list[tuple[float, bool]] = []
+
+    class _TimedLoop(TrainLoop):
+        @override
+        def _on_train_step_timed(self, step_time: float, *, is_first: bool) -> None:
+            timed.append((step_time, is_first))
+
+    dataset = _SuppliedDataset(train=_SlowLoader(clock, num_batches=3))
+    loop = _TimedLoop(_supplied_config(), step=_SlowStep(clock), dataset=dataset)
+    monkeypatch.setattr(
+        loop.step,
+        "train_step",
+        _timed_train_step(loop, clock, first_step_time=5.0),
+    )
+    loop.train()
+    assert timed == [(5.0, True), (1.0, False), (1.0, False)]
+
+
+@pytest.mark.parametrize(
+    ("measured", "fields"),
+    [
+        (False, ["loss=0.0000", "step_time=0.000s", "elapsed=2s"]),
+        (
+            True,
+            [
+                "loss=1.0000",
+                "step_time=0.000s",
+                "elapsed=3s",
+                "grad_norm=2.0000",
+                "param_norm=5.0000",
+                "rate=0.5000",
+                "count=1.0000",
+            ],
+        ),
+    ],
+)
+def test_a_step_line_is_fields_a_reader_can_split_at_spaces(
+    clock: _FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    measured: bool,
+    fields: list[str],
+) -> None:
+    config = _supplied_config()
+    config.max_steps = 1
+    step: TrainStepProtocol = _WarmupStep(_WarmupStep.Config())
+    if measured:
+        step = _SlowStep(clock)
+        config.metrics_train = {"": _RecordingMetric.Config()}
+    dataset = _SuppliedDataset(train=_SlowLoader(clock, num_batches=1))
+    loop = TrainLoop(config, step=step, dataset=dataset)
+    with caplog.at_level(logging.INFO, logger=train_loop.__name__):
+        loop.train()
+    [line] = [message for message in caplog.messages if message.startswith("Step ")]
+    assert line.split(" ") == ["Step", "1/1:", *fields]
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_checkpoint_from_before_the_metric_split_restores_eval_metrics(
+    named: bool,
+) -> None:
+    config = _supplied_config()
+    config.metrics_eval = {"acc": TopK.Config(k_values=[1])}
+    step = _SlowStep(_FakeClock())
+    loop = TrainLoop(config, step=step, dataset=_SuppliedDataset())
+    state: dict[str, object] = {
+        "step": {"global_step": 1},
+        "dataset": {"timer_epoch": {"global_count": 0, "global_sec": 0.0}},
+    }
+    if named:
+        state["metrics"] = {"acc": {"correct": {1: 3}, "total": 4}}
+    loop.load_state_dict(state)
+    metric = loop.metrics_eval["acc"]
+    assert isinstance(metric, TopK)
+    assert metric.total == (4 if named else 0)
+
+
+def test_every_step_in_the_tree_inherits_the_runtimes_device() -> None:
+    plain, gan, taught = (
+        _ParallelStepConfig(),
+        GANTrainStep.Config(),
+        _TaughtStepConfig(),
+    )
+    steps: list[Makeable[TrainStepProtocol]] = [plain, gan, taught]
+    for step in steps:
+        config = _supplied_config()
+        config.runtime = SingleProcess.Config(device="meta")
+        config.step = step
+        TrainLoop(config, step=_SlowStep(_FakeClock()), dataset=_SuppliedDataset())
+    for owner in (plain, gan.generator, gan.discriminator, taught, taught.teacher):
+        assert isinstance(owner, (_ParallelStepConfig, TrainStep.Config))
+        assert isinstance(owner.parallelism, NoParallel.Config)
+        assert owner.parallelism.device == torch.device("meta")
+
+
+class _ParallelStepConfig(Fig["_WarmupStep"]):
+    """A step that is no ``TrainStep`` yet places its model by a strategy."""
+
+    parallelism: NoParallel.Config = field(default_factory=NoParallel.Config)
+
+
+class _TaughtStepConfig(TrainStep.Config):
+    """A ``TrainStep`` holding another."""
+
+    teacher: Makeable[TrainStep] = field(default_factory=TrainStep.Config)
+
+
+def test_a_metric_naming_its_own_device_is_built_there() -> None:
+    config = _supplied_config()
+    config.runtime = SingleProcess.Config(device="meta")
+    config.metrics_eval = {
+        "own": _PlacedProbeMetric.Config(device="cpu"),
+        "loops": _PlacedProbeMetric.Config(),
+    }
+    step = _SlowStep(_FakeClock())
+    loop = TrainLoop(config, step=step, dataset=_SuppliedDataset())
+    built: dict[str, torch.device] = {}
+    for name, metric in loop.metrics_eval.items():
+        assert isinstance(metric, _PlacedProbeMetric)
+        built[name] = metric.built_under
+    assert built == {"own": torch.device("cpu"), "loops": torch.device("meta")}
+
+
+class _PlacedProbeMetric(_DeviceProbeMetric):
+    class Config(Makes["_PlacedProbeMetric"], _DeviceProbeMetric.Config):
+        device: torch.device | str | None = None
+        """Where the metric accumulates; ``None`` takes the loop's."""
+
+
+@pytest.mark.parametrize("timed", [False, True])
+def test_a_metric_of_device_time_makes_each_step_wait_for_the_device(
+    monkeypatch: pytest.MonkeyPatch,
+    timed: bool,
+) -> None:
+    clock = _FakeClock()
+    config = _supplied_config()
+    config.runtime = SingleProcess.Config(device="meta")
+    config.metrics_train = {
+        "plain": _RecordingMetric.Config(),
+        "device": _DeviceTimedMetric.Config(timed=timed),
+    }
+    dataset = _SuppliedDataset(train=_SlowLoader(clock, num_batches=3))
+    loop = TrainLoop(config, step=_SlowStep(clock), dataset=dataset)
+    waits: list[torch.device] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", waits.append)
+    loop.train()
+    assert set(waits) == ({torch.device("meta")} if timed else set())
+
+
+class _DeviceTimedMetric(_RecordingMetric):
+    class Config(Makes["_DeviceTimedMetric"], _RecordingMetric.Config):
+        timed: bool = True
+        """Whether a step's time must include the device's work."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.requires_device_timing = config.timed
+
+
+def _supplied_config() -> TrainLoop.Config:
+    """Configure a quiet CPU loop for a step and a dataset the test supplies."""
+    config = TrainLoop.Config()
+    config.runtime = SingleProcess.Config(device="cpu")
+    config.checkpointer = None
+    config.max_steps = 3
+    config.num_steps_eval = math.inf
+    config.eval_every_epoch = False
+    phase_timer = PhaseTimer.Config()
+    phase_timer.heartbeat_interval_sec = 0.0
+    config.phase_timer = phase_timer
+    return config
+
+
+class _SlowLoader:
+    """A re-iterable loader whose every batch takes two seconds of ``clock``."""
+
+    def __init__(self, clock: _FakeClock, *, num_batches: int) -> None:
+        self.clock = clock
+        self.num_batches = num_batches
+        self.dataset = _EpochAwareDataset()
+
+    def __iter__(self) -> Iterator[dict[str, object]]:
+        for _ in range(self.num_batches):
+            self.clock.now += 2.0
+            yield {"media": torch.tensor([[1.0]])}
+
+
+class _SuppliedDataset(_WeightedEvalDataset):
+    """Trains on a loader the test holds; evaluates one 1, then three 0s."""
+
+    def __init__(self, *, train: Iterable[dict[str, object]] = ()) -> None:
+        super().__init__(_WeightedEvalDataset.Config())
+        self.train = train
+
+    @override
+    def train_dataloader(self) -> Iterable[dict[str, object]]:
+        return self.train
+
+    @override
+    def eval_dataloader(self) -> list[dict[str, object]]:
+        return [
+            {"media": torch.tensor([[1.0]])},
+            {"media": torch.tensor([[0.0]]), "valid_count": 3},
+        ]
+
+
+class _SlowStep(_WeightedEvalStep):
+    """Takes a second to preprocess, and 2 or 4 more to score a 1 or a 0."""
+
+    def __init__(self, clock: _FakeClock) -> None:
+        super().__init__(_WeightedEvalStep.Config())
+        self.clock = clock
+        self.epoch_ends = 0
+
+    @override
+    def preprocess_batch(self, batch: dict[str, object]) -> dict[str, object]:
+        self.clock.now += 1.0
+        return batch
+
+    @override
+    def eval_loss(self, **preprocessed_batch: object) -> TrainStepOutput:
+        media = preprocessed_batch["media"]
+        assert isinstance(media, Tensor)
+        self.clock.now += 2.0 if media.item() else 4.0
+        output = super().eval_loss(**preprocessed_batch)
+        output["metrics"] = {"score": media.item()}
+        output["eval_extra_votes"] = [(media, {"vote": 7})]
+        return output
+
+    @override
+    def train_step(self, **preprocessed_batch: object) -> TrainStepOutput:
+        self.global_step += 1
+        output = super().train_step(**preprocessed_batch)
+        output["loss"] = torch.ones(2)
+        output["metrics"] = {
+            "grad_norm": torch.tensor(2.0),
+            "param_norm": torch.tensor(5.0),
+            "rate": 0.5,
+        }
+        return output
+
+    @override
+    def on_epoch_end(self) -> None:
+        self.epoch_ends += 1
+
+
+class _BatchRecordingMetric(_RecordingMetric):
+    """Keeps every keyword it was handed."""
+
+    class Config(Makes["_BatchRecordingMetric"], _RecordingMetric.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.batches: list[dict[str, object]] = []
+
+    @override
+    def update(self, logits: Tensor, **batch: object) -> None:
+        super().update(logits, **batch)
+        self.batches.append(batch)
 
 
 if __name__ == "__main__":

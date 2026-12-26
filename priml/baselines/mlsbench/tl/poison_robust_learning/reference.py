@@ -167,7 +167,7 @@ def evaluate_logits() -> tuple[Tensor, Tensor]:
 
 
 def evaluate_record() -> dict[str, Tensor]:
-    """Score :func:`evaluate_logits` as both of the driver's evaluations do, in batches of two.
+    """Score :func:`evaluate_logits` as both of the driver's evaluations do.
 
     Returns:
       record: ``evaluate/test_acc`` and ``evaluate/poison_fit``, float64.
@@ -183,15 +183,8 @@ def evaluate_record() -> dict[str, Tensor]:
     poison = torch.zeros(len(label), dtype=torch.bool)
     poison[index] = True
     metric = PoisonRobustness.Config().make()
-    for start in range(0, len(logits), LOCKSTEP_BATCH):
-        rows = slice(start, start + LOCKSTEP_BATCH)
-        metric.update(logits[rows], label=clean[rows], split=torch.tensor(0))
-        metric.update(
-            logits[rows],
-            label=label[rows],
-            poison=poison[rows],
-            split=torch.tensor(1),
-        )
+    metric.update(logits, label=clean, split=torch.tensor(0))
+    metric.update(logits, label=label, poison=poison, split=torch.tensor(1))
     metrics = metric.compute()
     return {
         f"evaluate/{key}": torch.tensor(metrics[key], dtype=torch.float64)

@@ -879,6 +879,9 @@ def test_video_decode_returns_none_on_a_clip_it_cannot_read() -> None:
     )
 
     assert result is None
+
+
+def test_image_decode_yields_unchanged_when_media_tensor_exists() -> None:
     """A sample already carrying ``media_tensor`` is not decoded twice.
 
     Two decoders write that field (this one and ``DecodeVideo``), so the guard
@@ -2175,16 +2178,57 @@ def test_video_decoder_invokes_ffmpeg_with_the_output_contract() -> None:
 
 def test_video_decoder_routes_an_unclaimed_format_on_untouched() -> None:
     processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="unused-ffmpeg"))
-    sample: DecodeVideo.Input = {
-        "media": b"clip",
-        "format": "webm",
-        "frames": 8,
-        "height": 2,
-        "width": 2,
-    }
+    samples: list[DecodeVideo.Input] = [
+        {"media": b"clip", "format": "webm", "frames": 8, "height": 2, "width": 2}
+        for _ in range(2)
+    ]
+    outputs = list(processor(_as_stream(samples)))
+    assert len(outputs) == 2
+    for out in outputs:
+        assert "media_tensor" not in out
+        assert "filter_reasons" not in out
+
+
+def test_video_decoder_filters_a_clip_when_ffmpeg_cannot_start() -> None:
+    processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="/no/such/ffmpeg"))
+    sample: DecodeVideo.Input = {"media": b"clip", "frames": 8, "height": 2, "width": 2}
     (out,) = processor(_as_stream([sample]))
     assert "media_tensor" not in out
-    assert "filter_reasons" not in out
+    assert out.get("filter_reasons") == ["DecodeVideo:decode_failed"]
+
+
+@pytest.mark.parametrize(
+    ("decoded", "returncode", "kept"),
+    [(0, 0, False), (1, 1, False), (1, 0, True), (2, -15, True)],
+    ids=["empty", "corrupt", "short", "terminated"],
+)
+def test_video_decoder_drops_an_empty_or_corrupt_stream(
+    decoded: int,
+    returncode: int,
+    *,
+    kept: bool,
+) -> None:
+    processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="fake-ffmpeg"))
+    sample: DecodeVideo.Input = {"media": b"clip", "frames": 2, "height": 4, "width": 6}
+    process = _FfmpegProcess(bytes(decoded * 4 * 6 * 3), returncode=returncode)
+    with patch("priml.data.processors.bytes.subprocess.Popen", return_value=process):
+        (out,) = processor(_as_stream([sample]))
+    assert ("media_tensor" in out) == kept
+
+
+class _FfmpegProcess:
+    """An ffmpeg that wrote ``frames`` to its pipe and exits with ``returncode``."""
+
+    def __init__(self, frames: bytes, *, returncode: int) -> None:
+        self.stdout = io.BytesIO(frames)
+        self.returncode = returncode
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def wait(self, timeout: int | None = None) -> int:
+        del timeout
+        return self.returncode
 
 
 def test_video_decoder_rejects_a_process_without_stdout() -> None:

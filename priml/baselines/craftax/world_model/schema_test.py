@@ -52,6 +52,37 @@ def test_craftax_number_and_action_ids() -> None:
     assert len(craftax_schema().scalar_names) == 51
 
 
+def test_the_auxiliary_slots_keep_the_order_and_bounds_archives_were_written_in() -> (
+    None
+):
+    """Archives and checkpoints name a slot by position alone: moving one misreads them."""
+    # Built anew: mutation testing edits the builder after other modules cached it, so
+    # the cached schema would pass whatever the edit.
+    schema = craftax_schema.__wrapped__()
+    counts = "wood stone coal iron diamond sapphire ruby sapling torches arrows books"
+    colors = "red green blue pink cyan yellow"
+    expected = [
+        *((name, 0, 99) for name in counts.split()),
+        *(("pickaxe", 0, 4), ("sword", 0, 4)),
+        *(("sword_enchantment", 0, 2), ("bow_enchantment", 0, 2), ("bow", 0, 1)),
+        *((f"potion_{color}", 0, 99) for color in colors.split()),
+        ("health", 0, 13 * 20),
+        *((need, 0, 7 + 2 * 5) for need in ("food", "drink", "energy")),
+        *(("mana", 0, 6 + 3 * 5), ("xp", 0, 8)),
+        *(("dexterity", 1, 5), ("strength", 1, 5), ("intelligence", 1, 5)),
+        *((f"facing_{way}", 0, 1) for way in ("left", "right", "up", "down")),
+        *((f"armour_{piece}", 0, 2) for piece in range(4)),
+        *((f"armour_enchantment_{piece}", 0, 2) for piece in range(4)),
+        *(("light", 0, 255), ("sleeping", 0, 1), ("resting", 0, 1)),
+        *(("learned_fireball", 0, 1), ("learned_iceball", 0, 1)),
+        *(("floor", 0, 8), ("floor_clear", 0, 1), ("boss_vulnerable", 0, 1)),
+    ]
+    assert schema.scalar_names == tuple(name for name, _, _ in expected)
+    assert schema.scalar_ranges == tuple(
+        (155 + low, 155 + high) for _, low, high in expected
+    )
+
+
 @pytest.mark.parametrize("value", [-2, 261])
 def test_a_number_outside_the_vocabulary_is_refused(value: int) -> None:
     with pytest.raises(ValueError, match=str(value)):
@@ -60,7 +91,7 @@ def test_a_number_outside_the_vocabulary_is_refused(value: int) -> None:
 
 @pytest.mark.parametrize("action", [-1, 43])
 def test_an_action_outside_the_game_is_refused(action: int) -> None:
-    assert action_id(42) == 458
+    assert (action_id(0), action_id(42)) == (416, 458)
     with pytest.raises(ValueError, match=str(action)):
         action_id(action)
 

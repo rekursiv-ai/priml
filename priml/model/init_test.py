@@ -335,16 +335,33 @@ def test_truncated_normal_variance_correction_realizes_requested_std():
     assert uncorrected.std().item() < 0.92
 
 
-def test_fill_truncated_normal_is_the_inverse_cdf_of_the_seeds_uniforms() -> None:
+@pytest.mark.parametrize(
+    ("fill", "std"),
+    [(partial(fill_truncated_normal, std=0.5), 0.5), (fill_truncated_normal, 1.0)],
+    ids=["half", "default"],
+)
+def test_fill_truncated_normal_is_the_inverse_cdf_of_the_seeds_uniforms(
+    fill: Callable[[torch.Tensor], torch.Tensor],
+    std: float,
+) -> None:
     """One seed gives the weights torch 2.11 gave; rejection sampling would not."""
     torch.manual_seed(0)
-    drawn = fill_truncated_normal(torch.empty(32, dtype=torch.float64), std=0.5)
+    drawn = fill(torch.empty(32, dtype=torch.float64))
 
     torch.manual_seed(0)
-    bound = math.erf(2.0 / 0.5 / 2**0.5)
+    bound = math.erf(2.0 / std / 2**0.5)
     uniform = torch.empty(32, dtype=torch.float64).uniform_(-bound, bound)
-    assert torch.allclose(drawn, torch.erfinv(uniform) * 0.5 * 2**0.5)
+    assert torch.allclose(drawn, torch.erfinv(uniform) * std * 2**0.5)
     assert drawn.abs().max() <= 2.0
+
+
+@pytest.mark.parametrize("bound", [-2.0, 2.0])
+def test_fill_truncated_normal_holds_an_infinite_draw_at_its_bound(
+    bound: float,
+) -> None:
+    """Bounds far in the tails admit a uniform of exactly one, whose quantile is inf."""
+    weight = fill_truncated_normal(torch.empty(2, 3), std=0.01, a=bound, b=bound)
+    assert torch.equal(weight, torch.full_like(weight, bound))
 
 
 def test_truncated_normal_default_is_uncorrected():

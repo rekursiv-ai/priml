@@ -144,6 +144,42 @@ def test_puzzle_batch_collate_masks_and_pads_exactly(dataset_dir: Path) -> None:
     assert batch["spatial_tags"].tolist() == [[1, 0, 0], [1, 0, 0]]
 
 
+@pytest.mark.parametrize(
+    ("puzzle", "valid", "identifiers"),
+    [(1, 3, [2, 2, 2]), (3, 2, [4, 4, 9])],
+    ids=["full", "short"],
+)
+def test_a_column_of_puzzle_identifiers_collates_to_one_per_row(
+    tmp_path: Path,
+    puzzle: int,
+    valid: int,
+    identifiers: list[int],
+) -> None:
+    _write_split(tmp_path)
+    np.save(
+        tmp_path / "train" / "all__puzzle_identifiers.npy",
+        np.array([[1], [2], [3], [4]]),
+    )
+    batches = PuzzleBatches(
+        dataset_dir=tmp_path,
+        device="cpu",
+        batch_size=3,
+        rank=0,
+        num_replicas=1,
+        train=True,
+        seed=0,
+    )
+
+    batch = batches._collate(
+        np.arange(valid, dtype=np.int64),
+        np.full(valid, puzzle, dtype=np.int64),
+        valid=valid,
+    )
+
+    assert batch["puzzle_identifiers"].dtype == torch.int64
+    assert batch["puzzle_identifiers"].tolist() == identifiers
+
+
 def test_puzzle_batch_sampler_packs_without_replacement(dataset_dir: Path) -> None:
     batches = PuzzleBatches(
         dataset_dir=dataset_dir,
@@ -1001,8 +1037,72 @@ def test_puzzle_to_device_pins_cuda_before_nonblocking_transfer(
     assert move_calls == [(device, True)]
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "eval_batch_size"),
+    [(0, None), (-1, None), (0, 2), (2, 0), (2, -1)],
+)
+def test_puzzle_data_rejects_nonpositive_batch_sizes(
+    tmp_path: Path,
+    batch_size: int,
+    eval_batch_size: int | None,
+) -> None:
+    config = PuzzleData.Config(working_dir=tmp_path)
+    config.batch_size = batch_size
+    config.eval_batch_size = eval_batch_size
+
+    with pytest.raises(ValueError, match="Batch sizes must be positive"):
+        config.make()
+
+
+@pytest.mark.parametrize(("batch_size", "eval_batch_size"), [(1, None), (2, 1)])
+def test_puzzle_data_evaluates_in_batches_of_one_row(
+    tmp_path: Path,
+    batch_size: int,
+    eval_batch_size: int | None,
+) -> None:
+    _write_split(tmp_path, "test")
+    data = _puzzle_data(
+        tmp_path,
+        batch_size=batch_size,
+        eval_batch_size=eval_batch_size,
+    )
+    batches = list(data.eval_dataloader())
+    assert [batch["valid_count"] for batch in batches] == [1] * 12
+
+
+def test_puzzle_batches_read_the_ignored_label_and_blank_id_of_the_tree(
+    tmp_path: Path,
+) -> None:
+    loader = _g00_puzzle_batches(tmp_path, batch_size=5)
+
+    *_, tail = loader
+
+    assert tail["valid_count"] == 1
+    assert tail["puzzle_identifiers"].tolist() == [3, 99, 99, 99, 99]
+    first = next(iter(loader))
+    assert first["label"][0].tolist() == [-100, 31, 32, 33]
+
+
+def test_puzzle_batches_of_a_tree_without_special_ids_use_zero(tmp_path: Path) -> None:
+    _g00_puzzle_batches(tmp_path)
+    (tmp_path / "test" / "dataset.json").write_text("{}")
+    loader = PuzzleBatches(
+        dataset_dir=tmp_path,
+        device="cpu",
+        batch_size=2,
+        rank=0,
+        num_replicas=1,
+        train=False,
+        seed=0,
+    )
+
+    assert (loader.ignore_label_id, loader.blank_identifier_id) == (0, 0)
+
+
 def test_puzzle_eval_len_uses_ceiling_and_unit_batch_floor(tmp_path: Path) -> None:
     loader = _g00_puzzle_batches(tmp_path, batch_size=5)
+    loader.n_examples = 5
+    assert len(loader) == 1
     loader.n_examples = 6
     assert len(loader) == 2
 
@@ -1548,7 +1648,15 @@ def test_parse_offline_aug(aug: str, dih: int, slots: tuple[int, ...]) -> None:
 
 @pytest.mark.parametrize(
     "aug",
-    ["scale|2", "dih|8", "colorperm|0123456788", "dih|1||dih|2"],
+    [
+        "scale|2",
+        "scale|0123456789",
+        "dih",
+        "dih|8",
+        "colorperm|0123456788",
+        "colorperm|1123456789",
+        "dih|1||dih|2",
+    ],
 )
 def test_parse_offline_aug_rejects_unsupported_or_invalid_values(aug: str) -> None:
     """Reject unsupported transform names and malformed view encodings."""
@@ -1705,32 +1813,78 @@ def test_reader_preserves_evaluation_output_larger_than_training_canvas(
     ("grid", "message"),
     [
         ([], "positive height"),
+        ([list[int]()], "positive height"),
         ([[1], [1, 2]], "rectangular"),
         ([[10]], "integer colors"),
+        ([[-1]], "integer colors"),
+        ([[1.0]], "integer colors"),
+        ([[True]], "integer colors"),
     ],
 )
+@pytest.mark.parametrize("split", ["train", "test"])
+@pytest.mark.parametrize("side", ["input", "output"])
 def test_grid_validation_rejects_invalid_shapes_and_colors(
     tmp_path: Path,
-    grid: list[list[int]],
+    grid: list[list[object]],
     message: str,
+    split: str,
+    side: str,
 ) -> None:
-    """Reject empty, ragged, or out-of-range ARC grids at the parquet boundary."""
+    """Reject empty, ragged, or non-color ARC grids, naming the field at fault."""
     path = tmp_path / "invalid-grid.parquet"
-    _write(
-        path,
+    row: dict[str, object] = {
+        "format_version": 2,
+        "puzzle_id": "task",
+        "train": [],
+        "test": [],
+        "offline_augs": [""],
+    }
+    row[split] = [{"input": [[1]], "output": [[1]], side: grid}]
+    _write(path, rows=[row])
+
+    with pytest.raises(ValueError, match=rf"^{split}\.{side} grid .*{message}"):
+        list(iter_parquet_rows(path))
+
+
+def test_iter_parquet_rows_reads_null_pair_lists_as_empty(tmp_path: Path) -> None:
+    path = tmp_path / "null-pairs.parquet"
+    row = _row("task", train=[], test=[_pair([[1]], out=[[2]])], augs=[""])
+    row["train"] = None
+    _write(path, rows=[row])
+
+    (parsed,) = iter_parquet_rows(path)
+
+    assert parsed["train"] == []
+
+
+def test_iter_parquet_rows_rejects_an_unsupported_view(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "unsupported.parquet",
+        rows=[_row("task", train=[], test=[], augs=["", "scale|2"])],
+    )
+
+    with pytest.raises(ValueError, match="Unsupported offline augmentation"):
+        list(iter_parquet_rows(path))
+
+
+def test_reader_keeps_grids_that_fill_the_canvas(tmp_path: Path) -> None:
+    full = [[1, 2], [3, 4]]
+    path = _write(
+        tmp_path / "full.parquet",
         rows=[
-            {
-                "format_version": 2,
-                "puzzle_id": "task",
-                "train": [{"input": grid, "output": [[1]]}],
-                "test": [],
-                "offline_augs": [""],
-            },
+            _row(
+                "task",
+                train=[_pair(full, out=full)],
+                test=[_pair(full, out=full)],
+                augs=[""],
+            ),
         ],
     )
 
-    with pytest.raises(ValueError, match=message):
-        list(iter_parquet_rows(path))
+    source = read_parquet_source(path, max_grid_size=2)
+
+    assert source.row_train_counts.tolist() == [1]
+    assert source.row_test_train_counts.tolist() == [1]
 
 
 def test_parquet_schema_duplicate_rows_and_missing_identity(tmp_path: Path) -> None:
@@ -2075,6 +2229,48 @@ def test_registration_skips_rows_with_no_selected_pairs(tmp_path: Path) -> None:
 
     assert data.task_to_id == {"live": 0, "empty": 1}
     assert data.instance_to_id == {("live", ""): 1, ("empty", ""): 2}
+    (sample,) = (data.train_dataset[i] for i in range(len(data.train_dataset)))
+    assert sample["canonical_puzzle_name"] == "live"
+
+
+def test_each_row_registers_only_its_own_views(tmp_path: Path) -> None:
+    views_of_tasks = [("a", "dih|1"), ("b", "dih|2"), ("c", "dih|3"), ("d", "dih|4")]
+    pairs = [_pair([[5]], out=[[6]]), _pair([[7]], out=[[8]])]
+    trained, evaluated = views_of_tasks[:2], views_of_tasks[2:]
+    train_path = _write(
+        tmp_path / "train.parquet",
+        rows=[_row(t, train=pairs, test=[], augs=["", view]) for t, view in trained],
+    )
+    eval_path = _write(
+        tmp_path / "eval.parquet",
+        rows=[_row(t, train=[], test=pairs, augs=["", view]) for t, view in evaluated],
+    )
+    cfg = ArcParquetData.Config()
+    cfg.train_sources = [PairSource.Config(path=train_path)]
+    cfg.eval_source = eval_path
+
+    data = cfg.make()
+
+    views = [(task, view) for task, own in views_of_tasks for view in ("", own)]
+    assert data.instance_to_id == {view: index + 1 for index, view in enumerate(views)}
+    assert data.eval_index.instance_ids.tolist() == [5, 5, 6, 6, 7, 7, 8, 8]
+    assert data.eval_index.pair_indices.tolist() == [0, 1, 0, 1, 2, 3, 2, 3]
+
+
+def test_loaders_use_the_configured_worker_count(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "one.parquet",
+        rows=[_row("a", train=[_pair([[1]], out=[[2]])], test=[], augs=[""])],
+    )
+    cfg = ArcParquetData.Config()
+    cfg.train_sources = [PairSource.Config(path=path)]
+    cfg.eval_source = path
+    cfg.batch_size = 1
+    cfg.num_workers = 2
+    data = cfg.make()
+
+    assert data.train_dataloader().num_workers == 2
+    assert data.eval_dataloader().num_workers == 2
 
 
 def test_raw_offline_aliases_keep_distinct_instance_ids(tmp_path: Path) -> None:
@@ -2098,15 +2294,22 @@ def test_raw_offline_aliases_keep_distinct_instance_ids(tmp_path: Path) -> None:
     assert data.instance_to_id == {("task", ""): 1, ("task", "dih|0"): 2}
 
 
-def test_selected_targetless_test_fails_with_source_context(tmp_path: Path) -> None:
-    """Reject selected targetless training pairs with source context."""
+@pytest.mark.parametrize("position", [0, 1])
+def test_selected_targetless_test_fails_with_source_context(
+    tmp_path: Path,
+    position: int,
+) -> None:
+    """Reject a selected targetless pair, alone or after a labelled one."""
     path = _write(
         tmp_path / "targetless.parquet",
         rows=[
             _row(
                 "targetless-task",
                 train=[_pair([[1]], out=[[2]])],
-                test=[{"input": [[3]], "output": None}],
+                test=[
+                    *[_pair([[4]], out=[[5]])] * position,
+                    {"input": [[3]], "output": None},
+                ],
                 augs=[""],
             ),
         ],
@@ -2117,7 +2320,7 @@ def test_selected_targetless_test_fails_with_source_context(tmp_path: Path) -> N
 
     with pytest.raises(
         ValueError,
-        match=r"targetless\.parquet.*targetless-task.*pair 0",
+        match=rf"targetless\.parquet.*targetless-task.*pair {position}",
     ):
         cfg.make()
 
@@ -2383,10 +2586,12 @@ def test_bind_step_passes_id_indexed_instance_metadata(tmp_path: Path) -> None:
     ("field_name", "value", "message"),
     [
         ("canvas_size", 0, "Canvas and batch sizes"),
+        ("batch_size", 0, "Canvas and batch sizes"),
+        ("eval_batch_size", 0, "Canvas and batch sizes"),
         ("num_workers", -1, "num_workers"),
         ("p_translate", 1.1, "p_translate"),
         ("p_translate", float("nan"), "p_translate"),
-        ("rank", 0, "rank and num_replicas"),
+        ("rank", 0, "rank/num_replicas"),
     ],
 )
 def test_finalize_rejects_invalid_runtime_controls(
@@ -2401,20 +2606,93 @@ def test_finalize_rejects_invalid_runtime_controls(
     setattr(cfg, field_name, value)
 
     finalized = cfg.finalize()
-    if field_name == "canvas_size":
-        assert finalized.canvas_size == value
-    elif field_name == "num_workers":
-        assert finalized.num_workers == value
-    elif field_name == "p_translate":
-        if isinstance(value, float) and math.isnan(value):
-            assert math.isnan(finalized.p_translate)
-        else:
-            assert finalized.p_translate == value
+    kept = cast(object, getattr(finalized, field_name))
+    if isinstance(value, float) and math.isnan(value):
+        assert isinstance(kept, float)
+        assert math.isnan(kept)
     else:
-        assert finalized.rank == value
+        assert kept == value
 
     with pytest.raises(ValueError, match=message):
         finalized.make()
+
+
+def test_runtime_controls_accept_their_limits(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "empty.parquet",
+        rows=[_row("empty", train=[], test=[], augs=[""])],
+    )
+    cfg = ArcParquetData.Config()
+    cfg.train_sources = [PairSource.Config(path=path) for _ in range(256)]
+    cfg.eval_source = path
+    cfg.canvas_size = 255
+    cfg.p_translate = 1.0
+    cfg.num_tasks = 0
+    cfg.num_instances = 0
+
+    data = cfg.make()
+
+    assert (data.num_tasks, data.num_instances) == (0, 0)
+    assert len(data.train_dataset) == len(data.eval_dataset) == 0
+
+
+@pytest.mark.parametrize(
+    ("inp", "out", "max_row", "max_col"),
+    [
+        ((2, 1), (1, 3), 3, 2),
+        ((1, 3), (2, 1), 3, 2),
+        ((4, 2), (1, 1), 1, 3),
+        ((2, 4), (1, 1), 3, 1),
+    ],
+)
+def test_translation_reaches_every_placement_leaving_an_eos_border(
+    tmp_path: Path,
+    inp: tuple[int, int],
+    out: tuple[int, int],
+    max_row: int,
+    max_col: int,
+) -> None:
+    """The pair's larger height and width bound the shared offsets."""
+    assert _placements(tmp_path, inp=inp, out=out, p_translate=1.0) == {
+        (1, row, col) for row in range(max_row + 1) for col in range(max_col + 1)
+    }
+
+
+@pytest.mark.parametrize(
+    ("inp", "p_translate"),
+    [((2, 1), 0.0), ((5, 1), 1.0), ((1, 5), 1.0), ((6, 6), 1.0)],
+)
+def test_a_pair_stays_put_undrawn_or_with_one_side_full(
+    tmp_path: Path,
+    inp: tuple[int, int],
+    p_translate: float,
+) -> None:
+    placements = _placements(tmp_path, inp=inp, out=(1, 1), p_translate=p_translate)
+
+    assert placements == {(1, 0, 0)}
+
+
+def _placements(
+    root: Path,
+    *,
+    inp: tuple[int, int],
+    out: tuple[int, int],
+    p_translate: float,
+) -> set[tuple[int, int, int]]:
+    """Return every spatial tag 300 reads of one pair reach on a 6x6 canvas."""
+    pair = _pair([[1] * inp[1]] * inp[0], out=[[1] * out[1]] * out[0])
+    path = _write(
+        root / "pair.parquet",
+        rows=[_row("task", train=[pair], test=[], augs=[""])],
+    )
+    cfg = ArcParquetData.Config()
+    cfg.train_sources = [PairSource.Config(path=path)]
+    cfg.eval_source = path
+    cfg.canvas_size = 6
+    cfg.p_translate = p_translate
+    dataset = cfg.make().train_dataset
+    dataset.rng_for_sample = Mock(return_value=np.random.RandomState(0))
+    return {dataset[0]["spatial_tags"] for _ in range(300)}
 
 
 @pytest.mark.parametrize("field_name", ["num_tasks", "num_instances"])

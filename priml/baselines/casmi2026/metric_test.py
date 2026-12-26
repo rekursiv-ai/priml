@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from configgle import PartialConfig
 from pyarrow import Table, parquet
@@ -11,11 +11,8 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.casmi2026.chemistry import OfficialIdentity
 from priml.baselines.casmi2026.metric import MoleculeMRR
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def identity(smiles: str) -> str | None:
@@ -148,14 +145,90 @@ def test_all_alias_structures_share_one_molecule_statistic(tmp_path: Path) -> No
     assert metric.compute()["molecules"] == 2.0
 
 
+def test_a_structure_table_with_a_repeated_sid_is_rejected(tmp_path: Path) -> None:
+    config = metric_config(tmp_path)
+    parquet.write_table(
+        Table.from_pydict(
+            {"sid": [0, 0], "smiles": ["A", "E"], "metric_identity": ["a", "e"]},
+        ),
+        where=tmp_path / "train_metric_structs.parquet",
+    )
+    with pytest.raises(ValueError, match="zip"):
+        config.make()
+
+
 def test_missing_masses_do_not_hide_finite_windows(tmp_path: Path) -> None:
     metric = metric_config(tmp_path).make()
     metric.update(
         torch.tensor([[3, 0, 0, 0, 0, 0, 0]] * 3, dtype=torch.float32),
-        sid=torch.tensor([0, 0, 1]),
-        neutral_mass=torch.tensor([100.0, float("nan"), float("inf")]),
+        sid=torch.tensor([1, 0, 0]),
+        neutral_mass=torch.tensor([float("inf"), 100.0, float("nan")]),
     )
     assert metric.compute() == {"mrr@25": 0.5, "molecules": 2.0}
+
+
+def test_mass_window_is_inclusive_and_relative_to_the_median_query_mass(
+    tmp_path: Path,
+) -> None:
+    config = metric_config(tmp_path)
+    metric = config.make()
+    metric.mass[:] = [99.9985, 99.9995, 100.0, 100.0005, 100.0015, 200, 300, 400]
+    metric.truth[0] = "C"
+    metric.update(
+        torch.tensor([[1, 1, 0, 1, 1, 1, 1]] * 3, dtype=torch.float32),
+        sid=torch.tensor([0, 0, 0]),
+        neutral_mass=torch.tensor([400.0, 100.0, 100.0], dtype=torch.float64),
+    )
+    assert metric.compute()["mrr@25"] == 1 / 3
+    metric.config.ppm = 20.0
+    assert metric.compute()["mrr@25"] == 1 / 5
+    metric.config.ppm = 0.0
+    assert metric.compute()["mrr@25"] == 1.0
+
+
+def test_unidentified_candidates_take_no_rank_and_end_no_window(tmp_path: Path) -> None:
+    metric = metric_config(tmp_path).make()
+    metric.smiles[:3] = ["invalid", "B", "A"]
+    metric.update(
+        torch.tensor([[3, 2, 1, 0, 0, 0, 0]] * 2, dtype=torch.float32),
+        sid=torch.tensor([0, 0]),
+        neutral_mass=torch.tensor([100.0, 100.0]),
+    )
+    assert metric.compute()["mrr@25"] == 1 / 2
+
+
+def test_half_precision_logits_accumulate_in_float32(tmp_path: Path) -> None:
+    metric = metric_config(tmp_path).make()
+    logits = torch.tensor([[0, 256, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0, 0]])
+    metric.update(
+        logits.to(torch.bfloat16).requires_grad_(),
+        sid=torch.tensor([0, 0]),
+        neutral_mass=torch.tensor([100.0, 100.0]),
+    )
+    total = metric.state_dict()["sums"][0]
+    assert not total.requires_grad
+    assert torch.equal(total, torch.tensor([0, 257, 0, 0, 0, 0, 0]).float())
+
+
+@pytest.mark.parametrize(
+    ("identity_root", "expected_root"),
+    [(None, "root"), ("chemistry", "chemistry")],
+)
+def test_default_identity_inherits_the_resource_root_only_when_unset(
+    identity_root: str | None,
+    expected_root: str,
+) -> None:
+    config = MoleculeMRR.Config()
+    config.base_dir = "/root"
+    assert isinstance(config.identity, OfficialIdentity.Config)
+    if identity_root is not None:
+        config.identity.base_dir = f"/{identity_root}"
+    config = config.finalize()
+    assert config.working_dir == Path("/root/datasets/casmi2026/training/work")
+    assert isinstance(config.identity, OfficialIdentity.Config)
+    assert config.identity.working_dir == Path(
+        f"/{expected_root}/datasets/casmi2026/native-chemistry/main",
+    )
 
 
 @pytest.mark.parametrize("limit", [0, -1])

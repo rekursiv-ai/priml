@@ -136,7 +136,9 @@ def cross_entropy_with_batched_smoothing(
 
     When ``label_smoothing`` is a scalar, delegates to
     ``nn.functional.cross_entropy``. When it is a Tensor broadcastable
-    with ``target``, each element gets its own smoothing value.
+    with ``target``, each element gets its own smoothing value. One whose smoothing
+    is zero and whose smooth loss is not finite, as with a ``-inf`` logit, takes the
+    plain loss and gives ``label_smoothing`` no gradient.
 
     Args:
       input: Logits of shape (N, C) or (N, C, ...).
@@ -170,19 +172,41 @@ def cross_entropy_with_batched_smoothing(
     safe_target = torch.where(mask, target, 0)
     gathered = log_probs.gather(1, safe_target.unsqueeze(1)).squeeze(1)
 
+    # A ``-inf`` logit makes ``smooth`` infinite, and ``nll`` where an ignored target
+    # stands on it; ``0 * inf`` is NaN, in the loss and in its gradients. So ``plain``
+    # elements, ignored or with no finite ``smooth`` to weigh by zero, stay out of the
+    # products. A finite ``smooth`` stays in at zero smoothing, where the gradient with
+    # respect to ``label_smoothing`` is ``smooth - nll``.
+    #
     # PyTorch weights both the NLL and the smoothing term by the per-class
     # weight, then normalizes by the summed weight of non-ignored targets.
     if weight is not None:
         target_weight: Tensor = weight[safe_target]
-        nll = -target_weight * gathered
-        weight_shape = (1, num_classes, *([1] * (input.ndim - 2)))
-        smooth = -(log_probs * weight.view(weight_shape)).sum(dim=1) / num_classes
+        nll = -target_weight * torch.where(mask, gathered, torch.zeros_like(gathered))
+        class_weight = weight.view(num_classes, *([1] * (input.ndim - 2)))
+        total = (log_probs * class_weight).sum(dim=1)
+        plain = ~mask | ((label_smoothing == 0) & ~total.isfinite())
+        # Zeroed before the product, or ``weight``'s gradient is ``0 * inf`` too. The
+        # class axis counts from the end: a smoothing may add axes in front.
+        axis = 1 - input.ndim
+        shown = torch.where(
+            plain.unsqueeze(axis),
+            torch.zeros_like(log_probs),
+            log_probs,
+        )
+        smooth = -(shown * class_weight).sum(dim=axis) / num_classes
     else:
         target_weight = mask
         nll = -gathered
         smooth = -log_probs.mean(dim=1)
+        plain = ~mask | ((label_smoothing == 0) & ~smooth.isfinite())
 
-    loss = ((1.0 - label_smoothing) * nll + label_smoothing * smooth) * mask
+    # ``label_smoothing`` itself is not masked: spread over the elements, a 0-D tensor
+    # would widen the loss to its own dtype.
+    kept = torch.where(plain, torch.zeros_like(nll), nll)
+    smooth = torch.where(plain, torch.zeros_like(smooth), smooth)
+    loss = (1.0 - label_smoothing) * kept + label_smoothing * smooth
+    loss = loss + torch.where(plain & mask, nll, torch.zeros_like(nll))
 
     if reduction == "none":
         return loss

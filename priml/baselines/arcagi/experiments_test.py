@@ -514,10 +514,20 @@ def test_charm_rejects_an_unrecognized_runtime_without_sizing_batches() -> None:
 
 
 def test_charm_single_process_reaches_the_train_loop_checks() -> None:
-    """A valid single-process CHARM config hands off to TrainLoop's validation."""
+    """One process takes any positive batch, down to a single puzzle."""
     config = experiments.exp009()
     config.runtime = SingleProcess.Config(device="cpu")
-    config.global_batch_size = 4
+    config.global_batch_size = 1
+    config.max_steps = math.inf
+
+    with pytest.raises(ValueError, match=r"^TrainLoop has no finite stop condition"):
+        config.copy_tree().finalize().make()
+
+
+def test_charm_accepts_a_mesh_of_one_data_parallel_rank() -> None:
+    config = experiments.exp009()
+    assert isinstance(config.runtime, MultiProcess.Config)
+    config.runtime.mesh_topology["dp"] = 1
     config.max_steps = math.inf
 
     with pytest.raises(ValueError, match=r"^TrainLoop has no finite stop condition"):
@@ -552,7 +562,7 @@ def test_evaluation_forks_only_load_weights_and_skip_training(
         base.step.ema_initialization = None
     base.experiment_name = fork.experiment_name
     base.eval_only = True
-    base.eval_warmup_batches = fork.eval_warmup_batches
+    base.eval_warmup_batches = 0
     base.checkpointer = None
     base.tracker = FileTracker.Config()
     assert base.pformat() == fork.pformat()
@@ -580,7 +590,7 @@ def test_charm_source_metrics_sum_across_ranks_on_rank_zero(
     distributed = torch.distributed
 
     def reduce(values: Tensor, *, dst: int, op: object) -> None:
-        del op
+        assert op == distributed.ReduceOp.SUM
         assert dst == 0
         values.mul_(2)
 
@@ -1068,15 +1078,34 @@ def test_charm_source_metrics_use_the_published_denominators() -> None:
         "steps": 20.0,
     }
 
-    assert experiments._report_source_act_metrics(metrics, global_batch_size=4) == {
+    assert experiments._report_source_act_metrics(metrics, global_batch_size=8) == {
         "accuracy": 0.5,
         "count": 1.0,
         "exact_accuracy": 0.25,
-        "lm_loss": 2.0,
+        "lm_loss": 1.0,
         "q_halt_accuracy": 0.75,
-        "q_halt_loss": 3.0,
+        "q_halt_loss": 1.5,
         "steps": 5.0,
     }
+
+
+@pytest.mark.parametrize("count", [0.0, 1.0])
+def test_charm_source_metrics_floor_the_halted_count_at_one(count: float) -> None:
+    reporter = experiments.exp009().finalize().step.metric_reporter
+    assert reporter is not None
+    metrics = {
+        "accuracy": count,
+        "count": count,
+        "exact_accuracy": count,
+        "lm_loss": count,
+        "q_halt_accuracy": count,
+        "q_halt_loss": count,
+        "steps": count,
+    }
+
+    reported = reporter.make()(metrics)
+
+    assert reported["count"] == reported["accuracy"] == count
 
 
 @pytest.mark.parametrize("factory", [experiments.exp009, experiments.exp010])

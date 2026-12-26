@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from functools import partialmethod
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict, override
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 
 import csv
 import math
 
 from configgle import Makes
+from pyarrow import parquet
 from treekle import json_loads
 
 import numpy as np
@@ -18,6 +20,7 @@ import torch
 
 from priml.baselines.name_that_llm.benchmark import Benchmark
 from priml.baselines.name_that_llm.encoder import FrozenQwen
+from priml.baselines.name_that_llm.experiments import exp000
 from priml.baselines.name_that_llm.model import (
     CenteredHeads,
     QwenHeads,
@@ -25,12 +28,14 @@ from priml.baselines.name_that_llm.model import (
     SvmBranch,
 )
 from priml.baselines.name_that_llm.testing import miniature_split, recipe
+from priml.data.folds import grouped_folds
 from priml.launch import _stamp_run_identity
 from priml.train.budget import WallBudget
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
+    from contextlib import AbstractContextManager
 
     from numpy.typing import NDArray
 
@@ -148,6 +153,131 @@ def test_wiring_records_score_inputs_timing_and_submission(
     assert "input_sha256" in metadata
     assert "elapsed_seconds" in result
     assert result["budget_seconds"] == math.inf
+
+
+@pytest.mark.usefixtures("hub_extra")
+def test_each_fold_fits_on_the_other_prompts_rows(
+    wiring_config: Benchmark.Config,
+) -> None:
+    benchmark = _ObservedBenchmark(wiring_config.finalized())
+    benchmark.run()
+    data = wiring_config.dataset.make()
+    texts = np.array(data.texts, dtype=object)
+    embeddings = wiring_config.encoder.make().encode(data.texts + data.test_texts)
+    groups = wiring_config.validation.make()(texts)
+    folds = grouped_folds(data.groups, count=wiring_config.outer_folds)
+    for split, (fit, valid) in zip(benchmark.splits[:-1], folds, strict=True):
+        expected = Split(
+            texts=texts[fit],
+            targets=data.targets[fit],
+            groups=data.groups[fit],
+            embeddings=embeddings[fit],
+            predict_texts=texts[valid],
+            predict_embeddings=embeddings[valid],
+            clusters=groups[valid],
+        )
+        np.testing.assert_equal(asdict(split), desired=asdict(expected))
+
+
+@pytest.mark.usefixtures("hub_extra")
+def test_the_submission_fits_on_every_training_row(
+    wiring_config: Benchmark.Config,
+) -> None:
+    benchmark = _ObservedBenchmark(wiring_config.finalized())
+    benchmark.run()
+    data = wiring_config.dataset.make()
+    test_texts = np.array(data.test_texts, dtype=object)
+    embeddings = wiring_config.encoder.make().encode(data.texts + data.test_texts)
+    expected = Split(
+        texts=np.array(data.texts, dtype=object),
+        targets=data.targets,
+        groups=data.groups,
+        embeddings=embeddings[: len(data.texts)],
+        predict_texts=test_texts,
+        predict_embeddings=embeddings[len(data.texts) :],
+        clusters=wiring_config.validation.topics.make()(test_texts),
+    )
+    np.testing.assert_equal(asdict(benchmark.splits[-1]), desired=asdict(expected))
+
+
+@pytest.mark.usefixtures("hub_extra")
+def test_the_receipt_scores_all_rows_and_each_fold(
+    wiring_config: Benchmark.Config,
+) -> None:
+    _ObservedBenchmark(wiring_config.finalized()).run()
+    receipt = Path(wiring_config.working_dir) / "result.json"
+    metadata = json_loads(receipt.read_text(), _Result)["metadata"]
+    folds = grouped_folds(
+        wiring_config.dataset.make().groups,
+        count=wiring_config.outer_folds,
+    )
+    assert metadata["balanced_accuracy"] == pytest.approx((1 + 5 / 6 + 5 / 6) / 3)
+    assert metadata["fold_balanced_accuracy"] == [
+        1 if 0 not in valid else pytest.approx((1 + 2 / 3 + 2 / 3) / 3)
+        for _, valid in folds
+    ]
+
+
+@pytest.mark.usefixtures("hub_extra")
+def test_the_receipt_identifies_the_run_and_the_notebook_it_reproduces(
+    wiring_config: Benchmark.Config,
+) -> None:
+    wiring_config.experiment_name = "exp007"
+    _WiringBenchmark(wiring_config.finalized()).run()
+    receipt = Path(wiring_config.working_dir) / "result.json"
+    metadata = json_loads(receipt.read_text(), _Identified)["metadata"]
+    assert (metadata["study"], metadata["experiment"]) == ("name-that-llm", "exp007")
+    assert metadata["input_sha256"] == wiring_config.dataset.make().sha256
+    notebook, version = metadata["reference"].rsplit("/", 1)
+    assert version == "1"
+    script = f"{notebook}?scriptVersionId={metadata['script_version_id']}"
+    assert script in (exp000.__doc__ or "")
+    packages = {"numpy", "torch", "transformers", "pyarrow"}
+    assert metadata["dependencies"].keys() == packages
+    notes = {"config", "timing_scope", "validation_protocol", "public_best_parity"}
+    assert notes <= metadata.keys()
+
+
+@pytest.mark.usefixtures("hub_extra")
+def test_the_saved_validation_holds_every_rows_held_out_scores(
+    wiring_config: Benchmark.Config,
+) -> None:
+    _ObservedBenchmark(wiring_config.finalized()).run()
+    data = wiring_config.dataset.make()
+    folds = grouped_folds(data.groups, count=wiring_config.outer_folds)
+    fold_ids = np.zeros(len(data.texts), dtype=np.int64)
+    for index, (_, valid) in enumerate(folds):
+        fold_ids[valid] = index
+    np.testing.assert_equal(
+        _saved_arrays(Path(wiring_config.working_dir) / "validation.npz"),
+        desired={
+            "ids": np.array(data.ids),
+            "targets": data.targets,
+            "fold": fold_ids,
+            "log_scores": _observed_scores(np.array(data.texts, dtype=object)),
+        },
+    )
+
+
+@pytest.mark.usefixtures("hub_extra")
+def test_the_submission_names_each_test_rows_best_class(
+    wiring_config: Benchmark.Config,
+    tmp_path: Path,
+) -> None:
+    directory = wiring_config.working_dir = tmp_path / "runs" / "nested"
+    _ObservedBenchmark(wiring_config.finalized()).run()
+    data = wiring_config.dataset.make()
+    np.testing.assert_equal(
+        _saved_arrays(directory / "predictions.npz"),
+        desired={
+            "ids": np.array(data.test_ids),
+            "log_scores": _observed_scores(np.array(data.test_texts, dtype=object)),
+        },
+    )
+    assert parquet.read_table(directory / "submission.parquet").to_pylist() == [
+        {"id": "te-1", "model": "b"},
+        {"id": "te-2", "model": "c"},
+    ]
 
 
 def test_all_branches_reach_the_public_source_blend(
@@ -381,6 +511,23 @@ class _Result(TypedDict):
     error: NotRequired[str]
 
 
+class _Identity(TypedDict):
+    study: str
+    experiment: str
+    reference: str
+    script_version_id: int
+    input_sha256: dict[str, str]
+    dependencies: dict[str, str]
+    config: object
+    timing_scope: str
+    validation_protocol: str
+    public_best_parity: str
+
+
+class _Identified(TypedDict):
+    metadata: _Identity
+
+
 class _PublicationClock:
     def __init__(self) -> None:
         self.elapsed = 0.0
@@ -423,6 +570,36 @@ class _WiringBenchmark(Benchmark):
         output = np.zeros((len(split.predict_texts), 3))
         output[:, 0] = 1
         return output
+
+
+class _ObservedBenchmark(Benchmark):
+    """Keep every split and score it from its texts alone."""
+
+    def __init__(self, config: Benchmark.Config) -> None:
+        super().__init__(config)
+        self.splits: list[Split] = []
+
+    @override
+    def _predict(self, split: Split) -> NDArray[np.float64]:
+        self.splits.append(split)
+        return _observed_scores(split.predict_texts)
+
+
+def _observed_scores(texts: NDArray[np.object_]) -> NDArray[np.float64]:
+    """Score the class a text names, but "a" throughout topic 0."""
+    named = {"Topic Test": "b", "Another Topic": "c"} | {
+        f"Topic {topic} Style {label}": label if topic else "a"
+        for topic in range(6)
+        for label in "abc"
+    }
+    names = [named[text] for text in cast("list[str]", texts.tolist())]
+    return np.eye(3)[["abc".index(name) for name in names]]
+
+
+def _saved_arrays(path: Path) -> dict[str, np.ndarray]:
+    archive = cast("AbstractContextManager[Mapping[str, np.ndarray]]", np.load(path))
+    with archive as saved:
+        return dict(saved)
 
 
 if __name__ == "__main__":

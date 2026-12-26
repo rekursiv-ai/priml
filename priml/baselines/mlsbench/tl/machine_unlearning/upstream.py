@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 from unittest import mock
 
@@ -32,9 +31,9 @@ from priml.baselines.mlsbench.dl.vision.upstream import (
     Upstream,
     edited_script,
     forked_workers,
+    importable_module,
     load_script,
     narrowed,
-    narrowed_widths,
     tiny_model,
 )
 from priml.baselines.mlsbench.tl.machine_unlearning import reference
@@ -208,16 +207,8 @@ def driver(root: Path) -> Driver:
       driver: ``run_unlearning.py``.
 
     """
-    method = narrowed(load_script(root / METHOD), ModuleType)
-    # One key set and removed by hand: ``mock.patch.dict(sys.modules)`` restores
-    # the whole table, evicting torchvision, whose next import then refuses to
-    # register its kernels a second time.
-    sys.modules["custom_unlearning"] = method
-    try:
-        script = load_script(root / DRIVER)
-    finally:
-        del sys.modules["custom_unlearning"]
-    return narrowed(script, Driver)
+    with importable_module("custom_unlearning", load_script(root / METHOD)):
+        return narrowed(load_script(root / DRIVER), Driver)
 
 
 def variants(root: Path, scratch: Path) -> dict[str, MethodModule]:
@@ -312,12 +303,7 @@ def upstream_method_lockstep(
 
     """
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        with narrowed_widths(script):
-            model = script.ResNet(
-                script.BasicBlock,
-                [1, 1, 1],
-                vision_reference.CLASSES,
-            )
+        model = tiny_model(cast(Upstream, script), "resnet20", vision_reference.CLASSES)
         script.initialize_weights(model)
         optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
         method = module.UnlearningMethod()
@@ -349,12 +335,7 @@ def upstream_evaluation(script: Driver) -> dict[str, Tensor]:
     """
     cpu = torch.device("cpu")
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        with narrowed_widths(script):
-            model = script.ResNet(
-                script.BasicBlock,
-                [1, 1, 1],
-                vision_reference.CLASSES,
-            )
+        model = tiny_model(cast(Upstream, script), "resnet20", vision_reference.CLASSES)
         script.initialize_weights(model)
         accuracy, confidence = script.evaluate_accuracy(
             model,
@@ -552,8 +533,7 @@ class _MainSpy:
     def build_model(self, arch: str, num_classes: int) -> nn.Module:
         """Build the shallowest ResNet at the tiny widths."""
         del arch
-        with narrowed_widths(self.script):
-            return self.script.ResNet(self.script.BasicBlock, [1, 1, 1], num_classes)
+        return tiny_model(cast(Upstream, self.script), "resnet20", num_classes)
 
     def initialize_weights(self, model: nn.Module) -> None:
         """Initialize as the harness does, then record the state."""

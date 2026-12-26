@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from torch import Tensor, nn
 from torch.nn import functional
 
@@ -149,6 +151,65 @@ def test_the_stock_losses_are_torch_functionals() -> None:
         cross_entropy(logits, label),
         functional.cross_entropy(logits, label),
     )
+
+
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_the_stock_losses_pass_every_option_to_torch(
+    reduction: Literal["none", "mean", "sum"],
+) -> None:
+    x = torch.tensor([[0.5, -1.5, 2.0], [1.0, 0.0, 0.0]])
+    y = torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+    weight, pos_weight = torch.tensor([0.5, 3.0, 1.0]), torch.tensor([2.0, 4.0, 1.0])
+    assert torch.equal(
+        bce_with_logits(
+            x,
+            y,
+            reduction=reduction,
+            weight=weight,
+            pos_weight=pos_weight,
+        ),
+        functional.binary_cross_entropy_with_logits(
+            x,
+            y,
+            reduction=reduction,
+            weight=weight,
+            pos_weight=pos_weight,
+        ),
+    )
+    assert torch.equal(
+        mse(x, y, reduction=reduction),
+        functional.mse_loss(x, y, reduction=reduction),
+    )
+    assert torch.equal(
+        l1(x, y, reduction=reduction),
+        functional.l1_loss(x, y, reduction=reduction),
+    )
+
+
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_the_stock_cross_entropy_passes_every_option_to_torch(
+    reduction: Literal["none", "mean", "sum"],
+) -> None:
+    logits = torch.tensor([[0.5, -1.5, 2.0], [1.0, 0.0, 0.0], [0.0, 3.0, 1.0]])
+    label = torch.tensor([2, 7, 0])
+    weight = torch.tensor([0.5, 1.0, 3.0])
+    actual = cross_entropy(
+        logits,
+        label,
+        reduction=reduction,
+        weight=weight,
+        ignore_index=7,
+        label_smoothing=0.25,
+    )
+    expected = functional.cross_entropy(
+        logits,
+        label,
+        reduction=reduction,
+        weight=weight,
+        ignore_index=7,
+        label_smoothing=0.25,
+    )
+    assert torch.equal(actual, expected)
 
 
 def _loss(module: nn.Module, prediction: Tensor, **batch: Tensor) -> Tensor:

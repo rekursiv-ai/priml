@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from unittest.mock import Mock
 
-from configgle import PartialConfig
+import math
+
+from configgle import InlineConfig, PartialConfig
 from torch import Tensor, nn
 from torch._inductor import config as inductor_config
 
@@ -32,6 +35,7 @@ from priml.baselines.arcagi.train_step import (
 )
 from priml.baselines.sudoku.act import (
     AtomicPool,
+    ForcedContinue,
     GlobalSampledMinimum,
     HaltTraining,
     StreamingPool,
@@ -41,8 +45,9 @@ from priml.math.schedules import cosine
 from priml.model.attention.attention import Attention
 from priml.model.conditioning import CategorySlotFiLM
 from priml.model.conv import SequenceConv1d
+from priml.model.custom_types import ForwardOutput
 from priml.model.grid_embedding import GridEmbedding
-from priml.model.grid_solver import SingleLatentGridSolver
+from priml.model.grid_solver import CoreCompile, SingleLatentGridSolver
 from priml.model.norm import RMSNorm
 from priml.model.prefix import (
     ComposedSparsePrefix,
@@ -56,6 +61,7 @@ from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.muon import Muon, adjust_lr_match_rms_adamw
 from priml.runtime import MultiProcess
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
+from priml.testing.devices import UncheckedPlacementError, fake_accelerator
 from priml.testing.golden import (
     assert_tensor_golden,
     joined,
@@ -65,7 +71,7 @@ from priml.testing.golden import (
     rng_fingerprint,
     stored,
 )
-from priml.train.ema import EMA
+from priml.train.ema import EMA, NoEMA
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
@@ -149,21 +155,19 @@ def test_pooled_step_maps_seated_ids_to_semantic_prefix_metadata() -> None:
     )
     step.bind_instance_metadata(metadata)
 
-    prefix = step._prefix_kwargs(torch.tensor([2, 1], dtype=torch.int64))
+    prefix = step._prefix_kwargs(torch.tensor([2, 1, 0], dtype=torch.int32))
 
-    assert set(prefix) == {
-        "category_indices",
-        "augmentation_indices",
-        "slot_permutation",
-        "puzzle_identifiers",
+    assert {name: value.tolist() for name, value in prefix.items()} == {
+        "category_indices": [7, 19, 0],
+        "augmentation_indices": [3, 5, 0],
+        "slot_permutation": [
+            [8, 7, 6, 5, 4, 3, 2, 1, 0],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0] * 9,
+        ],
+        "puzzle_identifiers": [2, 1, 0],
     }
-    assert torch.equal(prefix["category_indices"], torch.tensor([7, 19]))
-    assert torch.equal(prefix["augmentation_indices"], torch.tensor([3, 5]))
-    assert torch.equal(
-        prefix["slot_permutation"],
-        torch.tensor([[8, 7, 6, 5, 4, 3, 2, 1, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8]]),
-    )
-    assert torch.equal(prefix["puzzle_identifiers"], torch.tensor([2, 1]))
+    assert {value.dtype for value in prefix.values()} == {torch.int64}
 
 
 class Subject(Protocol):
@@ -688,6 +692,204 @@ def test_an_untrained_halt_head_leaves_the_eval_loss_to_the_tokens() -> None:
 def test_eval_signal_header_widths() -> None:
     assert EvalSignals(EvalSignals.Config()).header_width(4) == 3
     assert EvalSignals(EvalSignals.Config(per_step=True)).header_width(4) == 13
+
+
+def test_the_mean_logprob_counts_only_colored_cells() -> None:
+    signals = EvalSignals.Config().make()
+    tokens = torch.tensor([[2, 3, 1, 1], [3, 0, 1, 0], [0, 1, 1, 1]])
+
+    mean = signals.mean_token_logprob(torch.zeros(3, 4, 5), tokens)
+
+    torch.testing.assert_close(mean, -math.log(5) * torch.tensor([1.0, 1.0, 0.0]))
+
+
+def test_the_packed_signals_track_stability_and_each_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 0 never changes, row 1 changes once, and row 2 changes to the end."""
+    config = port_config("exp000")
+    config.model.prefix = None
+    config.pool.max_steps = 4
+    config.signals = EvalSignals.Config(per_step=True)
+    step = PortSubject.from_config(config).step
+    predictions = [
+        [[1, 2], [1, 1], [0, 0]],
+        [[1, 2], [2, 1], [0, 0]],
+        [[1, 2], [2, 1], [1, 0]],
+        [[1, 2], [2, 1], [0, 0]],
+    ]
+    halts = [[0.0] * 3, [1.0] * 3, [2.0] * 3, [3.0] * 3]
+    monkeypatch.setattr(
+        step.net,
+        "forward",
+        _scripted_forward(predictions, halts=halts),
+    )
+
+    with torch.no_grad():
+        packed = step.eval_loss(
+            media=torch.zeros((3, 2), dtype=torch.long),
+            label=torch.tensor([[1, -100], [2, 1], [1, 2]]),
+        )["model"]
+
+    stability, converged, changes, halt, correct, grid = packed[:, 2:].split(
+        [1, 1, 1, 4, 4, 2],
+        dim=1,
+    )
+    assert stability.tolist() == [[1.0], [0.75], [0.25]]
+    assert converged.tolist() == [[1], [2], [4]]
+    assert changes.tolist() == [[0], [1], [2]]
+    assert halt.tolist() == [[0, 1, 2, 3]] * 3
+    assert correct.tolist() == [[1, 1, 1, 1], [0, 1, 1, 1], [0, 0, 0, 0]]
+    assert grid.tolist() == predictions[-1]
+
+
+def _scripted_forward(
+    predictions: list[list[list[int]]],
+    *,
+    halts: list[list[float]],
+) -> Mock:
+    """Return a model forward answering each call with the next grid and halt logits."""
+    outputs = [
+        ForwardOutput(
+            nn.functional.one_hot(torch.tensor(grid), 4).float().requires_grad_(),
+            torch.tensor(halt, requires_grad=True),
+            torch.zeros(len(grid), 3, 4),
+            torch.zeros(len(grid), 3, 4),
+        )
+        for grid, halt in zip(predictions, halts, strict=True)
+    ]
+    return Mock(side_effect=outputs)
+
+
+def test_evaluation_restores_the_clues_it_feeds_back() -> None:
+    """The labelled rollout decodes feedback as the label-free one does."""
+    config = port_config("exp006")
+    assert config.pool.feedback is not None
+    config.pool.feedback.givens = (2, 3)
+    batch = batches()[0]
+    with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
+        torch.manual_seed(0)
+        step = PortSubject.from_config(config).step
+        fill_parameters(step.model, buffers=("slow_init", "fast_init"))
+        labelled = step.eval_loss(**batch)["model"][:, -3:]
+        logits = step.call_eval(
+            media=batch["media"],
+            puzzle_identifiers=batch["puzzle_identifiers"],
+        )
+
+    assert torch.equal(labelled, logits.argmax(dim=-1).float())
+
+
+@pytest.mark.parametrize("emulate_precision_casts", [False, True])
+def test_evaluation_compiles_only_when_casts_are_emulated(
+    emulate_precision_casts: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compiled = Mock(side_effect=RuntimeError("The compiled core ran."))
+    monkeypatch.setattr(torch, "compile", Mock(return_value=compiled))
+    config = port_config("exp000")
+    config.model.compile_core = CoreCompile.Config()
+    config.emulate_precision_casts = emulate_precision_casts
+    outcome = (
+        pytest.raises(RuntimeError, match="compiled core ran")
+        if emulate_precision_casts
+        else nullcontext()
+    )
+
+    with inductor_config.patch(emulate_precision_casts=False):
+        step = PortSubject.from_config(config).step
+        with outcome:
+            step.eval_loss(**batches()[0])
+
+
+@pytest.mark.parametrize(("global_step", "averaged"), [(1, False), (2, True)])
+def test_evaluation_swaps_in_the_ema_only_past_its_warmup(
+    global_step: int,
+    averaged: bool,
+) -> None:
+    config = port_config("exp000")
+    assert isinstance(config.ema, EMA.Config)
+    config.ema.update_after_step = 1
+    step = PortSubject.from_config(config).step
+    assert isinstance(step.ema, EMA)
+    step.ema.initialize(step.model)
+    shadow = step.ema_shadow
+    assert shadow is not None
+    for tensor in shadow.values():
+        tensor.zero_()
+    step.timer_step.global_count = global_step
+
+    halt = step.eval_loss(**batches()[0])["model"][:, 0]
+
+    assert bool(halt.eq(0.0).all()) is averaged
+
+
+def test_evaluation_without_an_ema_scores_the_live_weights() -> None:
+    config = port_config("exp000")
+    config.ema = NoEMA.Config()
+    step = PortSubject.from_config(config).step
+    batch = batches()[0]
+
+    packed = step.eval_loss(**batch)["model"]
+
+    logits = step.call_eval(
+        media=batch["media"],
+        puzzle_identifiers=batch["puzzle_identifiers"],
+    )
+    assert torch.equal(packed[:, 1:], logits.argmax(dim=-1).float())
+
+
+def test_prefix_metadata_and_identifiers_reach_the_accelerator() -> None:
+    config = port_config("exp003")
+    config.parallelism = NoParallel.Config(device="cuda")
+    config.pool.halting = None
+    with fake_accelerator("the prefix metadata") as device:
+        step = PortSubject.from_config(config).step
+        step.bind_instance_metadata([None, None])
+        logits = step.call_eval(
+            media=torch.zeros((2, 3), dtype=torch.long, device=device),
+            puzzle_identifiers=torch.tensor([1, 0]),
+        )
+
+    assert logits.device.type == "cuda"
+
+
+def test_evaluation_signals_are_counted_on_the_accelerator() -> None:
+    """Counters left on the host would raise on the mix before any value is read."""
+    config = port_config("exp000")
+    config.parallelism = NoParallel.Config(device="cuda")
+    config.pool.halting = None
+    config.signals = EvalSignals.Config(per_step=True)
+
+    with pytest.raises(UncheckedPlacementError):
+        _evaluate_on_fake_accelerator(config)
+
+
+def _evaluate_on_fake_accelerator(config: PooledActTrainStep.Config) -> None:
+    """Build and evaluate a step there; its first ``.item()`` ends the run."""
+    with fake_accelerator("the evaluation signals") as device:
+        step = PortSubject.from_config(config).step
+        grid = torch.zeros((2, 3), dtype=torch.long, device=device)
+        step.eval_loss(
+            media=grid,
+            label=grid,
+            puzzle_identifiers=torch.zeros(2, dtype=torch.long, device=device),
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_forwards_autocast_to_the_configured_dtype(dtype: torch.dtype) -> None:
+    config = port_config("exp000")
+    config.dtype_autocast = dtype
+    step = PortSubject.from_config(config).step
+    batch = batches()[0]
+
+    logits = step.call_eval(
+        media=batch["media"],
+        puzzle_identifiers=batch["puzzle_identifiers"],
+    )
+
+    assert logits.dtype == dtype
 
 
 def test_empty_eval_returns_exact_zero_contract() -> None:
@@ -1619,6 +1821,45 @@ def test_accuracy_metrics_average_over_the_scored_slots_only() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("halt", "max_steps", "sums"),
+    [
+        ([0.5, 0.5, 0.5, 0.5, -1.0], 2, [3.0, 2.5, 2.0, 2.0, 3.0]),
+        ([0.0, 0.0, 0.0, 0.0, -1.0], 1, [4.0, 3.5, 3.0, 2.0, 4.0]),
+    ],
+    ids=["fired", "at_the_cap"],
+)
+def test_the_reporter_receives_sums_over_the_scored_halted_slots(
+    halt: list[float],
+    max_steps: int,
+    sums: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slot 2 is half right, slot 3 has no cell to score, and slot 4 never fires."""
+    config = port_config("exp000")
+    config.model.prefix = None
+    config.log_body_norms = False
+    config.pool.batch_size = len(halt)
+    config.pool.max_steps = max_steps
+    config.pool.halting = HaltTraining.Config(exploration=ForcedContinue.Config(prob=0))
+    config.objective = ACTLoss.Config()
+    reporter = Mock(return_value={})
+    config.metric_reporter = InlineConfig(lambda: reporter)
+    step = PortSubject.from_config(config).step
+    grids = [[1, 0, 0], [1, 1, 1], [1, 0, 0], [1, 0, 0], [1, 1, 1]]
+    monkeypatch.setattr(step.net, "forward", _scripted_forward([grids], halts=[halt]))
+    counted = torch.tensor([[1, 0, 0], [1, 1, 1], [1, 1, 0], [0, 0, 0], [1, 1, 1]])
+
+    step.train_step(
+        media=torch.zeros_like(counted),
+        label=counted.where(counted > 0, -100),
+    )
+
+    metrics = cast(dict[str, Tensor], reporter.call_args.args[0])
+    names = ("count", "accuracy", "exact_accuracy", "q_halt_accuracy", "steps")
+    assert [float(metrics[name]) for name in names] == sums
+
+
 def test_accuracy_metrics_treat_every_leading_axis_as_slots() -> None:
     generator = torch.Generator().manual_seed(0)
     is_correct = torch.rand(2, 3, 4, generator=generator) > 0.5
@@ -1662,6 +1903,29 @@ def test_without_halt_training_the_loss_is_the_token_loss() -> None:
     assert torch.equal(result["loss"], lm_loss.reshape(1))
 
 
+def test_one_seated_puzzle_of_one_cell_is_scored_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = port_config("exp000")
+    config.model.prefix = None
+    config.log_body_norms = False
+    config.pool = StreamingPool.Config(batch_size=2, max_steps=2)
+    step = PortSubject.from_config(config).step
+    forward = _scripted_forward([[[1, 0, 0], [0, 0, 0]]], halts=[[0.5, 0.5]])
+    monkeypatch.setattr(step.net, "forward", forward)
+
+    metrics = step.train_step(
+        media=torch.zeros((2, 3), dtype=torch.long),
+        label=torch.tensor([[1, -100, -100], [1, 1, 1]]),
+        valid_count=1,
+    ).get("metrics", {})
+
+    stablemax = 2 / (2 + 3)
+    assert float(metrics["lm_loss"]) == pytest.approx(-math.log(stablemax) / 2)
+    assert float(metrics["q_halt_loss"]) == pytest.approx(math.log1p(math.exp(-0.5)))
+    assert float(metrics["active_exact_accuracy"]) == 1.0
+
+
 def test_pooled_step_accepts_the_composable_act_objective() -> None:
     """Use ACTLoss's summed objective through the shared pooled step."""
     config = port_config("exp000")
@@ -1671,16 +1935,18 @@ def test_pooled_step_accepts_the_composable_act_objective() -> None:
         [
             [[0.25, 1.0, -0.5], [1.5, -0.25, 0.75]],
             [[0.5, -1.0, 1.25], [-0.75, 0.5, 0.25]],
+            [[2.0, 0.5, 0.25], [2.0, 0.5, 0.25]],
         ],
         requires_grad=True,
     )
-    labels = torch.tensor([[1, -100], [2, 0]])
-    halt = torch.tensor([0.25, -0.5], requires_grad=True)
-    active = torch.ones(2, dtype=torch.bool)
+    labels = torch.tensor([[1, -100], [2, 0], [0, 0]])
+    halt = torch.tensor([0.25, -0.5, 1.0], requires_grad=True)
+    active = torch.tensor([True, True, False])
     expected = ACTLoss.Config(halt_weight=0.5).make()(
         logits=logits,
         labels=labels,
         halt_logits=halt,
+        active=active,
     )
     step.pool.labels = labels
 
@@ -1695,7 +1961,55 @@ def test_pooled_step_accepts_the_composable_act_objective() -> None:
     lm_loss = cast(Tensor, metrics["lm_loss"])
     assert torch.equal(lm_loss, expected.lm_loss.detach())
     assert correctness is not None
-    assert torch.equal(correctness.correct, expected.correct.float())
+    assert correctness.is_correct.tolist() == [
+        [True, False],
+        [True, False],
+        [False, False],
+    ]
+    assert correctness.loss_counts.tolist() == [1, 2, 0]
+    assert correctness.correct.dtype == torch.float32
+    assert correctness.correct.tolist() == [1.0, 0.0, 0.0]
+
+
+def test_an_empty_streaming_slot_neither_steps_nor_carries() -> None:
+    config = port_config("exp000")
+    config.model.prefix = None
+    config.pool = StreamingPool.Config(batch_size=2, max_steps=2)
+    step = PortSubject.from_config(config).step
+    batch = batches()[0]
+
+    step.train_step(media=batch["media"], label=batch["label"], valid_count=1)
+
+    assert step.pool.active.tolist() == [True, False]
+    assert step.pool.steps.tolist() == [1, 0]
+    assert step.pool.z_slow[0].any()
+    assert not step.pool.z_slow[1].any()
+
+
+def test_norms_are_reported_on_the_first_step_and_each_interval() -> None:
+    config = port_config("exp000")
+    config.norm_log_interval = 2
+    step = PortSubject.from_config(config).step
+
+    results = [step.train_step(**batches()[0]) for _ in range(4)]
+
+    assert [
+        {"grad_norm", "param_norm"} <= result.get("metrics", {}).keys()
+        for result in results
+    ] == [True, True, False, True]
+
+
+def test_a_direct_schedule_decays_no_further_than_its_floor() -> None:
+    config = port_config("exp000")
+    config.lr_step_offset = config.total_train_steps
+    config.lr_min_ratio = 0.25
+    config.optimizer_lr_policy = apply_direct_schedule_to_body_and_sparse_optimizer_lrs
+    step = PortSubject.from_config(config).step
+    assert step.sparse_optimizer is not None
+
+    step.train_step(**batches()[0])
+
+    assert step.sparse_optimizer.param_groups[0]["lr"] == pytest.approx(0.25 * 1e-2)
 
 
 def test_before_backward_streaming_transition_preserves_forward_values() -> None:

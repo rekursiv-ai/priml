@@ -31,6 +31,7 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 if TYPE_CHECKING:
@@ -82,6 +83,8 @@ def test_rank_sums_the_tiers_over_the_worlds_all_of_them_played() -> None:
         evaluations={"a": evaluated, "b": evaluated},
     )
     assert ranking == [(3, 0.0), (1, 0.5), (2, 0.5)]
+    alone = rank({"a": {1: far, 2: near}}, evaluations={"a": evaluated})
+    assert alone == [(2, 0.0), (1, 0.5)]
 
 
 def test_an_evaluation_reads_its_return_and_reach(tmp_path: Path) -> None:
@@ -92,10 +95,41 @@ def test_an_evaluation_reads_its_return_and_reach(tmp_path: Path) -> None:
     )
 
 
-def test_main_writes_the_tables_and_the_chosen_world(
+def test_main_writes_the_chosen_world(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    written = _choice(tmp_path, monkeypatch)
+    assert written.world == 7
+    assert written.tiers["high"].worlds["7"].distance == pytest.approx(0.0)
+
+
+def test_main_writes_again_into_the_folder_it_made(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _choice(tmp_path, monkeypatch)
+    output = tmp_path / "new" / "choice" / "world.json"
+    first = output.read_text()
+    output.write_text("old")
+    assert select_world.main() == 0
+    assert output.read_text() == first
+
+
+def test_main_prints_the_ranking_apart_from_the_tiers_tables(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _choice(tmp_path, monkeypatch)
+    blocks = capsys.readouterr().out.split("\n\n")
+    tables = [block.splitlines() for block in blocks if block.startswith("|")]
+    assert [len(table) for table in tables] == [2 + 2, 2 + 2, 2 + 2]
+    assert tables[-1][2:] == ["| 7 | 0.0000 |", "| 4 | 3.0000 |"]
+
+
+def _choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> select_world.Choice:
+    """Run the command line on two tiers' pilots of worlds 4 and 7; return its choice."""
     root = tmp_path / "pilot"
     for arm, deepest in ((0, 1), (2, 3)):
         _archive(
@@ -112,9 +146,9 @@ def test_main_writes_the_tables_and_the_chosen_world(
                 ),
             ],
         )
-    early = _metrics(tmp_path / "early.json", returned=20.0, reach=[1.0, 1.0])
+    early = _metrics(tmp_path / "early:20B.json", returned=20.0, reach=[1.0, 1.0])
     high = _metrics(tmp_path / "high.json", returned=20.0, reach=[1.0] * 4)
-    output = tmp_path / "world.json"
+    output = tmp_path / "new" / "choice" / "world.json"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -127,22 +161,34 @@ def test_main_writes_the_tables_and_the_chosen_world(
         ],
     )
     assert select_world.main() == 0
-    written = json_loads(output.read_text(), select_world.Choice)
-    assert written.world == 7
-    assert written.tiers["high"].worlds["7"].distance == pytest.approx(0.0)
+    return json_loads(output.read_text(), select_world.Choice)
 
 
-def test_a_tier_spec_without_an_arm_is_a_usage_error(
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--tier=early:x:m.json", "--output=o.json"],
+        ["--tier=early:1", "--output=o.json"],
+        ["--output=o.json"],
+        ["--tier=early:1:m.json"],
+    ],
+    ids=["arm", "metrics", "no-tier", "no-output"],
+)
+def test_a_command_line_without_a_whole_tier_and_an_output_is_a_usage_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
 ) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["select_world.py", str(tmp_path), "--tier=early:x:m.json", "--output=o.json"],
-    )
-    with pytest.raises(SystemExit):
+    monkeypatch.setattr(sys, "argv", ["select_world.py", str(tmp_path), *flags])
+    with pytest.raises(SystemExit) as stopped:
         select_world.main()
+    assert stopped.value.code == 2
+
+
+def test_the_command_lines_help_survives_a_stripped_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, select_world, select_world.main)
 
 
 def _episode(
