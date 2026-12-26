@@ -54,7 +54,7 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.qwen3_5 import Qwen35
-from priml.testing.bfb import fill_parameters
+from priml.testing.bfb import fill_parameters, host_agnostic_numerics
 from priml.testing.cuda_graphs import FakeGraph, cpu_cuda_graphs
 from priml.testing.devices import CudaMemory, cpu_cuda_memory
 from priml.testing.qwen3_5 import hf_config
@@ -675,30 +675,31 @@ def test_new_weights_reach_a_turn_whose_last_was_parked_or_running() -> None:
     """One conversation is parked when the weights load, one runs across the load:
     the next turn of each samples as the new weights do from its first token.
     """
-    old, _ = _hybrid_models()
-    new, new_dense = _hybrid_models(std=0.5)
-    sampler = _sampler(num_pages=40)
-    sampler.bind(old)
-    sampler.add_request((3, 1, 4), max_new_tokens=3)
-    (parked,) = _drained(sampler)
-    sampler.add_request((1, 5, 9), max_new_tokens=5)
-    sampler.step()
-    sampler.step()
-    sampler.load_weights(new.named_parameters())
-    (across,) = _drained(sampler)
-    assert not sampler._require_bound().parked
-    for context in ([3, 1, 4, *parked.token_ids], [1, 5, 9, *across.token_ids]):
-        before = sampler.num_tokens
-        sampler.add_request(context, max_new_tokens=1)
-        (turn,) = _drained(sampler)
-        assert sampler.num_tokens - before == len(context)
-        with torch.no_grad():
-            logits = new_dense(torch.tensor([context]))[0, -1]
-        torch.testing.assert_close(
-            turn.log_probs,
-            [float(logits.log_softmax(-1)[turn.token_ids[0]])],
-        )
-    _assert_every_state_slot_kept_once(sampler)
+    with host_agnostic_numerics():
+        old, _ = _hybrid_models()
+        new, new_dense = _hybrid_models(std=0.5)
+        sampler = _sampler(num_pages=40)
+        sampler.bind(old)
+        sampler.add_request((3, 1, 4), max_new_tokens=3)
+        (parked,) = _drained(sampler)
+        sampler.add_request((1, 5, 9), max_new_tokens=5)
+        sampler.step()
+        sampler.step()
+        sampler.load_weights(new.named_parameters())
+        (across,) = _drained(sampler)
+        assert not sampler._require_bound().parked
+        for context in ([3, 1, 4, *parked.token_ids], [1, 5, 9, *across.token_ids]):
+            before = sampler.num_tokens
+            sampler.add_request(context, max_new_tokens=1)
+            (turn,) = _drained(sampler)
+            assert sampler.num_tokens - before == len(context)
+            with torch.no_grad():
+                logits = new_dense(torch.tensor([context]))[0, -1]
+            torch.testing.assert_close(
+                turn.log_probs,
+                [float(logits.log_softmax(-1)[turn.token_ids[0]])],
+            )
+        _assert_every_state_slot_kept_once(sampler)
 
 
 def test_a_step_that_fails_leaves_no_sequence_parked(

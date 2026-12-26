@@ -313,7 +313,8 @@ class FreshInference:
                 "--output",
                 str(output),
             ],
-            cwd=self.config.working_directory or _THIS.parents[4],
+            cwd=self.config.working_directory
+            or _THIS.parents[len(__name__.split(".")) - 1],
             check=True,
         )
         return output / "submission_details.pqt"
