@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from priml.math.custom_types import TensorableFn
 
 
-@pytest.mark.parametrize("axes", [[-1], [-3], [-1, -2], [-3, -2], [0, -2]])
+@pytest.mark.parametrize("axes", [[-1], [-3], [-1, -2], [-3, -2], [0, -2], [-4, 3]])
 def test_dctnd(axes: list[int]):
     x = torch.randn(4, 5, 3, 6)
     expected = torch.as_tensor(scipy.fft.dctn(x, axes=axes), dtype=x.dtype)
@@ -146,7 +146,7 @@ def test_dctnd_invalid_axis():
         dctnd(x, axis=[1, -3])
 
 
-@pytest.mark.parametrize("axis", [3, -4])
+@pytest.mark.parametrize("axis", [2, 3, -3, -4])
 @pytest.mark.parametrize("function", [dctnd, idctnd])
 def test_dctnd_rejects_out_of_rank_axis(
     axis: int,

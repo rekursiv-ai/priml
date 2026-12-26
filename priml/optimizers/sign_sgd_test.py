@@ -100,6 +100,22 @@ def test_sign_sgd_keeps_untouched_sparse_rows_unchanged() -> None:
     torch.testing.assert_close(weights[2], torch.ones(3))
 
 
+def test_byte_row_ids_name_rows() -> None:
+    """Torch alone would read a byte tensor as a mask."""
+    weights = torch.zeros(4, 3)
+    buffers = [torch.zeros(2, 3, requires_grad=True), torch.zeros(2, dtype=torch.int32)]
+    SignSGD([weights, *buffers], lr=0.5).step_sparse_embedding(
+        torch.tensor([[1.0, -1.0, 1.0], [-1.0, 1.0, 1.0]]),
+        torch.tensor([2, 0], dtype=torch.uint8),
+    )
+    assert weights.tolist() == [
+        [0.5, -0.5, -0.5],
+        [0.0, 0.0, 0.0],
+        [-0.5, 0.5, -0.5],
+        [0.0, 0.0, 0.0],
+    ]
+
+
 def test_sign_sgd_steps_externally_accumulated_sparse_rows() -> None:
     weights = torch.arange(20, dtype=torch.float32).reshape(5, 4) / 10
     local_weights = torch.zeros(2, 4, requires_grad=True)
@@ -568,6 +584,20 @@ def test_distributed_dense_step_without_decay_only_signs(
     torch.testing.assert_close(p, torch.tensor([[0.9, 1.1, 1.0], [1.0, 1.0, 1.0]]))
 
 
+def test_distributed_dense_step_takes_a_gradient_wider_than_the_weight(
+    single_rank_group: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del single_rank_group
+    _force_aggregation(monkeypatch)
+    p = torch.nn.Parameter(torch.ones(2, 3))
+    p.grad = torch.tensor([[1.0, -1.0, 0.0], [0.0, 0.0, 0.0]])
+    p.data = p.data.half()
+    SignSGD([p], lr=0.5).step()
+    expected = torch.tensor([[0.5, 1.5, 1.0], [1.0, 1.0, 1.0]], dtype=torch.float16)
+    assert torch.equal(p, expected)
+
+
 def test_distributed_dense_step_with_no_touched_rows_is_a_noop(
     single_rank_group: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -646,11 +676,12 @@ def test_is_distributed_requires_an_initialized_multi_rank_group(
 def test_distributed_dense_update_combines_rows_from_each_rank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The slot padding this rank's ids holds 0, a row no rank touched."""
     monkeypatch.setattr("priml.optimizers.sign_sgd._is_distributed", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     gathered_ids = torch.tensor([1, 2], dtype=torch.long)
     gathered_grads = torch.tensor([[-1.0, 1.0], [-1.0, 1.0]])
-    padded_ids = torch.tensor([0, 0], dtype=torch.long)
+    padded_ids = torch.tensor([3, 0], dtype=torch.long)
     padded_grads = torch.tensor([[1.0, -1.0], [0.0, 0.0]])
 
     def gather(output: list[Tensor], values: Tensor) -> None:
@@ -667,7 +698,7 @@ def test_distributed_dense_update_combines_rows_from_each_rank(
     monkeypatch.setattr(dist, "all_gather", gather)
     parameter = torch.nn.Parameter(torch.arange(10, dtype=torch.float32).reshape(5, 2))
     parameter.grad = torch.tensor(
-        [[1.0, -1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+        [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, -1.0], [0.0, 0.0]],
     )
     spies = {
         "arange": Mock(wraps=torch.arange),
@@ -697,7 +728,7 @@ def test_distributed_dense_update_combines_rows_from_each_rank(
     )
     torch.testing.assert_close(
         parameter,
-        torch.tensor([[-0.1, 1.0], [1.9, 2.6], [3.7, 4.4], [6.0, 7.0], [8.0, 9.0]]),
+        torch.tensor([[0.0, 1.0], [1.9, 2.6], [3.7, 4.4], [5.3, 6.4], [8.0, 9.0]]),
     )
 
 

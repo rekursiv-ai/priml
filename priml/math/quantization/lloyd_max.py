@@ -44,6 +44,7 @@ import torch
 from priml.math.quantization.nearest import midpoints
 
 
+@torch.no_grad()
 def lloyd_max(
     values: Tensor,
     init: Tensor,
@@ -70,23 +71,16 @@ def lloyd_max(
 
     Raises:
       ValueError: ``values`` or ``init`` is empty or not one-dimensional, or
-        either is not finite.
+        either is not finite or has a squared error that overflows.
 
     """
     if values.ndim != 1 or init.ndim != 1:
         raise ValueError("lloyd_max expects 1-D values and levels.")
     if values.numel() == 0 or init.numel() == 0:
         raise ValueError("lloyd_max needs a nonempty sample and at least one level.")
-    x = values.detach().to(torch.float64).sort().values
-    # Sorted, so the ends bound every value (NaN sorts last). The loop reads host
-    # scalars every iteration anyway; without this a NaN ran every iteration.
-    if math.isnan(float(x[-1])) or math.isinf(float(x[0])) or math.isinf(float(x[-1])):
-        raise ValueError("lloyd_max needs finite values.")
-    num_levels = init.numel()
+    x = values.to(torch.float64).sort().values
+    levels = init.to(device=x.device, dtype=torch.float64).sort().values
     distinct = cast("Tensor", torch.unique_consecutive(x))  # pyright: ignore[reportAny] -- torch stubs type unique_consecutive as Any.
-    if distinct.numel() <= num_levels:
-        pad = distinct[-1].expand(num_levels - distinct.numel())
-        return torch.cat([distinct, pad])
     # Fit about the sample's middle: prefix sums of a sample far from zero cancel
     # in float64, so cell means and errors go wrong and cells empty spuriously.
     centre = x[x.numel() // 2]
@@ -94,13 +88,16 @@ def lloyd_max(
     zero = x.new_zeros(1)
     total = torch.cat([zero, x.cumsum(0)])
     total_sq = torch.cat([zero, (x * x).cumsum(0)])
-    levels = init.detach().to(device=x.device, dtype=torch.float64).sort().values
     levels = levels - centre
     # The INITIAL distortion, not infinity: ``inf - d <= tol * inf`` holds, which
-    # stopped the loop after one step.
+    # stopped the loop after one step. Every value and level enters it, so one that
+    # is not finite shows here without a host read of its own.
     previous = _distortion(x, levels=levels, total=total, total_sq=total_sq)
-    if math.isnan(previous) or math.isinf(previous):
-        raise ValueError("lloyd_max needs finite initial levels.")
+    if not math.isfinite(previous):
+        raise ValueError("lloyd_max needs a finite sample and finite initial levels.")
+    if distinct.numel() <= init.numel():
+        pad = distinct[-1].expand(init.numel() - distinct.numel())
+        return torch.cat([distinct, pad])
     for _ in range(max_iterations):
         bounds = _cell_bounds(x, levels=levels)
         levels = _centroids(levels, bounds=bounds, total=total)
@@ -112,6 +109,7 @@ def lloyd_max(
     return levels + centre
 
 
+@torch.no_grad()
 def high_resolution_levels(
     values: Tensor,
     num_levels: int,
@@ -157,7 +155,7 @@ def high_resolution_levels(
     """
     if values.ndim != 1 or values.numel() == 0:
         raise ValueError("high_resolution_levels expects a nonempty 1-D sample.")
-    x = values.detach().to(torch.float64)
+    x = values.to(torch.float64)
     low, high = float(x.min()), float(x.max())
     if math.isnan(low) or math.isinf(low) or math.isinf(high):
         raise ValueError("high_resolution_levels needs finite values.")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Final, cast, overload, override
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast, overload, override
 
 import math
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from priml.loss.custom_types import LossOutput
+    from priml.train.custom_types import TrainStepOutput
 
 
 LATENT: Final = 5
@@ -154,11 +155,106 @@ def _count_call(calls: list[None], *args: object) -> None:
     calls.append(None)
 
 
-def _batch() -> dict[str, Tensor]:
+def _batch(size: int = BATCH) -> dict[str, Tensor]:
     return {
-        "noise": torch.randn(BATCH, LATENT),
-        "media": torch.randn(BATCH, 3, HEIGHT, WIDTH),
+        "noise": torch.randn(size, LATENT),
+        "media": torch.randn(size, 3, HEIGHT, WIDTH),
     }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [GANTrainStep.train_step, GANTrainStep.train_loss, GANTrainStep.eval_loss],
+)
+def test_the_generator_loss_reads_the_media_it_scores(
+    entry: Callable[..., TrainStepOutput],
+) -> None:
+    torch.manual_seed(0)
+    batch = _batch()
+    gan = _make_gan()
+    calls: list[_Scored] = []
+    gan.generator.loss = partial(_record_loss, calls, gan.generator.loss)
+
+    result = entry(gan, **batch)
+
+    [(prediction, scored, loss)] = calls
+    fake = result["model"]
+    assert fake.shape == batch["media"].shape
+    torch.testing.assert_close(prediction, fake)
+    torch.testing.assert_close(scored["fake_media"], fake)
+    assert scored["real_media"] is batch["media"]
+    assert scored["noise"] is batch["noise"]
+    assert torch.equal(result["loss"], loss)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [GANTrainStep.train_step, GANTrainStep.train_loss, GANTrainStep.eval_loss],
+)
+def test_the_discriminator_loss_reads_real_media_then_fake(
+    entry: Callable[..., TrainStepOutput],
+) -> None:
+    torch.manual_seed(0)
+    size = 5
+    batch = _batch(size)
+    gan = _make_gan()
+    calls: list[_Scored] = []
+    gan.discriminator.loss = partial(_record_loss, calls, gan.discriminator.loss)
+
+    result = entry(gan, **batch)
+
+    [(_, scored, loss)] = calls
+    label = torch.cat([torch.ones(size, 1), torch.zeros(size, 1)])
+    media = torch.cat([batch["media"], result["model"]])
+    torch.testing.assert_close(scored, {"media": media, "label": label})
+    metrics = result.get("metrics", {})
+    assert torch.equal(torch.as_tensor(metrics["d_loss"]), loss.mean())
+
+
+type _Scored = tuple[object, dict[str, object], Tensor]
+"""One call of a loss: its prediction, its keywords, and the loss it returned."""
+
+
+def _record_loss(
+    seen: list[_Scored],
+    loss: Callable[..., LossOutput],
+    prediction: object,
+    **batch: object,
+) -> LossOutput:
+    result = loss(prediction, **batch)
+    seen.append((prediction, batch, result["loss"].detach()))
+    return result
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [GANTrainStep.train_step, GANTrainStep.train_loss, GANTrainStep.eval_loss],
+)
+@pytest.mark.parametrize("role", ["generator", "discriminator"])
+def test_an_output_that_is_no_tensor_names_the_model_it_came_from(
+    entry: Callable[..., TrainStepOutput],
+    role: str,
+) -> None:
+    config, generator_step, discriminator_step = _gan_config()
+    step = generator_step if role == "generator" else discriminator_step
+    step.model = _Unscorable.Config()
+    with pytest.raises(TypeError, match=f"{role} output"):
+        entry(config.make(), **_batch())
+
+
+class _Unscorable(nn.Module):
+    """Returns its tensor inside a dict, which no GAN objective can stack."""
+
+    class Config(Fig["_Unscorable"]): ...
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(()))
+
+    @override
+    def forward(self, **inputs: Tensor) -> dict[str, Tensor]:
+        return {name: value * self.scale for name, value in inputs.items()}
 
 
 def test_train_step_shapes_and_keys() -> None:
@@ -507,12 +603,18 @@ def test_closures_recompute_both_objectives() -> None:
     generator_step.optimizer = PartialConfig(_ClosureSGD, lr=1e-2)
     discriminator_step.optimizer = PartialConfig(_ClosureSGD, lr=1e-2)
     _ClosureSGD.closure_losses = []
-    config.make().train_step(**_batch())
+    gan = config.make()
+    calls: tuple[list[_Scored], list[_Scored]] = ([], [])
+    for step, seen in zip((gan.generator, gan.discriminator), calls, strict=True):
+        step.loss = partial(_record_loss, seen, step.loss)
+    gan.train_step(**_batch())
     assert len(_ClosureSGD.closure_losses) == 2
     assert all(math.isfinite(loss) for loss in _ClosureSGD.closure_losses)
+    for objective, recomputed in calls:
+        torch.testing.assert_close(recomputed, objective)
 
 
-def test_a_non_tensor_generator_output_is_refused() -> None:
+def test_a_batch_without_real_media_is_refused() -> None:
     gan = _make_gan()
     with pytest.raises(TypeError, match="batch 'media'"):
         gan.train_step(noise=torch.randn(BATCH, LATENT))
@@ -526,22 +628,29 @@ def test_checkpoint_round_trip() -> None:
     restored = _make_gan()
     restored.load_state_dict(gan.state_dict())
     assert restored.global_step == gan.global_step == 1
+    for step in (restored.generator, restored.discriminator):
+        moments = cast("dict[int, object]", step.optimizer.state_dict()["state"])
+        assert len(moments) == len(list(step.model.parameters()))
     torch.testing.assert_close(
         restored.eval_loss(**batch)["loss"],
         gan.eval_loss(**batch)["loss"],
     )
 
 
-def test_load_state_dict_forwards_strict_and_load_optimizer() -> None:
+@pytest.mark.parametrize("role", ["generator", "discriminator"])
+def test_load_state_dict_forwards_strict_and_load_optimizer(
+    role: Literal["generator", "discriminator"],
+) -> None:
     torch.manual_seed(0)
     gan = _make_gan()
     gan.train_step(**_batch())
     state = gan.state_dict()
-    del state["discriminator"]["model"]["fc.bias"]
+    del state[role]["model"]["fc.bias"]
     restored = _make_gan()
-    optimizer_before = restored.generator.optimizer.state_dict()
+    steps = (restored.generator, restored.discriminator)
+    optimizers_before = [step.optimizer.state_dict() for step in steps]
     restored.load_state_dict(state, strict=False, load_optimizer=False)
-    assert restored.generator.optimizer.state_dict() == optimizer_before
+    assert [step.optimizer.state_dict() for step in steps] == optimizers_before
     with pytest.raises(RuntimeError, match=r"fc\.bias"):
         _make_gan().load_state_dict(state)
 

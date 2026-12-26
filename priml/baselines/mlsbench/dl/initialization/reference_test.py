@@ -7,7 +7,7 @@ edit produced, written by ``scripts/capture_reference.py``. Equality is exact.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
@@ -17,6 +17,9 @@ from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.testing.golden import mismatches, read_tensors
 
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -222,6 +225,20 @@ def test_the_port_record_joins_every_part_the_golden_holds(
             },
         },
     )
+
+
+def test_the_port_record_draws_from_every_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def draws(names: Iterable[str]) -> dict[str, torch.Tensor]:
+        return {f"draws/{name}": torch.zeros(2) for name in names}
+
+    monkeypatch.setattr(reference, "draws_record", draws)
+    for part in ("network_record", "lockstep_record"):
+        monkeypatch.setattr(reference, part, keyed)
+    assert {k for k in reference.port_record() if k.startswith("draws/")} == {
+        f"draws/{name}" for name in reference.INITIALIZATIONS
+    }
 
 
 if __name__ == "__main__":

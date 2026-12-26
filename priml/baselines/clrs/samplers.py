@@ -611,8 +611,14 @@ def segments_data(
     Returns:
       inputs: The endpoints' x and y coordinates.
 
+    Raises:
+      ValueError: The square of ``high - low`` is 0, so no two segments cross.
+
     """
     del length
+    width = float(high) - float(low)
+    if width * width == 0.0:
+        raise ValueError(f"Range [{low}, {high}) is too small for segments to cross.")
     coin_flip = sampler.rng.binomial(1, 0.5)
     xs = sampler.random_sequence(length=4, low=low, high=high)
     ys = sampler.random_sequence(length=4, low=low, high=high)
@@ -655,7 +661,8 @@ def convex_hull_data(
         ):
             return [xs, ys]
     raise RuntimeError(
-        f"Could not sample {length} stable points within {10_000} tries.",
+        f"Could not sample {length} stable points within "
+        f"{collinearity_resampling_attempts} tries.",
     )
 
 

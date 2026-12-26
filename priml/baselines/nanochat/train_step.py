@@ -714,7 +714,6 @@ class NgramTrainStep(NanoChatTrainStep):
             self._bind_ngram_gradients(model)
         if self._optimizer_update is not None:
             for group in self.optimizer.param_groups:
-                group["initial_lr"] = group["lr"]
                 if "betas" in group:
                     group["initial_betas"] = group["betas"]
                 if "beta2" in group:

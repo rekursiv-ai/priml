@@ -350,6 +350,14 @@ def test_kv_cache_update_rejects_values_of_another_length() -> None:
     assert cache.length == cache.seen == 0
 
 
+def test_kv_cache_update_writes_one_row_to_every_row_of_the_batch() -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=5, channels_head=6)
+    shared = _ramp(range(3))[:1]
+    keys, values = cache.update(shared, -shared)
+    assert torch.equal(keys, shared.expand(2, -1, -1, -1))
+    assert torch.equal(values, -shared.expand(2, -1, -1, -1))
+
+
 def test_kv_cache_failed_update_leaves_the_cache_unchanged() -> None:
     cache = KVCache.alloc(batch=2, num_heads=3, max_seq=7, channels_head=4)
     keys = torch.arange(2 * 3 * 6 * 4, dtype=torch.float32).reshape(2, 3, 6, 4)

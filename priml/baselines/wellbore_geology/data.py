@@ -618,11 +618,8 @@ class ImageFeatures:
             ("pf_prob_ffbsi", "pf_tvt_rel_pred_ffbsi"),
         ):
             values = _vector_at(cache[depth_name], source, default=np.nan) + delta
-            invalid = (
-                ~np.isfinite(source)
-                | ~np.isfinite(values)
-                | (result[probability_name].sum(axis=1) <= 0)
-            )
+            # A row outside the cached window reads NaN here.
+            invalid = ~np.isfinite(values) | (result[probability_name].sum(axis=1) <= 0)
             result[probability_name][invalid] = 0
             values[invalid] = 0
             result[depth_name] = values
@@ -929,7 +926,7 @@ class BootstrapTrend:
             [block.weight for block in config.blocks],
             dtype=np.float64,
         )
-        _validate_distribution(weights, count=len(self.lengths), name="Bootstrap block")
+        _validate_distribution(weights, name="Bootstrap block")
         self.weights = weights / weights.sum()
         self.pool: list[NDArray[np.float32]] = []
 
@@ -999,7 +996,7 @@ class BootstrapTrend:
                 len(derivatives) - cursor,
             )
             donor = self.pool[python.randint(0, len(self.pool) - 1)]
-            count = min(requested, len(donor), len(derivatives) - cursor)
+            count = min(requested, len(donor))
             start = python.randint(0, len(donor) - count) if len(donor) > count else 0
             block = donor[start : start + count].copy()
             if len(block) > 1 and python.random() < self.config.reverse_probability:
@@ -1016,8 +1013,8 @@ class BootstrapTrend:
             cursor += count
         result = np.empty(length, dtype=np.float32)
         result[0] = 0
-        result[1:] = np.cumsum(derivatives).astype(np.float32)
-        return (result - result.flat[0]).astype(np.float32)
+        result[1:] = np.cumsum(derivatives)
+        return result
 
 
 class BoxcarComponent:
@@ -1083,14 +1080,9 @@ class GammaBias:
                 [c.weight for c in config.components],
                 dtype=np.float32,
             )
-        _validate_distribution(
-            components,
-            count=len(config.components),
-            name="Gamma component",
-        )
+        _validate_distribution(components, name="Gamma component")
         _validate_distribution(
             np.asarray([r.weight for r in config.ranges]),
-            count=len(config.ranges),
             name="Gamma range",
         )
 
@@ -1708,9 +1700,7 @@ class PathSimulation:
         if shift:
             changed -= shift
             z += shift
-            new_known = known.copy()
-            finite = np.isfinite(new_known)
-            new_known[finite] -= shift
+            new_known = known - shift
         if config.prefix_sample_rows > 0:
             new_known = known.copy()
             new_known[~suffix] = changed[~suffix]
@@ -1767,18 +1757,12 @@ class PathSimulation:
 def _validate_distribution(
     weights: NDArray[np.float32] | NDArray[np.float64],
     *,
-    count: int,
     name: str,
 ) -> None:
+    # A NaN or infinite weight makes the total nonfinite too.
     with np.errstate(over="ignore", invalid="ignore"):
         total = weights.sum()
-    if (
-        len(weights) != count
-        or np.count_nonzero(~np.isfinite(weights))
-        or np.count_nonzero(weights < 0)
-        or not np.isfinite(total)
-        or total <= 0
-    ):
+    if np.count_nonzero(weights < 0) or not np.isfinite(total) or total <= 0:
         raise ValueError(f"{name} weights must form a positive distribution.")
 
 
@@ -2697,7 +2681,7 @@ class ExpandPrediction:
         the features."""
 
     def __init__(self, config: Config) -> None:
-        if min(config.prefix_rows, config.target_rows, config.downsample) < 0:
+        if config.prefix_rows < 0 or min(config.target_rows, config.downsample) < 1:
             raise ValueError("Prediction expansion requires its window geometry.")
         if config.target_stats is None:
             raise ValueError("Prediction expansion requires its target statistics.")
@@ -2741,6 +2725,9 @@ class ExpandPrediction:
         Returns:
           rows: Complete suffix observations in the input well order.
 
+        Raises:
+          ValueError: A well's metadata does not hold one entry per suffix row.
+
         """
         wells: list[str] = []
         indices: list[NDArray[np.int64]] = []
@@ -2757,6 +2744,12 @@ class ExpandPrediction:
             heights.append(np.asarray(meta["suffix_z"], dtype=np.float32))
             if include_target:
                 targets.append(np.asarray(meta["TVT"], dtype=np.float32))
+            if any(
+                len(column[-1]) != count
+                for column in (indices, heights, targets)
+                if column
+            ):
+                raise ValueError("Original prediction metadata lengths differ.")
         return PredictionRows(
             well_ids=tuple(wells),
             submit_indices=np.concatenate(indices),

@@ -10,6 +10,7 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, override
 from unittest import mock
 
@@ -21,12 +22,19 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
+from priml.baselines.mlsbench.dl.vision.train_step import cosine_annealing
 from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
+from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-    from pathlib import Path
+
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
+_DATA: Final = _CWD / "testdata"
 
 BLOCK: Final = (
     "class CustomBlock(nn.Module):\n"
@@ -46,8 +54,10 @@ SCRIPT: Final = (
     )
     .replace("class BasicBlock(nn.Module):\n    pass\n", BLOCK)
     .replace(
-        "        self.fc = nn.Linear(4, num_classes)\n",
-        "        self.block = block(4, 4, 1)\n        self.fc = nn.Linear(4, num_classes)\n",
+        "        self.stages = nn.ModuleList(\n"
+        "            nn.ModuleList(block() for _ in range(count)) for count in num_blocks\n"
+        "        )\n",
+        "        self.block = block(4, 4, 1)\n",
     )
     .replace(
         "F.adaptive_avg_pool2d(F.relu(self.conv(x)), 1)",
@@ -183,6 +193,26 @@ def test_a_block_run_records_draws_and_counts_an_unreached_parameter_zero(
     assert torch.equal(dropped["d/param_grad"], torch.zeros(3))
 
 
+def test_a_block_run_accumulates_weighted_backwards_then_evaluates() -> None:
+    features = upstream.fixed_features()
+    record = upstream.block_run(_ScaledInTraining, "b")
+    weight = sum((i + 1) / 8 for i in range(upstream.FORWARDS))
+    expected = {
+        "b/train": torch.stack([features * 2] * upstream.FORWARDS),
+        "b/grad": torch.full(upstream.FEATURES, 2 * weight),
+        "b/param_grad": (weight * features.sum()).reshape(1),
+        "b/eval": features,
+        "b/draws": torch.empty(0),
+    }
+    assert mismatches(expected, record) == []
+
+
+def test_the_fixed_features_are_the_pattern_the_reference_was_run_on() -> None:
+    features = upstream.fixed_features()
+    assert features.shape == upstream.FEATURES
+    assert features.flatten()[:5].tolist() == [-1.375, -0.5, 0.375, 1.25, -0.75]
+
+
 def test_a_block_counter_starts_at_zero_for_each_run_and_is_restored(
     tmp_path: Path,
 ) -> None:
@@ -209,6 +239,8 @@ def test_each_variant_runs_its_baselines_block(tmp_path: Path) -> None:
     basic = upstream.upstream_blocks(variants["basic"], "basic")
     gated = upstream.upstream_blocks(variants["gated_residual"], "gated_residual")
     assert {k.split("/")[2] for k in basic} == {"identity", "projected"}
+    assert basic["block/basic/identity/eval"].shape == upstream.FEATURES
+    assert basic["block/basic/projected/eval"].shape == (2, 4, 2, 3)
     assert torch.equal(
         basic["block/basic/identity/eval"],
         gated["block/gated_residual/identity/eval"],
@@ -316,20 +348,40 @@ def test_the_record_holds_every_block_and_the_pristine_recipe(tmp_path: Path) ->
         for name, script in variants.items()
     }
     record = upstream.upstream_record(variants, traces, lockstep)
-    assert {k.split("/")[1] for k in record if k.startswith("block/")} == set(variants)
-    assert {k for k in record if k.startswith("draws/")} == {
-        f"draws/{name}" for name in variants
+    golden = read_tensors(_DATA / "reference.pt")
+    assert {k: v.dtype for k, v in record.items()} == {
+        k: v.dtype for k, v in golden.items()
     }
     assert record["schedule/lr"].shape == (200,)
     assert record["optimizer/settings"].shape == (len(reference.HYPERPARAMETERS),)
-    assert "lockstep/stochastic_depth/loss" in record
+    assert record["best/accuracy"].item() == traces["basic"].best
+    for name, trace in traces.items():
+        assert record[f"draws/{name}"] is trace.draws
+
+
+def test_lockstep_anneals_each_epoch_and_keys_its_record_as_asked(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["basic"]
+    trace = vision_upstream.trace_main(script)
+    training = EpochSpy(cast(Script, script).train_epoch)
+    with mock.patch.object(script, "train_epoch", training):
+        record, _ = upstream.upstream_lockstep(script, "basic", trace, key="k/x")
+    assert training.rates == [
+        cosine_annealing(epoch, base_lr=0.1, total_epochs=reference.EPOCHS)
+        for epoch in range(reference.STEPS)
+    ]
+    assert record.keys() == {"k/x/loss", "k/x/logits", "k/x/probe"}
 
 
 def test_block_positions_lists_each_block_index_then_the_class_counter(
     tmp_path: Path,
 ) -> None:
     script = scripts(tmp_path)["stochastic_depth"]
-    positions = upstream.block_positions(script, "resnet20-cifar10")
+    building = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", building):
+        positions = upstream.block_positions(script, "resnet20-cifar10")
+    assert building.calls == [(("resnet20", 10), {})]
     assert positions.tolist() == [6, 6]
 
 
@@ -343,6 +395,18 @@ class _Unused(torch.nn.Module):
     @override
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x * 2
+
+
+class _ScaledInTraining(torch.nn.Module):
+    """Scales its input by a learned factor while training, and not in evaluation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.tensor(2.0))
+
+    @override
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.scale if self.training else x
 
 
 if __name__ == "__main__":

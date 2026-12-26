@@ -20,6 +20,7 @@ from priml.baselines.oscillator.train_step import (
     Selection,
     fit_with_validation,
 )
+from priml.testing.devices import fake_accelerator
 from priml.train.custom_types import TrainStepOutput
 
 
@@ -239,6 +240,79 @@ def test_ridge_correction_learns_a_constant_residual_without_validation_targets(
     torch.testing.assert_close(method.predict(validation.media), expected)
 
 
+@pytest.mark.parametrize("constant", [False, True])
+def test_ridge_correction_solves_the_penalized_fit_on_standardized_histories(
+    constant: bool,
+) -> None:
+    draws = torch.rand(
+        5,
+        3 * 2 + 4 * 2,
+        generator=torch.Generator().manual_seed(3),
+        dtype=torch.float64,
+    )
+    media = draws[:, :6].reshape(5, 3, 2) * torch.tensor([0.1, 3.0]) + 1
+    if constant:
+        media[:, 0, 0] = 2.0
+    train = Windows(media=media, label=draws[:, 6:].reshape(5, 4, 2))
+    simulator = ForecastData.Config().cheap.make()
+    method = RidgeCorrection.Config(penalty=0.25).make()
+    method.fit(train, validation=train, synthetic=train, simulator=simulator)
+
+    flat = media.flatten(start_dim=1)
+    mean = flat.mean(0)
+    scale = ((flat - mean).square().sum(0) / 5).sqrt()
+    if constant:
+        scale[0] = 1.0
+    features = (flat - mean) / scale
+    residual = (train.label - simulator.forecast_history(media, steps=4)).flatten(1)
+    center = residual.mean(0)
+    penalty_rows = 0.5 * torch.eye(6, dtype=torch.float64)
+    weights = torch.linalg.lstsq(
+        torch.cat((features, penalty_rows)),
+        torch.cat((residual - center, torch.zeros(6, 8, dtype=torch.float64))),
+    )[0]
+    queries = media.flip(0) * 1.5
+    if constant:
+        queries[:, 0, 0] = 2.0
+    correction = (queries.flatten(1) - mean) / scale @ weights + center
+    torch.testing.assert_close(
+        method.predict(queries),
+        simulator.forecast_history(queries, steps=4) + correction.reshape(5, 4, 2),
+    )
+
+
+def test_dlinear_forecasts_in_the_units_of_its_input() -> None:
+    cfg = exp_smoke().copy_tree().finalize()
+    assert isinstance(cfg.method, DLinearForecast.Config)
+    method = cfg.method.make()
+    mean = method.mean = torch.tensor([[[2.0, -1.0]]])
+    scale = method.scale = torch.tensor([[[4.0, 0.5]]])
+    media = torch.rand(3, cfg.data.seq_len, 2)
+    with torch.no_grad():
+        expected = method.step.net((media - mean) / scale) * scale + mean
+    assert not torch.equal(expected[:, :1].expand_as(expected), expected)
+    assert torch.equal(method.predict(media), expected)
+
+
+def test_dlinear_scores_on_its_device_and_answers_on_the_input_s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def echo(media: Tensor) -> Tensor:
+        assert media.device.type == "cuda"
+        return media
+
+    cfg = exp_smoke().copy_tree().finalize()
+    method = cfg.method.make()
+    assert isinstance(method, DLinearForecast)
+    # Windows.channel_stats keeps one mean and one scale per channel, [1, 1, C].
+    method.mean, method.scale = torch.zeros(1, 1, 2), torch.ones(1, 1, 2)
+    media = torch.rand(3, 4, 2)
+    monkeypatch.setattr(type(method.step), "device", torch.device("cuda"))
+    monkeypatch.setattr(type(method.step), "net", staticmethod(echo))
+    with fake_accelerator("DLinearForecast.predict"):
+        assert method.predict(media).device == media.device
+
+
 def test_geometry_lives_only_on_the_model() -> None:
     names = {item.name for item in dataclasses.fields(DLinearForecast.Config)}
     assert names.isdisjoint({"seq_len", "pred_len"})
@@ -292,7 +366,7 @@ def test_time_and_epoch_budgets_are_rejected(budget: str) -> None:
         cfg.step.train_budget_sec = 1.0
     else:
         cfg.step.train_budget_epochs = 1.0
-    with pytest.raises(ValueError, match=budget):
+    with pytest.raises(ValueError, match=rf" {budget}\.$"):
         cfg.make()
 
 
@@ -332,17 +406,27 @@ def test_ridge_rejects_invalid_penalty(penalty: float) -> None:
         RidgeCorrection.Config(penalty=penalty).make()
 
 
-def test_unfitted_models_and_invalid_training_counts_fail() -> None:
+def test_unfitted_models_cannot_predict() -> None:
     cfg = exp_smoke().copy_tree().finalize()
     media = torch.zeros(4, cfg.data.seq_len, 2)
     with pytest.raises(RuntimeError, match="before predicting"):
         cfg.method.make().predict(media)
     with pytest.raises(RuntimeError, match="before predicting"):
         RidgeCorrection.Config().make().predict(media)
-    zero = DLinearForecast.Config()
-    zero.updates = 0
+
+
+def test_one_update_batch_and_interval_are_enough() -> None:
+    cfg = DLinearForecast.Config()
+    cfg.updates = cfg.validation_every = cfg.batch_size = 1
+    assert cfg.make().config.updates == 1
+
+
+@pytest.mark.parametrize("counts", [(0, 1, 1), (1, 0, 1), (1, 1, 0)])
+def test_every_training_count_must_be_positive(counts: tuple[int, int, int]) -> None:
+    cfg = DLinearForecast.Config()
+    cfg.updates, cfg.validation_every, cfg.batch_size = counts
     with pytest.raises(ValueError, match="positive"):
-        zero.make()
+        cfg.make()
 
 
 @pytest.mark.parametrize("split", ["validation", "shape"])

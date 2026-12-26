@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import cast
+
+import dataclasses
 
 import pytest
 import torch
@@ -12,7 +15,12 @@ from priml.baselines.craftax.game.state import ATN_DIM, DEFAULT_MAX_TIMESTEPS, O
 from priml.baselines.craftax.world_model import testing
 from priml.baselines.craftax.world_model.batch import pack_windows
 from priml.baselines.craftax.world_model.engine import Engine
-from priml.baselines.craftax.world_model.schema import done_id
+from priml.baselines.craftax.world_model.model import FrameEncoder
+from priml.baselines.craftax.world_model.schema import (
+    craftax_schema,
+    done_id,
+    number_id,
+)
 from priml.baselines.craftax.world_model.testing import (
     FakeGraph,
     FakeStream,
@@ -27,6 +35,7 @@ from priml.baselines.craftax.world_model.testing import (
     row_state,
     row_zero_done,
     small_schema,
+    tiny_config,
     tiny_model,
     window_segment,
 )
@@ -67,9 +76,25 @@ def test_tiny_models_are_equal_copies_and_restore_the_rng() -> None:
     ):
         assert torch.equal(a, b), name
     assert not first.training
+    smallest = tiny_model(schema, global_layers=1, local_layers=1, untied_output=False)
+    assert first.state_dict().keys() == smallest.state_dict().keys()
     untied = tiny_model(schema, untied_output=True, global_layers=2, local_layers=2)
     assert len(untied.transformer.blocks) == 2
-    assert untied.state_dict().keys() != first.state_dict().keys()
+    assert untied.output_table is not None
+
+
+def test_tiny_config_defaults_to_one_block_per_stack_and_a_tied_table() -> None:
+    config = tiny_config(small_schema())
+    assert config.transformer.num_layers == 1
+    assert isinstance(config.encoder, FrameEncoder.Config)
+    assert config.encoder.stack.num_layers == config.decoder.stack.num_layers == 1
+    assert config.output_table is None
+
+
+def test_an_untied_output_table_starts_near_zero() -> None:
+    table = tiny_config(small_schema(), untied_output=True).make().output_table
+    assert table is not None
+    assert float(table.weight.detach().std()) == pytest.approx(0.02, rel=0.1)
 
 
 def test_random_segment_fits_the_schema_and_its_terminal_flag() -> None:
@@ -82,8 +107,35 @@ def test_random_segment_fits_the_schema_and_its_terminal_flag() -> None:
     assert closed.cells.shape[0] == 3
     assert closed.done.tolist() == [False, False, True]
     assert not closed.starts_episode
-    for column, field in enumerate(schema.cell_fields):
-        assert int(open_.cells[..., column].max()) < field.valid
+
+
+def test_random_segment_draws_the_whole_range_of_every_value() -> None:
+    schema = dataclasses.replace(craftax_schema(), cell_slots=2)
+    segment = random_segment(schema, 3_000, seed=0)
+    cells = segment.cells.flatten(0, 1)
+    assert cells.amin(0).tolist() == [0] * len(schema.cell_fields)
+    assert cells.amax(0).tolist() == [field.valid - 1 for field in schema.cell_fields]
+    zero = number_id(0)
+    ranges = [(low - zero, high - zero) for low, high in schema.scalar_ranges]
+    assert segment.aux.amin(0).tolist() == [low for low, _ in ranges]
+    assert segment.aux.amax(0).tolist() == [high for _, high in ranges]
+    assert (int(segment.actions.min()), int(segment.actions.max())) == (0, ATN_DIM - 1)
+    assert (int(segment.reward.min()), int(segment.reward.max())) == (-1, 3)
+
+
+def test_random_segment_repeats_its_seed_in_the_archives_types() -> None:
+    first, again = (random_segment(small_schema(), 5, seed=0) for _ in range(2))
+    for name, dtype in (
+        ("cells", torch.uint8),
+        ("aux", torch.int16),
+        ("actions", torch.uint8),
+        ("reward", torch.int16),
+    ):
+        value, repeated = (
+            cast("torch.Tensor", getattr(s, name)) for s in (first, again)
+        )
+        assert value.dtype == dtype, name
+        assert torch.equal(value, repeated), name
 
 
 def test_row_zero_done_forces_only_row_zeros_act_done() -> None:
@@ -120,6 +172,15 @@ def test_played_frames_record_each_decision_up_to_the_end() -> None:
     assert frames.masks.shape == (4, ATN_DIM)
     assert frames.cells.shape == (4, 99, 8)
     assert frames.aux.shape == (4, OBS_SIZE - 99 * 8)
+    assert frames.observations.dtype == torch.float32
+    assert frames.masks.dtype == torch.bool
+    assert (frames.cells.dtype, frames.aux.dtype) == (torch.uint8, torch.int16)
+
+
+def test_played_frames_repeat_for_a_world() -> None:
+    with eager(world=tiny_world):
+        first, again = (played_frames(world_seed=3, decisions=16) for _ in range(2))
+    assert torch.equal(first.observations, again.observations)
 
 
 def test_played_frames_stop_when_the_episode_ends() -> None:
@@ -163,8 +224,14 @@ def test_random_contexts_split_prefix_from_steps() -> None:
     assert contexts.prefix_cells.shape[:2] == (2, 3)
     segment = random_segment(small_schema(), 5, seed=5)
     assert torch.equal(contexts.prefix_cells[0], segment.cells[:3])
-    assert float(contexts.prefix_previous_actions[0, 0]) == 0.0
-    assert float(contexts.previous_actions[0, 0]) == float(segment.actions[2])
+    assert contexts.prefix_previous_actions[0].tolist() == [
+        0,
+        *segment.actions[:2].tolist(),
+    ]
+    assert contexts.previous_actions[0].tolist() == segment.actions[2:4].tolist()
+    assert contexts.prefix_counts.tolist() == [0, 2]
+    second = random_segment(small_schema(), 5, seed=6)
+    assert torch.equal(contexts.prefix_cells[1], second.cells[:3])
 
 
 def test_window_segment_takes_the_inclusive_range() -> None:
@@ -173,8 +240,10 @@ def test_window_segment_takes_the_inclusive_range() -> None:
     actions = torch.arange(5)
     segment = window_segment(cells, aux, actions, first=1, last=3, anchored=True)
     assert torch.equal(segment.cells, cells[1:4])
+    assert torch.equal(segment.aux, aux[1:4])
     assert segment.actions.tolist() == [1, 2, 3]
     assert segment.reward.tolist() == [0, 0, 0]
+    assert segment.reward.dtype == torch.int16
     assert segment.starts_episode
 
 
@@ -193,8 +262,21 @@ def test_final_hidden_stops_at_the_tap_and_restores_the_stack() -> None:
     assert logits.action.shape[0] == 1
 
 
+def test_context_features_read_each_windows_last_obs_at_the_tap() -> None:
+    model = tiny_model(small_schema(), global_layers=2)
+    windows = [
+        random_segment(small_schema(), 2, seed=1, starts=False),
+        random_segment(small_schema(), 3, seed=2, starts=True),
+    ]
+    with torch.no_grad():
+        hidden = final_hidden(model, layers=1, windows=windows)
+        got = context_features(model, layers=1, windows=windows)
+    assert got.dtype == torch.float32
+    assert torch.equal(got, torch.stack([hidden[0, 2 * 1], hidden[1, 1 + 2 * 2]]))
+
+
 def test_context_reference_equals_each_windows_own_features() -> None:
-    model = tiny_model(small_schema())
+    model = tiny_model(small_schema(), global_layers=2)
     contexts = random_contexts(
         torch.tensor([[1, 2]]),
         torch.tensor([[True, True]]),
@@ -266,6 +348,10 @@ def test_scripted_cuda_records_each_call_in_its_role() -> None:
         "exit side",
         "exit cpu",
     ]
+    side.wait_stream(main)
+    second.run = partial(cuda.log.append, "reran")
+    second.replay()
+    assert cuda.log[-3:] == ["side waits main", "replay 1", "reran"]
 
 
 def test_scripted_cuda_fails_every_call_a_graphed_step_never_makes() -> None:

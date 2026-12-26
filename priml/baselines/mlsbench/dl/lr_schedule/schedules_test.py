@@ -50,15 +50,41 @@ def test_one_cycle_rises_to_the_peak_then_falls_to_the_floor() -> None:
     assert rate(2) < rate(3) > rate(4)
 
 
-def test_one_cycle_of_one_epoch_stays_at_the_start() -> None:
-    assert one_cycle(
-        0,
-        base_lr=1.0,
-        total_epochs=1,
-        pct_start=0.3,
-        div_factor=4.0,
-        final_div=8.0,
-    ) == pytest.approx(0.25)
+def test_one_cycle_passes_each_half_cosines_midpoint() -> None:
+    rates = [
+        one_cycle(
+            epoch,
+            base_lr=1.0,
+            total_epochs=11,
+            pct_start=0.2,
+            div_factor=4.0,
+            final_div=8.0,
+        )
+        for epoch in (1, 6)
+    ]
+    assert rates == pytest.approx([(0.25 + 1.0) / 2, (1.0 + 0.125) / 2])
+
+
+@pytest.mark.parametrize(
+    ("total_epochs", "expected"),
+    [(1, [0.25]), (2, [0.25, 0.125])],
+)
+def test_one_cycle_of_one_or_two_epochs_holds_only_its_ends(
+    total_epochs: int,
+    expected: list[float],
+) -> None:
+    rates = [
+        one_cycle(
+            epoch,
+            base_lr=1.0,
+            total_epochs=total_epochs,
+            pct_start=0.3,
+            div_factor=4.0,
+            final_div=8.0,
+        )
+        for epoch in range(total_epochs)
+    ]
+    assert rates == pytest.approx(expected)
 
 
 if __name__ == "__main__":

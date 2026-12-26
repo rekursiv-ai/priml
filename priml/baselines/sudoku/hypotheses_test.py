@@ -6,7 +6,9 @@ these tests pin each piece's contract on a tiny model.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+import math
 
 from torch import Tensor, nn
 
@@ -25,10 +27,16 @@ from priml.baselines.sudoku.hypotheses import (
 )
 from priml.baselines.sudoku.latent_recursion import LatentRecursion, recipe_block
 from priml.baselines.sudoku.losses import token_cross_entropy
+from priml.model.prefix import SparsePuzzleEmbedding
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
+from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import rng_fingerprint
+
+
+if TYPE_CHECKING:
+    from priml.baselines.sudoku.routing import Routed
 
 
 ROWS: Final = 3
@@ -107,19 +115,84 @@ def test_truncated_normal_is_seeded_bounded_and_unit_variance() -> None:
     assert torch.equal(rng_fingerprint(), before)
     assert torch.equal(first, again)
     assert not torch.equal(first, other)
-    assert 2.0 < float(first.abs().max()) < 2.5
     assert abs(float(first.var()) - 1.0) < 0.1
 
 
-def test_equalize_alignment_matches_every_row_to_row_zero() -> None:
+def test_truncated_normal_reaches_two_truncated_deviations_and_no_further() -> None:
+    samples = truncated_normal_(
+        torch.empty(65_536, dtype=torch.float64),
+        generator=torch.Generator().manual_seed(0),
+    )
+    deviation_of_a_unit_normal_cut_at_two = 0.879626
+    bound = 2 / deviation_of_a_unit_normal_cut_at_two
+    for tail in (samples, -samples):
+        assert float(tail.max()) == pytest.approx(bound, abs=2e-3)
+        assert int((tail == tail.max()).sum()) == 1
+    assert float(samples.var()) == pytest.approx(1.0, abs=0.02)
+    assert float(samples.mean()) == pytest.approx(0.0, abs=0.02)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_equalize_alignment_matches_every_row_to_row_zero(batched: bool) -> None:
     generator = torch.Generator().manual_seed(0)
-    rows = torch.randn(3, 12, generator=generator, dtype=torch.float64)
-    basis = torch.eye(12, dtype=torch.float64)[:, [1, 4, 7, 10]]
-    norms = rows.norm(dim=-1)
-    equalize_alignment(rows, basis)
-    fraction = (rows @ basis).norm(dim=-1) / rows.norm(dim=-1)
-    assert torch.allclose(rows.norm(dim=-1), norms)
-    assert torch.allclose(fraction, fraction[:1].expand(3))
+    shape = (4, 3, 5, 12) if batched else (3, 12)
+    states = torch.randn(shape, generator=generator, dtype=torch.float64)
+    states *= torch.linspace(0.5, 4.0, states[..., 0].numel()).reshape(*shape[:-1], 1)
+    basis = torch.eye(12)[:, [1, 4, 7, 10]]
+    before = states.clone()
+    equalize_alignment(states, basis, batched=batched)
+
+    top = basis.double()
+    head = 1 if batched else 0
+    fraction = (states @ top).norm(dim=-1) / states.norm(dim=-1)
+    first = fraction.narrow(head, 0, 1).expand_as(fraction)
+    torch.testing.assert_close(fraction, first)
+    torch.testing.assert_close(states.norm(dim=-1), before.norm(dim=-1))
+    assert torch.equal(states.select(head, 0), before.select(head, 0))
+    for projector in (top @ top.T, torch.eye(12).double() - top @ top.T):
+        moved, original = states @ projector, before @ projector
+        cosine = nn.functional.cosine_similarity(moved, original, dim=-1)
+        torch.testing.assert_close(cosine, torch.ones_like(cosine))
+
+
+@pytest.mark.parametrize(("hidden", "rank"), [(4, 8), (12, 10)])
+def test_the_ffn_subspace_spans_the_strongest_input_directions(
+    hidden: int,
+    rank: int,
+) -> None:
+    torch.manual_seed(0)
+    config = tiny_config()
+    assert config.block is not None
+    assert isinstance(config.block.ffn, SwiGLU.Config)
+    config.block.ffn.channels_hidden = hidden
+    model = config.make().to(torch.float64)
+    basis = model.ffn_subspace()
+    assert (basis.shape, basis.dtype) == ((12, rank), torch.float64)
+    torch.testing.assert_close(
+        basis.T @ basis,
+        torch.eye(rank, dtype=torch.float64),
+        atol=1e-5,
+        rtol=0,
+    )
+    block = model.reasoning[0]
+    assert isinstance(block, TransformerBlock)
+    assert isinstance(block.ffn, SwiGLU)
+    weight = block.ffn.up_proj.weight.detach()
+    lost = weight - weight @ basis @ basis.T
+    strengths = torch.linalg.svdvals(weight)
+    torch.testing.assert_close(
+        lost.norm(),
+        strengths[rank:].norm(),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_a_model_built_on_meta_draws_its_rows_on_the_host() -> None:
+    with torch.device("meta"):
+        model = tiny_config().make()
+    assert model.fast_init.shape == (2, 12)
+    assert model.fast_init.device.type == "meta"
 
 
 def test_hypothesis_recursion_keeps_the_deployed_row_and_the_ambient_stream() -> None:
@@ -131,6 +204,7 @@ def test_hypothesis_recursion_keeps_the_deployed_row_and_the_ambient_stream() ->
     assert torch.equal(rng_fingerprint(), plain_rng)
     assert model.fast_init.shape == (2, 12)
     assert torch.equal(model.fast_init[0], plain.fast_init[0])
+    assert torch.equal(model.state_dict()["fast_init"], model.fast_init)
     plain_state = plain.state_dict()
     for name, value in model.state_dict().items():
         if name != "fast_init":
@@ -201,6 +275,22 @@ def test_winner_metrics_count_only_active_slots() -> None:
     assert float(metrics["hypothesis_loss_gap"]) == pytest.approx((2.0 + 1.5) / 2)
 
 
+def test_winner_metrics_share_wins_across_heads() -> None:
+    losses = torch.tensor([[1.0, 3.0, 5.0], [2.0, 2.5, 4.0], [9.0, 8.0, 0.0]])
+    winner = losses.argmin(dim=-1)
+    metrics = winner_metrics(losses, winner, active=torch.ones(3, dtype=torch.bool))
+    entropy = -(2 / 3 * math.log(2 / 3) + 1 / 3 * math.log(1 / 3))
+    assert float(metrics["hypothesis_max_win_fraction"]) == pytest.approx(2 / 3)
+    assert float(metrics["hypothesis_effective_heads"]) == pytest.approx(
+        math.exp(entropy),
+    )
+    assert float(metrics["hypothesis_loss_gap"]) == pytest.approx((2 + 0.5 + 8) / 3)
+    alone = winner_metrics(losses, winner, active=torch.tensor([False, True, False]))
+    assert float(alone["hypothesis_max_win_fraction"]) == 1.0
+    assert float(alone["hypothesis_effective_heads"]) == pytest.approx(1.0)
+    assert float(alone["hypothesis_loss_gap"]) == pytest.approx(0.5)
+
+
 def _route(
     routing: WinnerTakeAll,
     model: HypothesisRecursion,
@@ -208,7 +298,16 @@ def _route(
 ) -> Tensor:
     """Seat, route, and return the trained logits."""
     routing.seat(model, pool, global_step=7)
-    routed = routing(
+    return _forward(routing, model, pool).logits
+
+
+def _forward(
+    routing: WinnerTakeAll,
+    model: HypothesisRecursion,
+    pool: AtomicPool,
+) -> Routed:
+    """Route a seated pool under the plain token loss."""
+    return routing(
         model,
         pool,
         token_loss=lambda x, y: token_cross_entropy(
@@ -219,7 +318,16 @@ def _route(
         ),
         ignore_index=-100,
     )
-    return routed.logits
+
+
+def _losses(logits: Tensor, pool: AtomicPool) -> Tensor:
+    """Return each hypothesis's plain token loss on the pool's labels."""
+    return hypothesis_losses(
+        logits,
+        pool.labels,
+        lambda x, y: token_cross_entropy(x, y, label_smoothing=0.0, ignore_index=-100),
+        ignore_index=-100,
+    )
 
 
 def test_winner_take_all_trains_the_lowest_loss_hypothesis() -> None:
@@ -238,16 +346,63 @@ def test_winner_take_all_trains_the_lowest_loss_hypothesis() -> None:
         ],
         dim=1,
     )
-    losses = hypothesis_losses(
-        every,
-        pool.labels,
-        lambda x, y: token_cross_entropy(x, y, label_smoothing=0.0, ignore_index=-100),
-        ignore_index=-100,
-    )
-    winner = losses.argmin(dim=-1)
+    winner = _losses(every, pool).argmin(dim=-1)
     assert torch.equal(logits, every[torch.arange(ROWS), winner])
     logits.sum().backward()
     assert model.head.weight.grad is not None
+
+
+@pytest.mark.parametrize("routing", [WinnerTakeAll, WinnerRecompute])
+def test_routed_hypotheses_read_the_puzzle_table_and_the_feedback(
+    routing: type[WinnerTakeAll],
+) -> None:
+    torch.manual_seed(0)
+    config = tiny_config()
+    table = config.puzzle_emb = SparsePuzzleEmbedding.Config()
+    table.num_puzzles = 4
+    table.num_tokens = 2
+    table.batch_size = ROWS
+    config.feedback_init_std = 1.0
+    model = config.make().eval()
+    assert model.puzzle_emb is not None
+    with torch.no_grad():
+        model.puzzle_emb.weights.normal_()
+    pool = seated(model)
+    pool.puzzle_ids = torch.tensor([3, 0, 2], dtype=torch.int32)
+    feedback = pool.labels.flip(0)
+    router = routing.Config().make()
+    router.seat(model, pool, global_step=7)
+    starts = model.fresh_fast_states(ROWS, seed=7 * 1_024)
+    model.set_feedback(feedback)
+    logits = _forward(router, model, pool).logits
+
+    every = torch.stack(
+        [
+            model(pool.inputs, pool.z_slow, starts[:, head], pool.puzzle_ids, feedback)[
+                "logits"
+            ]
+            for head in range(2)
+        ],
+        dim=1,
+    )
+    winner = _losses(every, pool).argmin(dim=-1)
+    torch.testing.assert_close(logits, every[torch.arange(ROWS), winner])
+
+
+def test_each_hypothesis_carries_its_own_latent_for_active_slots_only() -> None:
+    torch.manual_seed(0)
+    model = tiny_config().make()
+    pool = seated(model)
+    router = WinnerTakeAll.Config().make()
+    router.seat(model, pool, global_step=7)
+    starts = model.fresh_fast_states(ROWS, seed=7 * 1_024)
+    pool.active = torch.tensor([True, False, True])
+    _forward(router, model, pool)
+    assert router.fast is not None
+    assert torch.equal(router.fast[1], starts[1])
+    for head in range(2):
+        rolled = model(pool.inputs, pool.z_slow, starts[:, head])["z_fast"]
+        torch.testing.assert_close(router.fast[[0, 2], head], rolled[[0, 2]])
 
 
 def test_a_reseat_redraws_only_the_freshly_seated_slots() -> None:
@@ -285,7 +440,7 @@ def test_winner_recompute_trains_the_same_winner() -> None:
 def test_routing_refuses_a_plain_recursion() -> None:
     torch.manual_seed(0)
     plain = LatentRecursion.Config().update(tiny_config(), skip_missing=True).make()
-    with pytest.raises(TypeError, match="HypothesisRecursion"):
+    with pytest.raises(TypeError, match="got LatentRecursion"):
         WinnerTakeAll(WinnerTakeAll.Config()).seat(
             plain,
             seated(tiny_config().make()),

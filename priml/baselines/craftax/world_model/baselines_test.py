@@ -68,6 +68,51 @@ def test_report_sets_model_nll_beside_the_targets_own_frequencies() -> None:
     }
 
 
+def test_report_averages_one_tally_over_its_targets() -> None:
+    result = report([_counts(model_correct=6)])
+    assert result["model_nll"] == {"action": 2 / 4, "reward": 15 / 5, "done": 0.0}
+    assert result["empirical_nll"] == pytest.approx(
+        {
+            "action": -(1 / 4 * math.log(1 / 4) + 3 / 4 * math.log(3 / 4)),
+            "reward": -(4 / 5 * math.log(4 / 5) + 1 / 5 * math.log(1 / 5)),
+            "done": 0.0,
+        },
+    )
+    assert result["cell_accuracy"] == {"model": 6 / 8, "copy": 2 / 8}
+    assert result["targets"] == {"action": 4, "reward": 5, "done": 6}
+
+
+@pytest.mark.parametrize(("model_correct", "beaten"), [(2, False), (6, True)])
+def test_a_tie_with_a_baseline_does_not_beat_it(
+    model_correct: int,
+    beaten: bool,
+) -> None:
+    assert report([_counts(model_correct=model_correct)])["beats"] == {
+        "action": True,
+        "reward": False,
+        "done": False,
+        "cells": beaten,
+    }
+
+
+def _counts(*, model_correct: int) -> dict[str, torch.Tensor]:
+    """Return a tally whose done NLL ties its baseline's; copying gets 2 of 8 cells."""
+    return {
+        "nll/action": torch.tensor(2.0),
+        "count/action": torch.tensor(4),
+        "nll/reward": torch.tensor(15.0),
+        "count/reward": torch.tensor(5),
+        "nll/done": torch.tensor(0.0),
+        "count/done": torch.tensor(6),
+        "action": torch.tensor([1, 0, 3]),
+        "reward": torch.tensor([4, 1]),
+        "done": torch.tensor([6, 0]),
+        "cells": torch.tensor(8),
+        "model_correct": torch.tensor(model_correct),
+        "copy_correct": torch.tensor(2),
+    }
+
+
 def _batch() -> tuple[Segment, PackedBatch]:
     """One window: a start job and three act jobs; frame 2 copies frame 1."""
     schema = craftax_schema()

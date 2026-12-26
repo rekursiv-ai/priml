@@ -1,1 +1,3 @@
-SdpaNaive.Config()
+SdpaNaive.Config(
+        scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+    )

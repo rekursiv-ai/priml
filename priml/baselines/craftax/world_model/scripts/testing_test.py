@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
+import argparse
 import itertools
 
 import pytest
@@ -13,6 +14,7 @@ from priml.baselines.craftax.world_model.scripts.testing import (
     Clock,
     CpuTorch,
     FakeCuda,
+    help_text,
 )
 
 
@@ -33,52 +35,67 @@ def test_a_graph_replays_the_call_captured_into_it() -> None:
     assert cuda.graphs == [graph]
 
 
-def test_a_capture_without_a_call_and_an_empty_replay_are_refused() -> None:
+def test_a_graph_replays_only_once_captured_even_of_no_call() -> None:
     cuda = FakeCuda()
     graph = cuda.CUDAGraph()
-    with (
-        pytest.raises(ValueError, match="made no engine call"),
-        cuda.graph(graph, stream=cuda.Stream()),
-    ):
-        pass
-    with pytest.raises(ValueError, match="nothing captured"):
+    with pytest.raises(RuntimeError, match="before its capture"):
         graph.replay()
+    with cuda.graph(graph):
+        pass
+    graph.replay()
+    assert cuda.replays == 1
 
 
 def test_events_time_a_quarter_millisecond_per_replay_between_them() -> None:
     cuda = FakeCuda()
     graph = cuda.CUDAGraph()
-    graph.body = list[int]
-    first = cuda.Event(enable_timing=True)
-    first.record()
-    graph.replay()
+    with cuda.graph(graph):
+        pass
     begin, end = cuda.Event(enable_timing=True), cuda.Event(enable_timing=True)
+    graph.replay()
     begin.record()
-    assert first.elapsed_time(begin) == 0.25
     for _ in range(4):
         graph.replay()
-    order = r"^Both events must be recorded, this one first\.$"
-    with pytest.raises(ValueError, match=order):
-        begin.elapsed_time(end)
     end.record()
     assert begin.elapsed_time(end) == 1.0
-    assert end.elapsed_time(end) == 0.0
-    with pytest.raises(ValueError, match=order):
-        end.elapsed_time(begin)
-    with pytest.raises(
-        ValueError,
-        match=r"^A timing event needs enable_timing=True\.$",
-    ):
-        cuda.Event(enable_timing=False)
+    assert end.elapsed_time(begin) == -1.0
 
 
-def test_streams_order_nothing_on_the_cpu() -> None:
+def test_events_are_timed_only_if_both_were_recorded_with_timing_on() -> None:
     cuda = FakeCuda()
-    side = cuda.Stream()
-    side.wait_stream(cuda.current_stream())
-    with cuda.stream(side):
-        pass
-    assert cuda.calls == []
+    timed, unrecorded = cuda.Event(enable_timing=True), cuda.Event(enable_timing=True)
+    untimed = cuda.Event()
+    timed.record()
+    untimed.record()
+    for begin, end in ((timed, unrecorded), (unrecorded, timed)):
+        with pytest.raises(ValueError, match="must be recorded"):
+            begin.elapsed_time(end)
+    for begin, end in ((timed, untimed), (untimed, timed)):
+        with pytest.raises(ValueError, match="enable_timing"):
+            begin.elapsed_time(end)
+
+
+def test_a_stream_is_current_inside_its_block_and_its_waits_are_noted() -> None:
+    cuda = FakeCuda()
+    main, first, second = cuda.current_stream(), cuda.Stream(), cuda.Stream()
+    with cuda.stream(first):
+        assert cuda.current_stream() is first
+        with cuda.stream(None):
+            assert cuda.current_stream() is first
+    assert cuda.current_stream() is main
+    second.wait_stream(main)
+    main.wait_stream(first)
+    assert cuda.calls == ["side 1 waits main", "main waits side 0"]
+
+
+def test_a_capture_runs_on_its_stream_or_on_a_default_side_stream() -> None:
+    cuda = FakeCuda()
+    main, side = cuda.current_stream(), cuda.Stream()
+    with cuda.graph(cuda.CUDAGraph(), stream=side):
+        assert cuda.current_stream() is side
+    with cuda.graph(cuda.CUDAGraph(), stream=None):
+        assert cuda.current_stream() not in {main, side}
+    assert cuda.current_stream() is main
 
 
 def test_the_allocator_reports_fixed_sizes_and_records_each_call() -> None:
@@ -104,8 +121,7 @@ def test_the_allocator_reports_fixed_sizes_and_records_each_call() -> None:
 def test_cpu_torch_maps_cuda_to_the_cpu_and_records_compiles() -> None:
     fake = CpuTorch()
     assert fake.device("cuda") == torch.device("cpu")
-    with pytest.raises(ValueError, match="not mps"):
-        fake.device("mps")
+    assert fake.device("meta") == torch.device("meta")
     assert fake.compile(sum, fullgraph=True) is sum
     assert fake.compiled == [{"fullgraph": True}]
     assert torch.equal(
@@ -132,6 +148,16 @@ def test_the_clock_reads_its_readings_in_order() -> None:
     assert [clock.perf_counter(), clock.perf_counter()] == [0.0, 1.5]
     ticking = Clock(itertools.count(0.0, 0.5))
     assert [ticking.perf_counter() for _ in range(3)] == [0.0, 0.5, 1.0]
+
+
+def test_the_help_of_a_script_is_what_its_parser_prints() -> None:
+    assert "Count rows." in help_text(_count_rows)
+
+
+def _count_rows() -> int:
+    """Stand in for a script's ``main``."""
+    argparse.ArgumentParser(description="Count rows.").parse_args()
+    raise AssertionError("--help must end the program.")
 
 
 if __name__ == "__main__":

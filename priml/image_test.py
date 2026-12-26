@@ -1582,8 +1582,22 @@ class TestResizeImage:
         out, _ = resize(_png_bytes(size=size), max_dim=max_dim)
         assert Image.open(BytesIO(out)).size == expected
 
-    @pytest.mark.parametrize("mode", ["LA", "PA", "I;16", "1", "L", "CMYK"])
-    def test_every_mode_reaches_the_jpeg_quality_ramp(self, mode: str) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "encoded"),
+        [
+            ("LA", "RGB"),
+            ("PA", "RGB"),
+            ("I;16", "RGB"),
+            ("1", "RGB"),
+            ("L", "L"),
+            ("CMYK", "CMYK"),
+        ],
+    )
+    def test_every_mode_reaches_the_jpeg_quality_ramp(
+        self,
+        mode: str,
+        encoded: str,
+    ) -> None:
         pixels = np.random.default_rng(3).integers(0, 256, (6, 5, 3), dtype=np.uint8)
         image = Image.fromarray(pixels).convert(mode)
         buffer = BytesIO()
@@ -1592,7 +1606,8 @@ class TestResizeImage:
         out, mime = resize(buffer.getvalue(), max_bytes=1)
 
         assert mime == "image/jpeg"
-        assert Image.open(BytesIO(out)).size == (5, 6)
+        jpeg = Image.open(BytesIO(out))
+        assert (jpeg.size, jpeg.mode) == ((5, 6), encoded)
 
     def test_palette_image_can_be_encoded_as_jpeg(self) -> None:
         image = Image.new("P", (48, 32))

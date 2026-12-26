@@ -5,9 +5,11 @@ Default) and parameter-only (TRM-style) shadows.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, cast
 
 import math
+import weakref
 
 from torch import Tensor, nn
 from torch.distributed.device_mesh import init_device_mesh
@@ -207,15 +209,17 @@ def test_ema_copies_buffers_when_track_buffers_true() -> None:
     with torch.no_grad():
         model.weight.fill_(2.0)
         model.running_mean.fill_(0.5)
-    ema = EMA.Config(decay=0.0).make()  # decay=0 => shadow := live.
+    ema = EMA.Config(decay=0.5).make()
     ema(model)
+    with torch.no_grad():
+        model.running_mean.fill_(4.5)
     ema(model)
     assert ema.shadow_model is not None
     assert isinstance(ema.shadow_model, nn.BatchNorm1d)
     assert ema.shadow_model.running_mean is not None
     torch.testing.assert_close(
         ema.shadow_model.running_mean,
-        torch.full_like(model.running_mean, 0.5),
+        torch.full_like(model.running_mean, 4.5),
     )
 
 
@@ -1157,6 +1161,7 @@ def test_ema_before_first_update_is_a_noop_and_saves_counters_only() -> None:
     with ema.apply_to(model):
         torch.testing.assert_close(model.weight, torch.full((3, 2), 4.0))
 
+    assert ema.shadow_params == {}
     assert ema.state_dict() == {"global_step": 0, "local_step": 0}
 
 
@@ -1179,15 +1184,167 @@ def test_ema_param_dict_load_into_initialized_copies_buffers() -> None:
     )
 
 
-def test_ema_param_dict_refuses_a_pending_module_checkpoint() -> None:
-    """A module-kind checkpoint cannot seed a param_dict shadow."""
-    src = EMA.Config().make()
-    src(nn.Linear(2, 3))
-    dst = EMA.Config(shadow_kind="param_dict").make()
-    dst.load_state_dict(src.state_dict())
+def test_ema_loads_a_checkpoint_from_before_local_steps_and_buffers() -> None:
+    weight = torch.arange(6.0).reshape(3, 2)
+    ema = EMA.Config(shadow_kind="param_dict").make()
+    ema.load_state_dict({"global_step": 4, "shadow_params": {"weight": weight}})
+    assert (ema.global_step, ema.local_step) == (4, 0)
+    assert ema.shadow_params.keys() == {"weight"}
+    assert torch.equal(ema.shadow_params["weight"], weight)
 
-    with pytest.raises(ValueError, match="shadow_kind='module'"):
-        dst(nn.Linear(2, 3))
+
+@pytest.mark.parametrize("shadow_kind", ["module", "param_dict"])
+def test_ema_saves_a_loaded_shadow_before_the_first_update(
+    shadow_kind: Literal["module", "param_dict"],
+) -> None:
+    config = EMA.Config(shadow_kind=shadow_kind)
+    source, resumed, resumed_again = config.make(), config.make(), config.make()
+    model = nn.BatchNorm1d(2)
+    model.weight.data = torch.randn(2)
+    source(model)
+    resumed.load_state_dict(source.state_dict())
+    resumed_again.load_state_dict(resumed.state_dict())
+    torch.testing.assert_close(
+        resumed_again.state_dict(),
+        source.state_dict(),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+@pytest.mark.parametrize("shadow_kind", ["module", "param_dict"])
+def test_ema_load_without_a_shadow_drops_the_one_loaded_before(
+    shadow_kind: Literal["module", "param_dict"],
+    initialized: bool,
+) -> None:
+    config = EMA.Config(shadow_kind=shadow_kind)
+    source, ema = config.make(), config.make()
+    source(nn.Linear(2, 3))
+    ema.load_state_dict(source.state_dict())
+    if initialized:
+        ema.initialize(nn.Linear(2, 3))
+    ema.load_state_dict({"global_step": 4})
+    assert ema.state_dict() == {"global_step": 4, "local_step": 0}
+
+    model = nn.Linear(2, 3)
+    weight = model.weight.detach().clone()
+    with ema.apply_to(model):
+        assert torch.equal(model.weight, weight)
+    ema(model)
+    with ema.apply_to(model):
+        torch.testing.assert_close(model.weight, weight)
+
+
+@pytest.mark.parametrize("shadow_kind", ["module", "param_dict"])
+def test_ema_load_without_a_shadow_releases_the_tensors_held(
+    shadow_kind: Literal["module", "param_dict"],
+) -> None:
+    ema = EMA.Config(shadow_kind=shadow_kind).make()
+    ema(nn.BatchNorm1d(2))
+    held = _held_tensors(ema)
+    assert held
+    ema.load_state_dict({"global_step": 4})
+    assert [tensor for tensor in held if tensor() is not None] == []
+
+
+def _held_tensors(ema: EMA) -> list[weakref.ref[Tensor]]:
+    """Refer weakly to every tensor in a field of ``ema``."""
+    held: list[weakref.ref[Tensor]] = []
+    for value in cast(Mapping[str, object], vars(ema)).values():
+        if isinstance(value, nn.Module):
+            held.extend(map(weakref.ref, value.state_dict(keep_vars=True).values()))
+        elif isinstance(value, dict):
+            entries = cast(Mapping[str, object], value).values()
+            held.extend(weakref.ref(v) for v in entries if isinstance(v, Tensor))
+    return held
+
+
+def test_ema_recovers_from_a_loaded_shadow_that_does_not_fit() -> None:
+    model = nn.Linear(2, 3)
+    source, misfit, restored = (EMA.Config().make() for _ in range(3))
+    source(model)
+    misfit(nn.Linear(4, 5))
+    restored.load_state_dict(misfit.state_dict())
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        restored.initialize(model)
+    restored.load_state_dict(source.state_dict())
+    with torch.no_grad():
+        model.weight.zero_()
+    restored.initialize(model)
+    torch.testing.assert_close(restored.state_dict(), source.state_dict())
+
+
+def test_ema_loaded_shadow_follows_the_live_models_device() -> None:
+    source = EMA.Config(shadow_kind="param_dict").make()
+    source.initialize(nn.BatchNorm1d(2))
+    restored = EMA.Config(shadow_kind="param_dict").make()
+    restored.load_state_dict(source.state_dict())
+    restored.initialize(nn.BatchNorm1d(2, device="meta"))
+    state = restored.state_dict()
+    assert "shadow_params" in state
+    assert "shadow_buffers" in state
+    assert state["shadow_params"].keys() == {"weight", "bias"}
+    assert "running_mean" in state["shadow_buffers"]
+    for shadows in (state["shadow_params"], state["shadow_buffers"]):
+        assert all(value.is_meta for value in shadows.values())
+
+
+def test_ema_names_a_restored_parameter_the_live_model_lacks() -> None:
+    source = EMA.Config(shadow_kind="param_dict").make()
+    source.initialize(nn.Linear(2, 3))
+    restored = EMA.Config(shadow_kind="param_dict").make()
+    restored.load_state_dict(source.state_dict())
+    with (
+        pytest.raises(RuntimeError, match="'bias' is absent"),
+        restored.apply_to(nn.Linear(2, 3, bias=False)),
+    ):
+        pytest.fail("Entered with half a shadow.")
+
+
+def test_ema_keeps_a_restored_buffer_the_live_model_lacks() -> None:
+    source_model = nn.BatchNorm1d(2)
+    source_model.get_buffer("running_mean").fill_(6.0)
+    source = EMA.Config(shadow_kind="param_dict").make()
+    source.initialize(source_model)
+    restored = EMA.Config(shadow_kind="param_dict").make()
+    restored.load_state_dict(source.state_dict())
+    restored(nn.BatchNorm1d(2, track_running_stats=False))
+    state = restored.state_dict()
+    assert "shadow_buffers" in state
+    assert torch.equal(state["shadow_buffers"]["running_mean"], torch.full((2,), 6.0))
+
+
+def test_ema_param_dict_without_track_buffers_checkpoints_none() -> None:
+    config = EMA.Config(shadow_kind="param_dict")
+    config.track_buffers = False
+    ema = config.make()
+    ema(nn.BatchNorm1d(2))
+    state = ema.state_dict()
+    assert "shadow_buffers" in state
+    assert state["shadow_buffers"] == {}
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+@pytest.mark.parametrize(
+    ("saved", "configured"),
+    [("module", "param_dict"), ("param_dict", "module")],
+)
+def test_ema_refuses_a_checkpoint_of_the_other_shadow_kind(
+    saved: Literal["module", "param_dict"],
+    configured: Literal["module", "param_dict"],
+    initialized: bool,
+) -> None:
+    """Adopting neither shadow would silently average from the live weights."""
+    source = EMA.Config(shadow_kind=saved).make()
+    source(nn.Linear(2, 3))
+    restored = EMA.Config(shadow_kind=configured).make()
+    if initialized:
+        restored.initialize(nn.Linear(2, 3))
+
+    with pytest.raises(ValueError, match=f"shadow_kind='{saved}'"):
+        restored.load_state_dict(source.state_dict())
+    assert restored.global_step == 0
 
 
 @pytest.mark.parametrize("decay", [-0.1, 1.5, math.nan, math.inf, -math.inf])

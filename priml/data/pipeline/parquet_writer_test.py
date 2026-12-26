@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import cast
+from unittest.mock import Mock
 
 import logging
 import os
@@ -17,10 +19,6 @@ import torch
 
 from priml.data.pipeline.parquet_writer import BufferProcessor, ParquetMergeWriter
 from priml.data.processors.fields import FieldRenameKeys
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_field_remapper_rename():
@@ -339,6 +337,44 @@ def test_one_writers_cleanup_leaves_anothers_in_flight_temp(
     assert pq.read_table(b).column("x").to_pylist() == [2]
 
 
+def test_temps_a_crash_leaves_on_a_dotted_host_are_distinct_and_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "gethostname", lambda: "node.cluster.local")
+    path = tmp_path / "a.parquet"
+    pq.write_table(pa.table({"key": ["k"]}), path)
+    write = Mock(wraps=pq.write_table)
+    monkeypatch.setattr("priml.data.pipeline.parquet_writer.pq.write_table", write)
+    for value in range(2):
+        ParquetMergeWriter.Config().make().write(path, {"k": {"x": value}})
+    temps = {cast(Path, call.args[1]) for call in write.call_args_list}
+    for temp in temps:
+        temp.write_bytes(b"partial")
+
+    monkeypatch.setattr(os, "kill", Mock(side_effect=ProcessLookupError))
+    assert ParquetMergeWriter.cleanup_stale_temp_files(tmp_path) == 2
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_two_cleanups_may_race_for_one_orphan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = socket.gethostname().replace(".", "-")
+    orphan = tmp_path / f".a.parquet.{host}.{_dead_pid()}.abcd.tmp"
+    orphan.write_bytes(b"partial")
+
+    def dead_and_already_cleaned(pid: int, signal: int) -> None:
+        del signal
+        orphan.unlink()
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(os, "kill", dead_and_already_cleaned)
+    ParquetMergeWriter.cleanup_stale_temp_files(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_write_keeps_the_existing_column_type(tmp_path: Path) -> None:
     path = tmp_path / "a.parquet"
     pq.write_table(
@@ -381,7 +417,7 @@ def test_write_rejects_a_non_string_key_column(tmp_path: Path) -> None:
 def test_buffer_processor_rejects_a_non_string_key() -> None:
     processor = BufferProcessor.Config().make()
     samples: list[dict[str, object]] = [{"key": 3}]
-    with pytest.raises(TypeError, match="key"):
+    with pytest.raises(TypeError, match="got int"):
         list(processor(iter(samples)))
 
 

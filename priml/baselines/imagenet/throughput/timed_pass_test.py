@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 import ast
 import multiprocessing
 import os
 import pickle
+import resource
 
 from configgle import Fig
 
@@ -32,11 +34,15 @@ FIELDS: Final = ["image", "label"]
 
 
 class Fixed:
-    """Yield two batches of ``IMAGE`` shifted by ``offset``, or fail to build."""
+    """Yield batches of ``IMAGE`` shifted by ``offset``, or fail to build."""
 
     class Config(Fig["Fixed"]):
+        num_batches: int = 2
         offset: int = 0
         raises: bool = False
+
+    num_yielded: ClassVar[int] = 0
+    """Batches every instance has yielded: a pass unpickles an instance of its own."""
 
     def __init__(self, config: Config) -> None:
         if config.raises:
@@ -44,12 +50,26 @@ class Fixed:
         self.config = config
 
     def __iter__(self) -> Iterator[dict[str, object]]:
-        for index in range(2):
+        for index in range(self.config.num_batches):
+            Fixed.num_yielded += 1
             yield {
                 "image": IMAGE + self.config.offset + index,
                 "label": LABEL,
                 "unused": "not compared",
             }
+
+
+class Drawn:
+    """Yield one batch drawn from the process's random stream, as crops are."""
+
+    class Config(Fig["Drawn"]):
+        """No options: the pass's seed decides the batch."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def __iter__(self) -> Iterator[dict[str, object]]:
+        yield {"image": torch.rand(2, 3, 4), "label": LABEL}
 
 
 def _record_setpgid(calls: list[tuple[int, int]], pid: int, pgrp: int) -> None:
@@ -65,7 +85,7 @@ def setpgid_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
 
 
 def _drain(
-    config: Fixed.Config,
+    config: Fixed.Config | Drawn.Config,
     *,
     save_dir: Path | None = None,
     compare_dir: Path | None = None,
@@ -122,6 +142,63 @@ def test_drain_compares_every_batch_against_the_reference(tmp_path: Path) -> Non
         first_index=(0, 0, 0),
     )
     assert result.diffs == {(0, "image"): moved, (1, "image"): moved}
+
+
+def test_drain_refuses_a_reference_batch_holding_code(tmp_path: Path) -> None:
+    torch.save({"image": Path("unpickled"), "label": LABEL}, tmp_path / "0.pt")
+    with pytest.raises(pickle.UnpicklingError, match="Weights only load failed"):
+        _drain(Fixed.Config(), compare_dir=tmp_path)
+
+
+def test_drain_times_the_first_batch_the_whole_pass_and_its_own_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(timed_pass, "time", _Clock(thread=[3, 4.5]))
+    monkeypatch.setattr(resource, "getrusage", _usage)
+
+    result = _drain(Fixed.Config())
+
+    assert isinstance(result, timed_pass.PassResult)
+    assert (result.first_batch_sec, result.elapsed_sec) == (10, 20)
+    assert result.cpu_outside_sec == (1.25 + 0.5) + (4.5 - 3)
+
+
+class _Clock:
+    """Stand in for ``time``: each batch ``Fixed`` yields takes 10 s to make."""
+
+    def __init__(self, *, thread: list[float]) -> None:
+        self.thread = thread
+        Fixed.num_yielded = 0
+
+    def perf_counter(self) -> float:
+        return 5.0 + 10 * Fixed.num_yielded
+
+    def thread_time(self) -> float:
+        return self.thread.pop(0)
+
+
+def _usage(who: int) -> SimpleNamespace:
+    assert who == resource.RUSAGE_SELF
+    return SimpleNamespace(ru_utime=1.25, ru_stime=0.5)
+
+
+def test_drain_of_an_empty_pipeline_counts_nothing() -> None:
+    empty = Fixed.Config()
+    empty.num_batches = 0
+
+    result = _drain(empty)
+
+    assert isinstance(result, timed_pass.PassResult)
+    assert (result.num_batches, result.num_images, result.first_batch_sec) == (0, 0, 0)
+
+
+def test_every_pass_draws_the_same_batches_from_its_seed(tmp_path: Path) -> None:
+    _drain(Drawn.Config(), save_dir=tmp_path)
+
+    result = _drain(Drawn.Config(), compare_dir=tmp_path)
+
+    assert isinstance(result, timed_pass.PassResult)
+    assert (result.num_reference_batches, result.diffs) == (1, {})
 
 
 def test_drain_sends_the_traceback_before_reraising() -> None:

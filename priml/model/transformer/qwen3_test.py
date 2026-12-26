@@ -500,46 +500,22 @@ class TestSlots:
 
 
 class TestLoad:
-    def test_load_defaults_missing_checkpoint_dtype_to_bfloat16(
+    def test_load_defaults_to_the_declared_dtype(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        config_dict = hf_config(num_hidden_layers=1)
-        config_dict.pop("torch_dtype")
+        config_dict = hf_config(num_hidden_layers=1, dtype="float16")
         cfg = Qwen3.Config.from_hf(config_dict).finalize()
         monkeypatch.setattr(
             hub,
             "load_hf_checkpoint",
             Mock(return_value=(config_dict, synth_hf_state_dict(cfg))),
         )
-        resolve_dtype = Mock(return_value=torch.bfloat16)
-        monkeypatch.setattr(hub, "resolve_hf_dtype", resolve_dtype)
 
         model = Qwen3.load("Qwen/tiny-qwen")
 
-        resolve_dtype.assert_called_once_with("bfloat16")
         assert isinstance(model.proj_in, Embedding)
-        assert model.proj_in.weight.dtype == torch.bfloat16
-
-    def test_load_uses_checkpoint_dtype_when_no_override(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        config_dict = hf_config(num_hidden_layers=1, torch_dtype="float32")
-        cfg = Qwen3.Config.from_hf(config_dict).finalize()
-        monkeypatch.setattr(
-            hub,
-            "load_hf_checkpoint",
-            Mock(return_value=(config_dict, synth_hf_state_dict(cfg))),
-        )
-        resolve_dtype = Mock(return_value=torch.float64)
-        monkeypatch.setattr(hub, "resolve_hf_dtype", resolve_dtype)
-
-        model = Qwen3.load("Qwen/tiny-qwen")
-
-        resolve_dtype.assert_called_once_with("float32")
-        assert isinstance(model.proj_in, Embedding)
-        assert model.proj_in.weight.dtype == torch.float64
+        assert model.proj_in.weight.dtype == torch.float16
 
     def test_local_load_reads_config_and_local_weights(
         self,

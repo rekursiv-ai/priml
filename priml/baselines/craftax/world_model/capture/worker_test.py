@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final
 import dataclasses
 import logging
 import shutil
+import time
 
 from configgle import Fig
 from treekle import from_plain
@@ -22,6 +23,8 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
+from priml.baselines.craftax.game import jit
+from priml.baselines.craftax.game.jit import package_digest
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
@@ -50,9 +53,11 @@ from priml.baselines.craftax.world_model.capture.source import (
     RandomSource,
 )
 from priml.baselines.craftax.world_model.capture.worker import (
+    CaptureReport,
     CaptureWorker,
     shard_directory,
 )
+from priml.baselines.craftax.world_model.index import floor_trace
 from priml.baselines.craftax.world_model.snapshots import replay_episodes
 
 
@@ -159,8 +164,33 @@ def test_a_met_budget_starts_nothing_but_marks_the_launch_complete(
 ) -> None:
     _worker(tmp_path, decisions=1).capture()
     again = _worker(tmp_path, decisions=1, launch="x").capture()
-    assert again.episodes == 0
+    assert again == CaptureReport(episodes=0, decisions=0, shards=())
     assert started(tmp_path, launch="x") == completed(tmp_path, launch="x") == 1
+
+
+def test_a_budget_met_exactly_starts_no_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    train = shard_directory(tmp_path, split=TRAIN, arm=1, worker=2)
+    _publish(train, index=0, ordinals=(0, 1))
+    source = _Scripted([[]])
+    monkeypatch.setattr(worker_module, "make_source", source.make)
+    _worker(tmp_path, decisions=2).capture()
+    assert not source.started
+
+
+def test_every_worker_of_a_launch_is_counted_as_it_starts_and_completes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for count, (arm, worker) in enumerate(((0, 0), (0, 1), (1, 0)), start=1):
+        monkeypatch.setattr(worker_module, "make_source", _Scripted([[]]).make)
+        capture = _worker(tmp_path, decisions=1, launch="x")
+        capture.config.arm, capture.config.worker = arm, worker
+        capture.capture()
+        marks = started(tmp_path, launch="x"), completed(tmp_path, launch="x")
+        assert marks == (count, count)
 
 
 def test_a_copy_of_a_workers_later_shard_is_not_resumed(tmp_path: Path) -> None:
@@ -231,9 +261,17 @@ def _report_build_device(self: RandomSource, config: RandomSource.Config) -> Non
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
+        ("arm", -1, "arm"),
         ("arm", 4, "arm"),
         ("worker", -1, "worker"),
+        ("worker", 4, "worker"),
+        ("generation", -1, "generation"),
+        ("generation", 10, "generation"),
         ("decisions", 0, "decisions"),
+        ("shard_decisions", 0, "shard_decisions"),
+        ("compressors", 0, "compressors"),
+        ("buffer_decisions", 0, "buffer_decisions"),
+        ("snapshot_stride", 0, "multiple of 256"),
         ("snapshot_stride", 100, "multiple of 256"),
     ],
 )
@@ -247,6 +285,74 @@ def test_invalid_settings_are_rejected(
     setattr(config, name, value)
     with pytest.raises(ValueError, match=message):
         CaptureWorker(config)
+
+
+def test_the_last_seed_range_and_the_smallest_sizes_are_accepted(
+    tmp_path: Path,
+) -> None:
+    config = _worker(tmp_path, decisions=1, shard_decisions=1).config
+    config.arm = config.worker = 3
+    config.generation = 9
+    config.compressors = config.buffer_decisions = 1
+    assert CaptureWorker(config).config is config
+
+
+def test_a_restarted_worker_schedules_the_rest_of_its_budget_past_every_shard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    train, val = (
+        shard_directory(tmp_path, split=split, arm=1, worker=2)
+        for split in (TRAIN, VALIDATION)
+    )
+    for index, ordinal in enumerate((0, 7, 5)):
+        _publish(train, index=index, ordinals=(ordinal,))
+    for unpublished in ("shard-000003.bin.zst", "shard-000004.bin.zst"):
+        (train / unpublished).write_bytes(b"")
+    _publish(val, index=0, ordinals=(19,))
+    worker = _worker(tmp_path, decisions=10, launch="launch-1")
+    worker.config.generation = 3
+    source = _Scripted([[_captured(ordinal=20, decisions=2)], []])
+    monkeypatch.setattr(worker_module, "make_source", source.make)
+    report = worker.capture()
+    assert source.started == [
+        (
+            Schedule(arm=1, worker=2, generation=3, first_episode=20, budget=6),
+            tmp_path / "runs/launch-1/arm1-w2",
+        ),
+    ]
+    assert source.closed
+    assert (report.episodes, report.decisions) == (1, 2)
+    assert report.shards == (Path("train/arm1/w2/shard-000005"),)
+
+
+def test_a_worker_that_waits_polls_again_after_its_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    worker = _worker(tmp_path, decisions=10)
+    worker.config.poll_seconds = 0.25
+    source = _Scripted([[], [_captured(ordinal=0, decisions=1)], [], []])
+    monkeypatch.setattr(worker_module, "make_source", source.make)
+    assert worker.capture().episodes == 1
+    assert waits == [0.25, 0.25]
+
+
+def test_a_shard_records_the_game_and_the_source_it_was_played_by(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _Scripted([[_captured(ordinal=0, decisions=1)], []])
+    monkeypatch.setattr(worker_module, "make_source", source.make)
+    _worker(tmp_path, decisions=1).capture()
+    train = shard_directory(tmp_path, split=TRAIN, arm=1, worker=2)
+    (line,) = read_manifest(train)
+    assert line.provenance == {
+        "played": "script",
+        "game_sha1": package_digest(Path(jit.__file__).parent),
+    }
 
 
 def test_finalize_resolves_every_path_beneath_the_base(tmp_path: Path) -> None:
@@ -369,6 +475,52 @@ class _OtherArm:
 
     def close(self) -> None:
         pass
+
+
+class _Scripted:
+    """A source that hands over ``polls`` in turn and has finished at the last."""
+
+    def __init__(self, polls: list[list[Captured]]) -> None:
+        self.polls = polls
+        self.started: list[tuple[Schedule, Path]] = []
+        self.closed = False
+
+    def make(self, config: object) -> _Scripted:
+        """Stand in for ``make_source``: this source, whatever ``config`` names."""
+        del config
+        return self
+
+    def provenance(self) -> dict[str, str]:
+        return {"played": "script"}
+
+    def start(self, *, schedule: Schedule, run_dir: Path) -> None:
+        self.started.append((schedule, run_dir))
+
+    def poll(self) -> list[Captured]:
+        return self.polls.pop(0)
+
+    def finished(self) -> bool:
+        return len(self.polls) == 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _captured(*, ordinal: int, decisions: int) -> Captured:
+    """Return arm 1's episode ``ordinal``, its world seed's parity giving ``decisions``."""
+    episode = replay.record(
+        world_seed=2 * ordinal + decisions - 1,
+        sampling_seed=ordinal,
+        max_decisions=decisions,
+    )
+    assert len(episode.actions) == decisions
+    return Captured(
+        receipt=dataclasses.replace(episode.receipt, arm=1),
+        actions=episode.actions,
+        hashes=episode.hashes,
+        floors=floor_trace(aux=episode.aux, reward=episode.reward, done=episode.done),
+        summary={"episode": ordinal},
+    )
 
 
 def _receipt(*, ordinal: int) -> Receipt:

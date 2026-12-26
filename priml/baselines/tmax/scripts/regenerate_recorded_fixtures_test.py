@@ -103,6 +103,33 @@ def test_main_refuses_an_archive_other_than_the_pinned_one(
         regenerate_recorded_fixtures.main()
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_main_verifies_the_committed_fixtures_unless_told_otherwise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    explicit: bool,
+) -> None:
+    calls: list[tuple[Path, Path, bool]] = []
+
+    def regenerate(archive: Path, fixtures: Path, *, write: bool) -> int:
+        calls.append((archive, fixtures, write))
+        return 0
+
+    monkeypatch.setattr(regenerate_recorded_fixtures, "regenerate", regenerate)
+    archive = tmp_path / "a.tar"
+    flags = [f"--fixtures={tmp_path}", "--write"] if explicit else []
+    monkeypatch.setattr("sys.argv", ["regen", f"--archive={archive}", *flags])
+    assert regenerate_recorded_fixtures.main() == 0
+    [(used, fixtures, write)] = calls
+    assert (used, write) == (archive, explicit)
+    if explicit:
+        assert fixtures == tmp_path
+    else:
+        assert (fixtures / "recorded_rollout.jsonl.gz").is_file()
+        assert (fixtures / "recorded_advantages.json").is_file()
+
+
 def test_write_then_verify_round_trips(
     archive: Path,
     tmp_path: Path,
@@ -114,23 +141,41 @@ def test_write_then_verify_round_trips(
     assert "rewrote" in capsys.readouterr().out
     line = gzip.decompress((fixtures / "recorded_rollout.jsonl.gz").read_bytes())
     assert json.loads(line) == _records()[1]
-    payload = json_loads(
-        (fixtures / "recorded_advantages.json").read_bytes(),
-        dict[str, object],
-    )
-    assert payload["groups"] == [
-        {
-            "step": 1,
-            "prompt_idx": prompt,
-            "sample_idx": [0, 1],
-            "reward": [0.0, 1.0],
-            "advantage": [-0.5, 0.5],
-        }
-        for prompt in (0, 1)
-    ]
+    advantages = (fixtures / "recorded_advantages.json").read_bytes()
+    assert json_loads(advantages, dict[str, object]) == {
+        "advantage_normalization_type": "centered",
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "groups": [
+            {
+                "advantage": [-0.5, 0.5],
+                "prompt_idx": prompt,
+                "reward": [0.0, 1.0],
+                "sample_idx": [0, 1],
+                "step": 1,
+            }
+            for prompt in (0, 1)
+        ],
+        "num_samples_per_prompt_rollout": 2,
+        "source": regenerate_recorded_fixtures.SOURCE_NOTE,
+    }
 
     assert _run(archive, fixtures) == 0
     assert capsys.readouterr().out.count("identical") == 2
+
+
+@pytest.mark.parametrize(
+    "drifted",
+    ["recorded_rollout.jsonl.gz", "recorded_advantages.json"],
+)
+def test_verify_fails_when_either_fixture_alone_drifts(
+    archive: Path,
+    tmp_path: Path,
+    drifted: str,
+) -> None:
+    assert _run(archive, tmp_path, write=True) == 0
+    (tmp_path / drifted).unlink()
+    with pytest.raises(SystemExit):
+        _run(archive, tmp_path)
 
 
 def test_verify_fails_on_missing_or_drifted_fixtures(

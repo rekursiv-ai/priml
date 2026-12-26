@@ -146,6 +146,11 @@ class EvalConfig:
         return self.results_dir / self.job_name / "metrics.json"
 
     @property
+    def staged_metrics_path(self) -> Path:
+        """Return where the stats script writes before its metrics are accepted."""
+        return self.metrics_path.with_name("metrics.partial.json")
+
+    @property
     def provenance_path(self) -> Path:
         """Return the path for the evaluation manifest."""
         return self.results_dir / self.job_name / "eval_manifest.json"
@@ -255,7 +260,7 @@ def build_stats_command(config: EvalConfig) -> list[str]:
         "scripts/compute_stats.py",
         str(config.job_dir),
         "--json-output",
-        str(config.metrics_path),
+        str(config.staged_metrics_path),
     ]
 
 
@@ -291,14 +296,15 @@ def run(
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_provenance(config, checkpoint_files=checkpoint_files, status="started")
     log_path = output_dir / "vllm.log"
+    server: subprocess.Popen[bytes] | None = None
     with log_path.open("ab") as server_log:
-        server = popen(
-            build_vllm_command(config),
-            cwd=config.tmax_root,
-            stdout=server_log,
-            stderr=subprocess.STDOUT,
-        )
         try:
+            server = popen(
+                build_vllm_command(config),
+                cwd=config.tmax_root,
+                stdout=server_log,
+                stderr=subprocess.STDOUT,
+            )
             wait_for_server(config.port, config.served_name, server=server, sleep=sleep)
             harbor = run_command(
                 build_harbor_command(config),
@@ -308,14 +314,15 @@ def run(
             )
             _require_success(harbor)
             shutil.copytree(config.job_dir, output_dir, dirs_exist_ok=True)
-            config.metrics_path.parent.mkdir(parents=True, exist_ok=True)
+            config.staged_metrics_path.unlink(missing_ok=True)
             stats = run_command(
                 build_stats_command(config),
                 cwd=config.tmax_root,
                 check=False,
             )
             _require_success(stats)
-            _require_metrics(config.metrics_path)
+            _require_metrics(config.staged_metrics_path)
+            config.staged_metrics_path.replace(config.metrics_path)
             _write_provenance(
                 config,
                 checkpoint_files=checkpoint_files,
@@ -331,7 +338,8 @@ def run(
             )
             raise
         finally:
-            _stop_server(server)
+            if server is not None:
+                _stop_server(server)
 
 
 def wait_for_server(

@@ -89,10 +89,24 @@ def resnet_lockstep(
 ) -> vision_upstream.Lockstep:
     """Run the script's lockstep on its ResNet, the stand-in's only network.
 
-    ``tiny_model``'s own tests cover building each setting's network.
+    A setting's record also names the network asked for; ``tiny_model``'s own
+    tests cover building it.
     """
-    del arch
-    return upstream.upstream_lockstep(script, name, trace, prefix=prefix)
+    record, states = upstream.upstream_lockstep(script, name, trace, prefix=prefix)
+    if prefix:
+        record[f"{prefix}lockstep/{name}/{arch}"] = torch.zeros(2)
+    return record, states
+
+
+def stand_in_settings(
+    *args: object,
+    pristine: str,
+    sides: object,
+) -> tuple[dict[str, torch.Tensor], list[str]]:
+    """Stand in for the settings' comparison, naming the script it takes as pristine."""
+    del args, sides
+    key = f"settings/{pristine}"
+    return {f"{key}/draws": torch.zeros(2)}, [f"{key}/state: differs"]
 
 
 def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
@@ -105,9 +119,7 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
             reference.settings_port_record: Returning(dict[str, torch.Tensor]()),
             reference.setting_lockstep_record: port_lockstep,
             upstream.upstream_lockstep: resnet_lockstep,
-            vision_capture_reference.compare_task_settings: Returning(
-                ({"settings/x/draws": torch.zeros(2)}, ["settings/x/state: differs"]),
-            ),
+            vision_capture_reference.compare_task_settings: stand_in_settings,
         },
     )
     root, scratch = clone(tmp_path)
@@ -123,10 +135,11 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
             ("lockstep", "logits"),
             ("lockstep", "probe"),
             ("lockstep", "context"),
+            ("lockstep", vision_reference.SETTINGS[setting].arch),
         )
     }
     assert captured.record.keys() == (
-        stored.keys() | setting_records | {"settings/x/draws"}
+        stored.keys() | setting_records | {"settings/cross_entropy/draws"}
     )
     assert captured.sites == {}
     keys = {line.split(":")[0] for line in captured.report}
@@ -134,7 +147,7 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     assert "lockstep/cross_entropy/logits" in keys
     assert "lockstep/poly/1" in keys
     assert "lockstep/vgg16bn-cifar100/poly/1" in keys
-    assert "settings/x/state" in keys
+    assert "settings/cross_entropy/state" in keys
 
 
 def test_a_lockstep_run_that_matches_reports_nothing_and_one_that_drifts_is_named() -> (
@@ -159,17 +172,24 @@ def test_a_lockstep_run_that_matches_reports_nothing_and_one_that_drifts_is_name
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
-    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
-    sides = ScriptedSides({capture_reference.capture: stand_in})
-    root, out = tmp_path / "root", tmp_path / "out"
-    argv = ["--root", str(root), "--out", str(out)]
+    sides = ScriptedSides({capture_reference.capture: captured_root})
+    out = tmp_path / "out"
+    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
     assert capture_reference.main(argv, sides=sides) == 0
-    [((given, scratch), keywords)] = stand_in.calls
-    assert "capture-reference-" in str(scratch)
-    assert (given, keywords) == (root, {"sides": sides})
-    assert read_tensors(out / "reference.pt").keys() == {"x"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+    assert read_tensors(out / "reference.pt").keys() == {"clone"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
+
+
+def captured_root(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: object,
+) -> vision_reference.Captured:
+    """Stand in for the capture: a value and a setting's, both keyed by the root."""
+    del scratch, sides
+    record = {root.name: torch.zeros(2), f"settings/{root.name}": torch.ones(2)}
+    return vision_reference.Captured(record=record, sites={}, report=[])
 
 
 def test_help_describes_this_capture() -> None:

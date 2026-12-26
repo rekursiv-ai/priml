@@ -152,7 +152,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--directory",
         type=Path,
-        default=WellboreStudy.Config().dataset_directory,
+        default=WellboreStudy.Config().finalized().dataset_directory,
         help="New destination directory for the competition CSVs.",
     )
 

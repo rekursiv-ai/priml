@@ -75,6 +75,7 @@ from priml.baselines.craftax.game.rules import GRAVE_BLOCKS, LAND_BLOCKS
 from priml.baselines.craftax.game.state import (
     BOSS_SPAWN_TURNS,
     MAP_SIZE,
+    MAX_RANGED_MOBS,
     NUM_LEVELS,
     NUM_POTIONS,
     Action,
@@ -260,11 +261,11 @@ def tiny_world(state: EnvState, rng: Array1[np.uint32], *, timestep: int = 0) ->
         for mobs in (
             state.melee_mobs[level],
             state.passive_mobs[level],
-            state.ranged_mobs[level],
             state.mob_projectiles[level],
             state.player_projectiles[level],
         ):
             mobs.health[:] = np.float32(1.0)
+        state.ranged_mobs[level].health[:MAX_RANGED_MOBS] = np.float32(1.0)
     typed(np.asarray(state.mob_projectile_dirs), np.int32)[...] = 1
     typed(np.asarray(state.player_projectile_directions), np.int32)[...] = 1
     typed(np.asarray(state.potion_mapping), np.int32)[...] = np.arange(NUM_POTIONS)

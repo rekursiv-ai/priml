@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import Mock, call, patch
 
 import math
@@ -12,6 +14,7 @@ from numba.core.dispatcher import Dispatcher
 
 import numpy as np
 import pytest
+import torch
 
 from priml.baselines.wellbore_geology import particles
 from priml.baselines.wellbore_geology.data import load_split
@@ -42,14 +45,17 @@ from priml.baselines.wellbore_geology.testing import (
     numerical_tensors,
     write_training_wells,
 )
-from priml.testing.golden import mismatches
+from priml.testing.golden import assert_tensor_golden_part, mismatches
 from priml.train.budget import WallBudget
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from numpy.typing import NDArray
+
+    from priml.baselines.wellbore_geology.particles import Result
+
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +94,7 @@ def test_complete_native_particle_cache_matches_full_producer_and_io(
             config.make()(particle_well(well), has_target=True),
         )
         expected[name] = read_particle_cache(filename)
+        assert expected[name]["target_mask"].any()
     assert (
         mismatches(numerical_tensors(expected), numerical_tensors(actual), ulps=True)
         == []
@@ -244,6 +251,25 @@ def test_a_read_cache_restores_each_fields_type_and_blanks_the_visible_rows(
         )
     for name in PATHS:
         np.testing.assert_array_equal(cache[name], np.where(visible, np.nan, 7.0))
+
+
+def test_a_cache_rounds_posteriors_to_float16_and_depths_to_float32(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "well.npz"
+    write_particle_cache(
+        path,
+        {
+            **dict.fromkeys(PROBABILITIES, np.full((2, 3), 1 / 3)),
+            **dict.fromkeys((*PATHS, *WINDOWS, *FLAGS), np.full(2, 0.1)),
+            **dict.fromkeys(COUNTERS, np.asarray(-1)),
+            "tvt0": np.asarray(0.1),
+        },
+    )
+    cache = read_particle_cache(path)
+    np.testing.assert_array_equal(cache["pf_prob"], np.full((2, 3), np.float16(1 / 3)))
+    np.testing.assert_array_equal(cache["pf_tvt_pred"], np.full(2, np.float32(0.1)))
+    assert cache["tvt0"] == np.float32(0.1)
 
 
 def test_nonempty_unidentified_cache_fails_before_generating(tmp_path: Path) -> None:
@@ -604,6 +630,242 @@ def test_tracked_posteriors_are_normalized_and_paths_are_anchor_relative(
     )
 
 
+@pytest.mark.parametrize("name", ["noisy", "quiet", "filtered", "capped"])
+def test_particle_record_golden(name: str, regenerate_b4b: bool) -> None:
+    config = _short_prior()
+    config.tracking.rate_min_moving = 2
+    rows = 11
+    if name == "quiet":
+        config.profiles.reverse()
+        config.tracking.smoothing_max_steps = 4
+        config.tracking.rate_rows = 3
+        config.tracking.position_floor = 1.0
+        config.tracking.velocity_floor = 0.1
+    elif name == "filtered":
+        config.profiles[0].jump_position = 3.0
+        config.tracking.smoothing_max_steps = 3
+        config.tracking.rate_min_moving = 3
+        config.tracking.sigma_bounds = (0.1, 60.0)
+    elif name == "capped":
+        rows = 5
+        config.tracking.smoothing_max_steps = 2
+        config.tracking.sigma_bounds = (0.05, 0.05)
+        config.emission.power_exponent = -3.0
+        config.emission.anchor_scale = config.emission.anchor_strength = 0.01
+    record = config.make()(_short_well(rows), has_target=True)
+    assert_tensor_golden_part(
+        _CWD / "testdata" / "particle_record.pt",
+        f"{name}/",
+        {
+            f"{name}/{field}": torch.from_numpy(np.array(value))
+            for field, value in record.items()
+        },
+        regenerate=regenerate_b4b,
+    )
+
+
+def _short_prior() -> ParticlePrior.Config:
+    """Return a prior whose clouds jump, resample and leave the window."""
+    noisy = ParticleDynamics.Config(
+        weight=0.7,
+        momentum=0.9,
+        rate_noise=0.2,
+        position_noise=0.5,
+        resample_threshold=0.8,
+        rough_position=0.2,
+        rough_rate=0.02,
+        initial_position=1.0,
+        initial_rate=0.1,
+        mean_reversion=0.1,
+        jump_probability=0.4,
+        jump_position=0.8,
+        jump_rate=0.2,
+    )
+    config = ParticlePrior.Config(
+        prefix_rows=4,
+        target_rows=11,
+        downsample=1,
+        reference_columns=6,
+        reference_window=2.5,
+        particles=7,
+        seeds=5,
+        paths=9,
+        profiles=[noisy, ParticleDynamics.Config(weight=0.3)],
+    )
+    config.emission = ParticleEmission.Config(
+        run_gain=0.2,
+        run_floor=0.5,
+        primary_weight=0.7,
+        raw_weight=0.3,
+        anchor_scale=2.0,
+        anchor_strength=0.3,
+        grid_step=1.0,
+    )
+    config.tracking.merge_rows = 3
+    config.tracking.noise_correlation = 0.4
+    config.tracking.sigma_bounds = (3.0, 3.0)
+    config.tracking.reference_pad = 1.0
+    return config
+
+
+def _short_well(rows: int) -> ParticleWell:
+    """Return four visible rows, two at one MD, and ``rows`` uneven hidden ones."""
+    row = np.arange(4 + rows, dtype=np.float64)
+    steps = [3, 0.5, 0, 0.75, 0.25, 0.125, 0.25, 1.25, 0.5, 0.75, 3]
+    gamma = 72 + (row * 5 % 7) / 2
+    gamma[3::5] = np.nan
+    return ParticleWell(
+        md=np.cumsum([*steps, 0.25, 0.125, 0.25, 0.25][: len(row)]),
+        z=-10 + row / 8 + (row % 4) / 16,
+        gamma=gamma,
+        known_depth=np.asarray([18.75, 19.25, 19.5, 20, *[np.nan] * rows]),
+        depth=20 + row / 16,
+        reference_depth=np.arange(22, 17, -1, dtype=np.float64),
+        reference_gamma=np.asarray([77, 75, 71, np.nan, 70], dtype=np.float64),
+    )
+
+
+@pytest.mark.parametrize("scarce", ["hidden", "gamma", "prefix", "reference"])
+def test_the_scarcest_usable_well_is_tracked(scarce: str) -> None:
+    well = suffix_particle_well(1 if scarce == "hidden" else 64)
+    if scarce == "gamma":
+        well = replace(well, gamma=np.full_like(well.gamma, np.nan))
+    elif scarce == "prefix":
+        visible = well.known_depth.copy()
+        visible[:30] = np.nan
+        well = replace(well, known_depth=visible)
+    elif scarce == "reference":
+        well = replace(
+            well,
+            reference_depth=well.reference_depth[2:5],
+            reference_gamma=well.reference_gamma[2:5],
+        )
+    record = _small_prior().make()(well, has_target=False)
+    for name in PROBABILITIES:
+        assert record[name].astype(np.float32).sum(axis=1)[1] == pytest.approx(1)
+
+
+def test_windows_retain_the_rows_nearest_the_prediction_boundary() -> None:
+    config = _small_prior()
+    config.prefix_rows, config.target_rows, config.downsample = 16, 17, 8
+    record = config.make()(suffix_particle_well(64), has_target=True)
+    np.testing.assert_array_equal(
+        record["window_orig_index"],
+        np.asarray([19.5, 27.5, 35.5, 43.5, 48], dtype=np.float32),
+        strict=True,
+    )
+    np.testing.assert_array_equal(record["window_has_tvt"], [True] * 5)
+    np.testing.assert_array_equal(record["target_mask"], [False] * 2 + [True] * 3)
+    assert [int(record[name]) for name in COUNTERS] == [31, 16, 64]
+
+
+def test_a_visible_prefix_shorter_than_its_window_ends_at_the_boundary() -> None:
+    config = _small_prior()
+    config.prefix_rows, config.target_rows, config.downsample = 40, 8, 8
+    record = config.make()(suffix_particle_well(64), has_target=False)
+    np.testing.assert_array_equal(
+        record["window_orig_index"],
+        np.asarray([-1, 3.5, 11.5, 19.5, 27.5, 35.5, -1], dtype=np.float32),
+        strict=True,
+    )
+
+
+def test_leftover_seeds_go_to_the_profiles_with_the_largest_remainders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _small_prior()
+    config.seeds = 7
+    config.profiles = [
+        ParticleDynamics.Config(weight=weight, initial_position=position)
+        for position, weight in enumerate([0.4, 0.3, 0.2, 0.1])
+    ]
+    kernel = _ScriptedKernel(
+        {(position, call): (0, [1], 0) for position in range(4) for call in range(7)},
+    )
+    monkeypatch.setattr(particles, "engine", lambda: kernel)
+    config.make()(suffix_particle_well(64), has_target=False)
+    assert kernel.calls == {0: 2, 1: 2, 2: 2, 3: 1}
+
+
+def test_seed_runs_of_a_profile_weigh_by_their_tempered_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _small_prior()
+    config.reference_columns = config.seeds = 2
+    config.tracking.merge_rows = 32
+    config.tracking.evidence_temperature = 6.0
+    config.profiles = [ParticleDynamics.Config(initial_position=1)]
+    kernel = _ScriptedKernel(
+        {
+            (1.0, 0): (0, [1, math.nan], -5000),
+            (1.0, 1): (1, [5, math.nan], -5000 - 6 * math.log(3)),
+        },
+    )
+    monkeypatch.setattr(particles, "engine", lambda: kernel)
+    record = config.make()(suffix_particle_well(64), has_target=False)
+    for name, mass in (
+        ("pf_prob", [0.75, 0.25]),
+        ("pf_particle_density_prob", [0.5, 0.5]),
+    ):
+        posterior = record[name].astype(np.float32)[1:3]
+        np.testing.assert_allclose(posterior, [mass] * 2, rtol=1e-6)
+    assert record["pf_tvt_pred"][2] == pytest.approx(0.75 * 1 + 0.25 * 5)
+
+
+def test_a_visible_bin_near_the_window_edge_keeps_its_mass_inside_the_axis() -> None:
+    config = ParticlePrior.Config(
+        prefix_rows=7,
+        target_rows=2,
+        downsample=1,
+        reference_columns=7,
+        reference_window=7.0,
+    )
+    known = 100 + np.asarray([-9, -7.5, -6, 5, 6.5, 8.5, 0])
+    well = ParticleWell(
+        md=np.arange(7.0),
+        z=np.zeros(7),
+        gamma=np.full(7, 80.0),
+        known_depth=known,
+        depth=None,
+        reference_depth=np.arange(5.0),
+        reference_gamma=np.full(5, 80.0),
+    )
+    record = config.make()(well, has_target=False)
+    mass = np.zeros((10, 7), dtype=np.float32)
+    mass[1, 0] = mass[2, 0] = mass[4, 6] = mass[6, 3] = 1
+    mass[3, 5:] = 0.5
+    for name in PROBABILITIES:
+        np.testing.assert_array_equal(record[name], mass, strict=True)
+    np.testing.assert_array_equal(
+        record["pf_tvt_pred"],
+        np.asarray([0, *known[1:5], 0, known[6], 0, 0, 0], dtype=np.float32),
+        strict=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "prefix_rows",
+        "target_rows",
+        "downsample",
+        "reference_columns",
+        "reference_window",
+    ],
+)
+def test_each_part_of_the_window_geometry_is_required(name: str) -> None:
+    config = _small_prior().update(SimpleNamespace(**{name: -1}))
+    with pytest.raises(ValueError, match="window geometry"):
+        config.make()
+
+
+def test_an_empty_prefix_window_and_an_unmerged_filter_are_allowed() -> None:
+    config = _small_prior()
+    config.prefix_rows = 0
+    config.tracking.merge_rows = 1
+    config.make()
+
+
 def test_merged_steps_expand_row_by_row_into_their_bins() -> None:
     config = ParticlePrior.Config(
         prefix_rows=1,
@@ -649,7 +911,11 @@ def test_seed_runs_mix_by_profile_prior_and_skip_missing_path_steps(
         ParticleDynamics.Config(weight=0.25, initial_position=2),
     ]
     kernel = _ScriptedKernel(
-        {(1.0, 0): (0, [1, math.nan]), (1.0, 1): (2, [3, 2]), (2.0, 0): (1, [5, 7])},
+        {
+            (1.0, 0): (0, [1, math.nan], 0),
+            (1.0, 1): (2, [3, 2], 0),
+            (2.0, 0): (1, [5, 7], 0),
+        },
     )
     monkeypatch.setattr(
         "priml.baselines.wellbore_geology.particles.engine",
@@ -675,9 +941,12 @@ def test_seed_runs_mix_by_profile_prior_and_skip_missing_path_steps(
 
 
 class _ScriptedKernel:
-    """Return one scripted tracker run per call, keyed by profile and call order."""
+    """Return one scripted column, path and evidence per call of each profile."""
 
-    def __init__(self, runs: dict[tuple[float, int], tuple[int, list[float]]]) -> None:
+    def __init__(
+        self,
+        runs: dict[tuple[float, int], tuple[int, list[float], float]],
+    ) -> None:
         self.runs = runs
         self.calls: dict[float, int] = {}
 
@@ -688,25 +957,19 @@ class _ScriptedKernel:
         initial: NDArray[np.float64],
         parameters: NDArray[np.float64],
         sizes: NDArray[np.int64],
-    ) -> tuple[
-        NDArray[np.float64],
-        NDArray[np.float64],
-        NDArray[np.float64],
-        NDArray[np.float64],
-        float,
-    ]:
+    ) -> Result:
         del observations, references, initial
         # Each profile is told apart by its initial position.
         profile = float(cast("np.float64", parameters[6]))
         call = self.calls.get(profile, 0)
         self.calls[profile] = call + 1
-        column, path = self.runs[profile, call]
+        column, path, evidence = self.runs[profile, call]
         mass = np.zeros(
             (int(cast("np.int64", sizes[1])), int(cast("np.int64", sizes[2]))),
         )
         mass[:, column] = 1
         track = np.repeat(np.asarray(path, dtype=np.float64)[:, None], 2, axis=1)
-        return mass, mass.copy(), mass.copy(), track, 0.0
+        return mass, mass.copy(), mass.copy(), track, evidence
 
 
 def _small_prior() -> ParticlePrior.Config:
@@ -893,11 +1156,14 @@ def test_complete_public_dynamics_and_small_seed_allocation() -> None:
             assert set(allocation.flat) == set(range(5))
 
 
-def test_invalid_particle_budgets_and_missing_anchor_fail_before_tracking() -> None:
-    config = _public_geometry()
-    config.seeds = 0
+@pytest.mark.parametrize("name", ["particles", "seeds", "paths"])
+def test_each_particle_budget_must_be_positive(name: str) -> None:
+    config = _public_geometry().update(SimpleNamespace(**{name: 0}))
     with pytest.raises(ValueError, match="budgets must be positive"):
         config.make()
+
+
+def test_a_missing_anchor_fails_before_tracking() -> None:
     well = suffix_particle_well(0)
     with pytest.raises(ValueError, match="visible depth anchor"):
         _public_geometry().make()(
@@ -985,8 +1251,11 @@ def test_each_tracking_and_emission_constant_reaches_the_record(name: str) -> No
 def test_fewer_seed_runs_than_profiles_skip_the_unallocated_profiles() -> None:
     config = _small_prior()
     config.seeds = 2
+    config.profiles.reverse()
     record = config.make()(suffix_particle_well(64), has_target=False)
-    assert record["pf_prob"].shape[1] == 7
+    for name in PROBABILITIES:
+        mass = record[name].astype(np.float32).sum(axis=1)
+        np.testing.assert_allclose(mass, [1, 1, 1, *[0] * 5], atol=1e-6)
 
 
 def test_particle_tracking_requires_its_window_geometry() -> None:

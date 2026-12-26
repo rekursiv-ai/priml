@@ -1,9 +1,10 @@
 """Check the world-model train step: optimizer split, schedule, and metrics."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
 import copy
 import time
@@ -36,6 +37,7 @@ from priml.baselines.craftax.world_model.testing import small_schema, tiny_confi
 from priml.baselines.craftax.world_model.train_step import (
     WorldModelTrainStep,
     compile_forward,
+    muon_adamw,
     world_model_positions,
     wsd,
 )
@@ -188,6 +190,20 @@ def test_optimizer_splits_matrices_from_tables_and_scales() -> None:
         assert muon["nesterov"] is True
         assert muon["ns_steps"] == 5
         assert muon["ensemble_dims"] == ensemble
+
+
+def test_muon_adamw_hands_adamw_the_named_weights() -> None:
+    config = muon_adamw(adamw_only=["obs_proj"])
+    in_adamw, in_muon, in_heads = config.select
+    weight = nn.Parameter(torch.ones(3, 4))
+    routed = {
+        name: (in_adamw(name, weight), in_muon(name, weight), in_heads(name, weight))
+        for name in ("obs_proj.weight", "cond_proj.weight")
+    }
+    assert routed == {
+        "obs_proj.weight": (True, False, False),
+        "cond_proj.weight": (False, True, False),
+    }
 
 
 @pytest.fixture(scope="module")
@@ -472,7 +488,7 @@ def test_the_window_time_waits_for_a_cuda_device(
     calls: list[None] = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append(None))
     step._window_started = time.perf_counter() - 5.0
-    assert step._window_seconds() >= 5.0
+    assert 5.0 <= step._window_seconds() < 60.0
     assert len(calls) == synced
 
 
@@ -501,6 +517,7 @@ def test_eval_loss_restores_the_models_mode() -> None:
 
 def test_state_dict_keeps_the_cumulative_series() -> None:
     step = _step_config().make()
+    assert (step.total_training_flops, step.total_training_time) == (0, 0)
     batch = pack_windows(
         [[_segment(2, frames=2, starts=True, seed=0, terminal=True)]],
         t_g=4,
@@ -577,6 +594,51 @@ def test_compile_forward_compiles_the_forward_in_place() -> None:
     assert compiled is model
     assert "forward" in vars(model)
     assert counter.frame_count == 0
+
+
+def test_a_compiled_forward_runs_with_ddp_graph_splitting_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    split: list[bool | str] = []
+    monkeypatch.setattr(torch, "compile", partial(_uncompiled, split))
+    model = nn.Linear(4, 2)
+    x = torch.ones(3, 4)
+    expected = model(x)
+    assert torch.equal(cast(torch.Tensor, compile_forward(model)(x)), expected)
+    assert split == [False]
+
+
+def _uncompiled(
+    split: list[bool | str],
+    forward: Callable[[torch.Tensor], torch.Tensor],
+    **options: object,
+) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Stand in for ``torch.compile``: ``forward``, noting Dynamo's DDP setting."""
+    del options
+    return partial(_noting_split, split, forward)
+
+
+def _noting_split(
+    split: list[bool | str],
+    forward: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+) -> torch.Tensor:
+    split.append(torch._dynamo.config.optimize_ddp)
+    return forward(x)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"fullgraph": False, "backend": "eager"}],
+    ids=["defaults", "chosen"],
+)
+def test_compile_forward_passes_its_options_to_the_compiler(
+    options: dict[str, object],
+) -> None:
+    with mock.patch.object(torch, "compile") as compiler:
+        PartialConfig(compile_forward, **options).make()(nn.Linear(4, 2))
+    asked = {"fullgraph": True, "backend": "inductor"} | options
+    assert compiler.call_args.kwargs == asked
 
 
 @pytest.mark.compute_torch_compile

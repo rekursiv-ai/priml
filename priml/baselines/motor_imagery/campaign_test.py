@@ -6,11 +6,14 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import TYPE_CHECKING, Final, NotRequired, TypedDict, cast, override
+from unittest import mock
 
 import copy
 import functools
+import random
 import signal
+import time
 
 from configgle import Fig, InlineConfig, Makes, Makes2
 from torch import Tensor
@@ -339,6 +342,7 @@ def test_campaign_reports_all_folds_members_and_official_artifacts(
     tmp_path: Path,
 ) -> None:
     cfg = synthetic_campaign(tmp_path)
+    cfg.working_dir = tmp_path / "runs" / "nested"
     assert isinstance(cfg.folds, GroupedFolds.Config)
     assert isinstance(cfg.validation.dataset.preprocessing, SyntheticInput.Config)
     cfg.validation.dataset.preprocessing.windows_per_trial = 2
@@ -348,8 +352,11 @@ def test_campaign_reports_all_folds_members_and_official_artifacts(
     metadata = from_plain(result["metadata"], dict[str, object])
     assert result["status"] == "complete"
     assert metadata["eval/accuracy"] == 1.0
+    assert metadata["source_window_accuracy"] == 1.0
     assert metadata["validation_trials"] == 4
-    assert metadata["reference_notebook_version"] == 353_208_444
+    assert metadata["validation_subjects"] == ["S001", "S002", "S003", "S004"]
+    assert metadata["submission_rows"] == 1
+    assert metadata["hardware"] == "cpu"
     assert "torch" in from_plain(metadata["dependencies"], dict[str, object])
     assert {path.name for path in output.glob("fold-*.pt")} == {
         f"fold-{index}.pt" for index in range(cfg.folds.count)
@@ -357,7 +364,6 @@ def test_campaign_reports_all_folds_members_and_official_artifacts(
     assert {path.name for path in output.glob("ensemble-*.pt")} == {
         f"ensemble-{index}.pt" for index in range(len(cfg.ensemble))
     }
-    assert (output / "config.txt").is_file()
     assert (output / "submission.csv").read_text().splitlines()[0] == "ID,TARGET"
     for fold, people in enumerate(({1, 3}, {0, 2})):
         state = cast(
@@ -366,6 +372,108 @@ def test_campaign_reports_all_folds_members_and_official_artifacts(
         )
         best_trials = cast(Sequence[int], state["best_trials"].tolist())
         assert Counter(best_trials) == Counter(dict.fromkeys(people, 2))
+
+
+def test_campaign_reads_every_recording_of_each_split_in_name_order(
+    tmp_path: Path,
+) -> None:
+    cfg = synthetic_campaign(tmp_path)
+    cfg.ensemble = [LogitModel.Config()]
+    cfg.expected_submission_rows = 2
+    for split, prefix in (("Training set", "S"), ("Cross participant test set", "T")):
+        for name in ("b.csv", "a.csv", "notes.txt"):
+            (tmp_path / "raw" / split / f"{prefix}-{name}").touch()
+    with (
+        mock.patch.object(SyntheticInput, "read", _one_trial_per_recording),
+        mock.patch.object(campaign, "predict", _one_probability_per_subject),
+    ):
+        cfg.make().run()
+    output = Path(cfg.working_dir)
+    metadata = json_loads((output / "result.json").read_text(), _Receipt)["metadata"]
+    assert metadata.get("validation_subjects") == ["S-a", "S-b"]
+    assert (output / "submission.csv").read_text() == "ID,TARGET\n0,rest\n1,move\n"
+
+
+def _one_trial_per_recording(
+    source: object,
+    paths: Sequence[Path],
+    *,
+    labelled: bool,
+) -> list[Trial]:
+    del source
+    return [
+        Trial(
+            subject=path.stem,
+            trial_id=index,
+            label=index % 2 if labelled else -1,
+            windows=torch.zeros(2, 3, 100),
+        )
+        for index, path in enumerate(paths)
+    ]
+
+
+def _one_probability_per_subject(
+    steps: object,
+    *,
+    trials: list[Trial],
+    device: object,
+) -> list[float]:
+    """Predict rest for recording ``T-a`` and move for ``T-b``."""
+    del steps, device
+    return [{"T-a": 0.0, "T-b": 1.0}[trial.subject] for trial in trials]
+
+
+def test_a_receipt_identifies_its_run_before_any_result(tmp_path: Path) -> None:
+    cfg = unreadable_campaign(tmp_path)
+    runner = cfg.make()
+    with pytest.raises(ValueError, match="unreadable"):
+        runner.run()
+    output = Path(cfg.working_dir)
+    metadata = json_loads((output / "result.json").read_text(), _Receipt)["metadata"]
+    expected = {
+        "study_name": "motor_imagery",
+        "experiment_name": "exp_smoke",
+        "run_id": str(output.resolve()),
+        "metric_key": "eval/accuracy",
+        "direction": "maximize",
+        "eval/accuracy": None,
+        "budget_enforced": False,
+    }
+    assert expected.items() <= metadata.items()
+    assert 0 < metadata["started_unix_sec"] <= time.time()
+    assert "parity_status" in metadata
+    assert (output / "config.txt").read_text() == (
+        runner.config.pformat(hide_default_values=False) + "\n"
+    )
+
+
+def test_a_receipt_cites_the_reference_exp000_reproduces(tmp_path: Path) -> None:
+    cfg = unreadable_campaign(tmp_path)
+    with pytest.raises(ValueError, match="unreadable"):
+        cfg.make().run()
+    receipt = Path(cfg.working_dir) / "result.json"
+    metadata = json_loads(receipt.read_text(), _Receipt)["metadata"]
+    source = exp000.__doc__ or ""
+    assert f"scriptVersionId={metadata['reference_notebook_version']}" in source
+    assert f"GitHub {metadata['reference_commit']}" in source
+    assert f"public {metadata['reference_public_score']}" in source
+
+
+def test_campaign_seeds_python(tmp_path: Path) -> None:
+    cfg = unreadable_campaign(tmp_path)
+    with pytest.raises(ValueError, match="unreadable"):
+        cfg.make().run()
+    seeded = random.getstate()
+    random.seed(cfg.seed)
+    assert seeded == random.getstate()
+
+
+def unreadable_campaign(tmp_path: Path) -> MotorImageryCampaign.Config:
+    """Return a campaign that stops at its first read."""
+    cfg = synthetic_campaign(tmp_path)
+    assert isinstance(cfg.validation.dataset.preprocessing, SyntheticInput.Config)
+    cfg.validation.dataset.preprocessing.failure = ValueError("unreadable")
+    return cfg
 
 
 def test_campaign_rejects_a_fold_without_a_positive_accuracy_epoch(
@@ -839,6 +947,7 @@ def test_campaign_persists_catchable_ingestion_failure_and_releases_runtime(
     assert result["error"] == f"{type(failure).__name__}: {failure}"
     metadata = from_plain(result["metadata"], dict[str, object])
     assert metadata["experiment_name"] == "exp_smoke"
+    assert metadata["eval/accuracy"] is None
     assert from_plain(result["elapsed_seconds"], float) > 0
     assert not runtime_initialized()
 
@@ -964,6 +1073,27 @@ def test_campaign_rejects_missing_data_and_passthrough_arguments(
         campaign.run()
     with pytest.raises(ValueError, match="Unexpected campaign arguments"):
         campaign.run("--unknown")
+
+
+@pytest.mark.parametrize("absent", ["Training set", "Cross participant test set"])
+def test_campaign_needs_both_recording_directories(tmp_path: Path, absent: str) -> None:
+    cfg = synthetic_campaign(tmp_path)
+    (tmp_path / "raw" / absent).rmdir()
+    with pytest.raises(FileNotFoundError, match="Raw EEG competition data missing"):
+        cfg.make().run()
+    assert not Path(cfg.working_dir).exists()
+
+
+def test_campaign_never_writes_over_its_inputs_or_an_earlier_run(
+    tmp_path: Path,
+) -> None:
+    cfg = synthetic_campaign(tmp_path)
+    Path(cfg.working_dir).mkdir()
+    with pytest.raises(FileExistsError):
+        cfg.make().run()
+    cfg.working_dir = tmp_path / "raw"
+    with pytest.raises(ValueError, match="raw"):
+        cfg.make().run()
 
 
 def test_actual_priml_loop_matches_the_step_golden(tmp_path: Path) -> None:
@@ -1206,6 +1336,30 @@ def test_float32_softmax_cast_retains_native_complete_logit_probabilities(
         expected = logits.softmax(dim=1, dtype=torch.float32)
         actual = logits.to(dtype=torch.float32).softmax(dim=1)
     compare_record({"probabilities": expected}, {"probabilities": actual})
+
+
+_ReceiptMetadata = TypedDict(
+    "_ReceiptMetadata",
+    {
+        "study_name": str,
+        "experiment_name": str,
+        "run_id": str,
+        "started_unix_sec": float,
+        "metric_key": str,
+        "direction": str,
+        "eval/accuracy": float | None,
+        "budget_enforced": bool,
+        "reference_commit": str,
+        "reference_notebook_version": int,
+        "reference_public_score": float,
+        "parity_status": str,
+        "validation_subjects": NotRequired[list[str]],
+    },
+)
+
+
+class _Receipt(TypedDict):
+    metadata: _ReceiptMetadata
 
 
 class _ReceiptClock:

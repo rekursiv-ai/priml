@@ -13,6 +13,7 @@ from treekle import PlainTree, from_plain, json_loads
 import pytest
 
 from priml.baselines.craftax.world_model.scripts import curves
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 
 
 def test_update_objectives_invert_the_debiased_ema() -> None:
@@ -43,6 +44,18 @@ def test_compare_reports_signed_absolute_windowed_and_tail_differences() -> None
     assert difference.tail50_candidate == pytest.approx((10 * 1.5 + 40 * 0.75) / 50)
 
 
+def test_compare_reads_the_updates_both_runs_logged() -> None:
+    reference = {step: 2.0 * step for step in range(1, 141)}
+    candidate = {step: 3.0 * step for step in range(1, 131)}
+    difference = curves.compare(reference, candidate)
+    assert difference.updates == 130
+    assert difference.mean_signed == difference.mean_abs == 131 / 2
+    assert difference.last100_mean_abs == (31 + 130) / 2
+    assert difference.window40_signed == [20.5, 60.5, 100.5, 125.5]
+    assert difference.tail50_reference == 2 * (81 + 130) / 2
+    assert difference.tail50_candidate == 3 * (81 + 130) / 2
+
+
 def test_main_writes_the_report(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -52,14 +65,16 @@ def test_main_writes_the_report(
         "cand": _logged([5.0, 4.5, 2.0], beta=0.9),
     }
     monkeypatch.setattr(curves, "_logged_loss", partial(_fake_loss, runs=runs))
-    output = tmp_path / "curves.json"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["curves.py", "ref", "cand", "--output", str(output)],
-    )
+    output = tmp_path / "new" / "out" / "curves.json"
+    argv = ["curves.py", "ref", "cand", "--project", "team/proj"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--output", str(output)])
     assert curves.main() == 0
+    beside = output.with_name("again.json")
+    monkeypatch.setattr(sys, "argv", [*argv, "--output", str(beside)])
+    assert curves.main() == 0
+    assert beside.read_text() == output.read_text()
     report = json_loads(output.read_text(), dict[str, object])
+    assert report["reference"] == "ref"
     candidate = from_plain(
         from_plain(report["candidates"], dict[str, object])["cand"],
         dict[str, object],
@@ -79,6 +94,87 @@ def test_a_spike_recovers_when_a_later_loss_returns_near_its_baseline() -> None:
     assert found[0].baseline == found[2].baseline == 1.0
     # A spike on the last logged loss has nothing after it to fail.
     assert curves.spikes([1, 2, 3, 4], [1.0, 1.0, 1.0, 2.0], rule=rule)[0].recovered
+
+
+@pytest.mark.parametrize(
+    ("after", "recovered"),
+    [([2.5, 2.9], True), ([2.75, 2.5], True), ([2.75, 2.75, 2.5], False)],
+)
+def test_a_spike_recovers_at_the_rules_multiple_within_its_horizon(
+    after: list[float],
+    recovered: bool,
+) -> None:
+    rule = curves.SpikeRule(history=3, ratio=1.5, horizon=2, recovery=1.25)
+    losses = [2.0, 2.0, 2.0, 3.0, 2.0, 3.5, *after]
+    found = curves.spikes(range(10, 10 + len(losses)), losses, rule=rule)
+    assert found == [curves.Spike(step=15, loss=3.5, baseline=2.0, recovered=recovered)]
+
+
+def test_the_training_report_holds_each_series_first_last_and_extremes() -> None:
+    rows: list[dict[str, PlainTree]] = [
+        {"train/loss": loss, "train/grad_norm": grad}
+        for loss, grad in ((4.0, 1.0), (2.0, 7.0), (2.0, 3.0), (6.0, 5.0), (3.0, 2.0))
+    ]
+    rule = curves.SpikeRule(history=2, ratio=1.5, horizon=2, recovery=1.0)
+    report = curves.training_report(rows, rule=rule)
+    assert from_plain(report["spikes"], list[curves.Spike]) == [
+        curves.Spike(step=3, loss=6.0, baseline=2.0, recovered=False),
+    ]
+    expected = {
+        "last_step": 4,
+        "logged": {"grad_norm": 5, "clip_fraction": 0, "max_attention_logit": 0},
+        "loss_first_last": [4.0, 3.0],
+        "grad_norm_first_last_max": [1.0, 2.0, 7.0],
+        "unrecovered_spikes": 1,
+    }
+    assert {name: report[name] for name in expected} == expected
+
+
+def test_a_modality_that_held_level_did_not_decrease() -> None:
+    scores: dict[str, PlainTree] = {"val/bpb": 0.5, "val/bpb/done": 0.2}
+    rows = [{**scores, "val/note": "text", "lr": 0.1}] * 2
+    report = curves.training_report(rows, rule=curves.SpikeRule())
+    assert report["final"] == scores
+    assert report["modalities"] == {
+        "done": {
+            "bpb_first": 0.2,
+            "bpb_last": 0.2,
+            "decreased": False,
+            "monotone": True,
+        },
+    }
+
+
+def test_a_modality_fell_by_its_first_and_last_evaluation() -> None:
+    rows: list[dict[str, PlainTree]] = [
+        {"_step": step, "val/bpb": 1.0, "val/bpb/hud": hud}
+        for step, hud in enumerate((0.3, 0.1, 0.4, 0.2))
+    ]
+    report = curves.training_report(rows, rule=curves.SpikeRule())
+    assert report["modalities"] == {
+        "hud": {
+            "bpb_first": 0.3,
+            "bpb_last": 0.2,
+            "decreased": True,
+            "monotone": False,
+        },
+    }
+
+
+def test_a_run_that_logged_nothing_reports_nothing_measured() -> None:
+    report = curves.training_report([], rule=curves.SpikeRule())
+    for name in (
+        *("last_step", "loss_first_last", "grad_norm_first_last_max"),
+        *("clip_fraction_last", "max_attention_logit_max"),
+    ):
+        assert report[name] is None, name
+    assert (report["spikes"], report["modalities"], report["final"]) == ([], {}, {})
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(curves.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 def test_training_report_reads_stability_and_each_modalitys_trend() -> None:
@@ -117,6 +213,7 @@ def test_timing_reads_evaluations_update_times_and_throughput() -> None:
             "_step": step,
             "train/dt": float(step),
             "train/mfu": 0.25,
+            "train/tok_per_sec": 100.0 * step,
             "_runtime": 10 * step,
         }
         for step in range(1, 21)
@@ -133,9 +230,11 @@ def test_timing_reads_evaluations_update_times_and_throughput() -> None:
     assert timing["dt_median_seconds"] == 10.5
     assert timing["dt_p95_seconds"] == 20.0
     assert timing["mfu_mean"] == 0.25
-    assert timing["tok_per_sec_mean"] is None
+    assert timing["tok_per_sec_mean"] == 1_050.0
     assert timing["gpu_mem_max_gb"] == 90.0
     assert timing["runtime_seconds"] == 200.0
+    unlogged = curves.timing(evaluations)
+    assert unlogged["mfu_mean"] is unlogged["tok_per_sec_mean"] is None
 
 
 def test_wandb_reads_return_every_row_and_the_logged_loss(
@@ -223,7 +322,7 @@ def _fake_loss(
     runs: Mapping[str, dict[int, float]],
 ) -> dict[int, float]:
     """Stand in for the W&B fetch with fixed logged curves."""
-    del project
+    assert project == "team/proj"
     return runs[run]
 
 

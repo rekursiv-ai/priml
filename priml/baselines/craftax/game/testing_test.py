@@ -44,6 +44,7 @@ def test_small_worlds_are_playable_quiet_and_told_apart_by_their_marker() -> Non
     potions = typed(worlds["potion_mapping"], np.int32)
     assert np.array_equal(potions, np.tile(np.arange(6), (3, 1)))
     assert len({worlds[k : k + 1].tobytes() for k in range(3)}) == 3
+    assert np.equal(maps[:, 0, centre - 1, centre], BlockType.TREE).all()
 
 
 def test_a_small_pool_is_zeroed_then_marked_by_each_worlds_seed() -> None:

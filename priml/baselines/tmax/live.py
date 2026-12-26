@@ -113,14 +113,14 @@ class LiveTMaxRolloutData(TMaxRolloutData):
             return
         if self._step is None:
             raise RuntimeError("Live TMax data must be bound to a train step.")
-        restored_cursor = self._next_step
-        self._next_step = self._step.global_step
-        if restored_cursor not in (0, self._next_step):
+        learner_step = self._step.global_step
+        if self._next_step not in (0, learner_step):
             raise ValueError(
                 "Live rollout cursor does not match the learner checkpoint: "
-                f"dataset next_step={restored_cursor}, learner global_step="
-                f"{self._next_step}.",
+                f"dataset next_step={self._next_step}, learner global_step="
+                f"{learner_step}.",
             )
+        self._next_step = learner_step
         runner = self.live_config.runner
         if self._next_step < runner.start_step:
             raise ValueError(
@@ -137,7 +137,6 @@ class LiveTMaxRolloutData(TMaxRolloutData):
                 "Live TMax num_samples_per_prompt must equal RunnerConfig's "
                 "samples_per_prompt.",
             )
-        session: CollectionSession | None = None
         if is_rank_zero():
             api = load_upstream_api(runner.upstream_root, runner.ray_runtime)
             session = build_session(runner, api)

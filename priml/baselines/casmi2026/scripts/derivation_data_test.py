@@ -35,15 +35,15 @@ def _fake_chemistry(version: str) -> DerivationChemistry:
         return value
 
     def products(value: str, *, rule: str, limit: int) -> list[tuple[str, int]]:
-        assert limit == {("root", "first"): 32, ("branch", "second"): 16}[(value, rule)]
-        return {
+        products = {
             ("root", "first"): [("branch", 3), ("unused", 9)],
             ("branch", "second"): [
                 ("leaf", 4),
                 ("rejected", 8),
                 ("unserializable", 13),
             ],
-        }[(value, rule)]
+        }
+        return products[(value, rule)][:limit]
 
     def environments(value: str) -> dict[int, tuple[int, int, int]]:
         return {3: (1, 2, 3)} if value == "root" else {4: (4, 5, 6)}
@@ -89,7 +89,7 @@ def test_prepared_paths_keep_order_failures_limits_and_complete_provenance(
     )
     identities = tmp_path / "identities.parquet"
     parquet.write_table(Table.from_pydict({"smiles": ["extra", "leaf"]}), identities)
-    output = tmp_path / "prepared"
+    output = tmp_path / "nested" / "prepared"
     derivation_data.prepare_derivations(
         request,
         identities=identities if extra_identities else None,
@@ -177,6 +177,43 @@ def test_prepared_paths_keep_order_failures_limits_and_complete_provenance(
             "../v6_reactions.tsv",
         )
     }
+    with pytest.raises(ValueError, match="aliases protected input"):
+        derivation_data.prepare_derivations(
+            request,
+            identities=identities,
+            output=identities,
+            version=IDENTITY_RDKIT,
+        )
+
+
+def test_a_request_overrides_every_enumeration_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(derivation_data, "DerivationChemistry", _fake_chemistry)
+    request, output = tmp_path / "requests.parquet", tmp_path / "prepared"
+    budgets = {"max_first": 1, "max_second": 2, "max_mols": 3}
+    parquet.write_table(
+        Table.from_pylist(
+            [{"parent_smiles": "root", "combo": "first+second", **budgets}],
+        ),
+        request,
+    )
+    derivation_data.prepare_derivations(
+        request,
+        identities=None,
+        output=output,
+        version=IDENTITY_RDKIT,
+    )
+    assert parquet.read_table(output / "requests.parquet").to_pylist() == [
+        {
+            "parent_smiles": "root",
+            "combo": ["first", "second"],
+            **budgets,
+            "terminal_count": 2,
+            "applications": "root\tfirst\t1\t1\nbranch\tsecond\t2\t2",
+        },
+    ]
 
 
 if __name__ == "__main__":

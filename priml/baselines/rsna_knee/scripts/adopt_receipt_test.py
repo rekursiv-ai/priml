@@ -46,7 +46,7 @@ def test_transfer_requires_complete_original_evidence_and_all_pixels(
     config.base_dir = None
     config.input_dir = tmp_path / "raw"
     config.source_dir = tmp_path / "original"
-    config.working_dir = tmp_path / "adopted"
+    config.working_dir = tmp_path / "evidence" / "adopted"
     config.source_dir.mkdir()
     rows: list[list[str | int]] = []
     for name in (
@@ -121,8 +121,14 @@ def test_transfer_requires_complete_original_evidence_and_all_pixels(
             (config.working_dir / TRANSFER).read_text(),
             dict[str, object],
         )
-        assert provenance["source_input_dir"] == "/original/host/raw"
-        assert provenance["verified_files"] == 3
+        assert provenance.pop("verification")
+        assert provenance == {
+            "source_receipt_sha256": hashlib.sha256(original).hexdigest(),
+            "source_input_dir": "/original/host/raw",
+            "input_dir": str(config.input_dir.resolve()),
+            "verified_files": 3,
+            "verified_bytes": receipt["bytes"],
+        }
         with pytest.raises(FileExistsError):
             config.make().run()
     else:
@@ -134,6 +140,17 @@ def test_transfer_requires_complete_original_evidence_and_all_pixels(
     assert (config.source_dir / RECEIPT).read_bytes() == original
     with pytest.raises(ValueError, match="configuration fields"):
         config.make().run("unexpected")
+
+
+def test_adoption_never_writes_over_its_inputs(tmp_path: Path) -> None:
+    config = adopt_receipt()
+    config.base_dir = None
+    config.input_dir = tmp_path / "raw"
+    config.source_dir = tmp_path / "original"
+    for evidence in (config.input_dir, config.source_dir):
+        config.working_dir = evidence
+        with pytest.raises(ValueError, match="protected input"):
+            config.make().run()
 
 
 if __name__ == "__main__":

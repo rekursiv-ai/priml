@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, Final, Self
+from typing import ClassVar, Final, Self, TypedDict
 from urllib import request
 
 import csv
@@ -13,7 +14,7 @@ import hashlib
 import io
 import zipfile
 
-from treekle import from_plain, json_loads
+from treekle import json_loads
 
 import numpy as np
 import pytest
@@ -33,11 +34,19 @@ from priml.baselines.sudoku.scripts.build_hard_catalogs import (
     parse_puzzle_line,
     question_text,
 )
+from priml.testing.golden import assert_text_golden
 
 
 SOLVED: Final = (
     "123456789456789123789123456234567891567891234891234567345678912678912345912345678"
 )
+
+
+@pytest.fixture(autouse=True)
+def label_in_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Label in this process, so no test starts real workers."""
+    monkeypatch.setattr(build_hard_catalogs, "ProcessPoolExecutor", _RecordingPool)
+    _RecordingPool.max_workers.clear()
 
 
 def _blank(cells: tuple[int, ...]) -> str:
@@ -95,26 +104,34 @@ def test_catalog_text_skips_comments_and_repeats() -> None:
 def test_enumeration_classifies_proper_improper_and_unsatisfiable() -> None:
     proper = enumerate_completions(parse_puzzle_line(PUZZLE_A))
     assert (proper.status, proper.grid) == ("proper", parse_puzzle_line(SOLVED))
-    improper = parse_puzzle_line("".join("." if c in "12" else c for c in SOLVED))
-    assert enumerate_completions(improper).status == "improper"
+    improper = enumerate_completions(parse_puzzle_line(IMPROPER))
+    assert (improper.status, improper.grid) == ("improper", parse_puzzle_line(SOLVED))
+    assert enumerate_completions((0,) * 81).status == "improper"
     contradiction = parse_puzzle_line("11" + "." * 79)
     assert enumerate_completions(contradiction) == build_hard_catalogs.Enumeration(
         status="unsatisfiable",
         grid=None,
     )
-    with pytest.raises(ValueError, match="malformed"):
-        enumerate_completions((1,) * 80)
+    for malformed in ((1,) * 80, (-1, *(1,) * 80), (11, *(1,) * 80)):
+        with pytest.raises(ValueError, match="malformed"):
+            enumerate_completions(malformed)
 
 
 def test_validator_rejects_each_broken_rule() -> None:
     solution = parse_puzzle_line(SOLVED)
     puzzle = parse_puzzle_line(PUZZLE_A)
+    empty = (1,) * 81
     assert is_valid_completion(solution, puzzle)
-    swapped = list(solution)
-    swapped[0], swapped[1] = swapped[1], swapped[0]
-    assert not is_valid_completion(swapped, (1,) * 81)
+    assert is_valid_completion(solution, (0,) * 81)
+    broken_columns = (solution[1], solution[0], *solution[2:])
+    broken_rows = (solution[9], *solution[1:9], solution[0], *solution[10:])
+    broken_boxes = [(row + column) % 9 + 2 for row in range(9) for column in range(9)]
+    for broken in (broken_columns, broken_rows, broken_boxes):
+        assert not is_valid_completion(broken, empty)
     assert not is_valid_completion(solution[:-1], puzzle)
+    assert not is_valid_completion(solution, puzzle[:-1])
     assert not is_valid_completion((1, *solution[1:]), puzzle)
+    assert not is_valid_completion(solution, (11, *puzzle[1:]))
     other_given = (solution[1], *puzzle[1:])
     assert not is_valid_completion(solution, other_given)
 
@@ -168,14 +185,99 @@ def test_build_dataset_end_to_end(tmp_path: Path) -> None:
     assert "Rows: 3 unique puzzles" in card
     assert "cat_a+cat_b" in card
 
-    manifest = json_loads(
-        (dataset_dir / "manifest.json").read_text(),
-        dict[str, object],
+
+def test_the_manifest_digests_every_other_file(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    files = _overlapping_build_manifest(root)["files"]
+    assert files == {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file() and path.name != "manifest.json"
+    }
+
+
+def test_the_manifest_accounts_for_every_catalog(tmp_path: Path) -> None:
+    manifest = _overlapping_build_manifest(tmp_path / "dataset")
+    built = datetime.fromisoformat(manifest["build_utc"])
+    assert timedelta(0) <= datetime.now(UTC) - built < timedelta(hours=1)
+    assert manifest == {
+        "dataset": "sudoku-hard-catalogs",
+        "build_utc": manifest["build_utc"],
+        "files": manifest["files"],
+        "n_rows": 3,
+        "catalogs": [
+            {
+                "source_name": "cat_a",
+                "raw_count": 2,
+                "new_rows": 2,
+                "duplicate_rows": 0,
+            },
+            {
+                "source_name": "cat_b",
+                "raw_count": 2,
+                "new_rows": 1,
+                "duplicate_rows": 1,
+            },
+        ],
+        "duplicate_count": 1,
+        "duplicate_pairs": {"cat_a+cat_b": 1},
+        "extreme_overlap": [],
+    }
+
+
+class _Manifest(TypedDict):
+    """The build's ``manifest.json``."""
+
+    dataset: str
+    build_utc: str
+    n_rows: int
+    catalogs: list[dict[str, str | int]]
+    duplicate_count: int
+    duplicate_pairs: dict[str, int]
+    extreme_overlap: list[dict[str, str | int]]
+    files: dict[str, str]
+
+
+def _overlapping_build_manifest(dataset_dir: Path) -> _Manifest:
+    """Build two catalogs sharing a puzzle; return the manifest."""
+    build_dataset(
+        dataset_dir,
+        archive=None,
+        catalogs=(
+            _spec("cat_a", (PUZZLE_A, PUZZLE_B)),
+            _spec("cat_b", (PUZZLE_B, PUZZLE_C)),
+        ),
+        workers=1,
     )
-    assert manifest["n_rows"] == 3
-    for relative, digest in from_plain(manifest["files"], dict[str, str]).items():
-        payload = (dataset_dir / relative).read_bytes()
-        assert hashlib.sha256(payload).hexdigest() == digest
+    return json_loads((dataset_dir / "manifest.json").read_text(), _Manifest)
+
+
+def test_the_readme_renders_the_build_as_the_golden_records(
+    tmp_path: Path,
+    regenerate_golden: bool,
+) -> None:
+    train_csv, test_csv = tmp_path / "train.csv", tmp_path / "test.csv"
+    _write_extreme_csv(train_csv, (("royle17", PUZZLE_C),))
+    _write_extreme_csv(test_csv, (("royle17", PUZZLE_A),) * 2)
+    build_dataset(
+        tmp_path / "dataset",
+        archive=None,
+        catalogs=(
+            _spec("named_hardest", (PUZZLE_A, PUZZLE_B)),
+            _spec("royle17", (PUZZLE_B, PUZZLE_C)),
+        ),
+        workers=1,
+        extreme_train_csv=train_csv,
+        extreme_test_csv=test_csv,
+    )
+    today = datetime.now(UTC).date().isoformat()
+    readme = (tmp_path / "dataset" / "README.md").read_text()
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="dataset_readme",
+        rendered=readme.replace(today, "<today>").removesuffix("\n"),
+    )
 
 
 def _write_extreme_csv(path: Path, rows: tuple[tuple[str, str], ...]) -> None:
@@ -216,12 +318,8 @@ def test_extreme_overlap_join(tmp_path: Path) -> None:
     card = (dataset_dir / "README.md").read_text()
     assert "## Overlap with sudoku-extreme" in card
     assert "| cat_a | 3 | 1 | 1 | 1 | 1 | 2 |" in card
-    overlap = from_plain(
-        json_loads((dataset_dir / "manifest.json").read_text(), dict[str, object])[
-            "extreme_overlap"
-        ],
-        list[dict[str, object]],
-    )
+    manifest = json_loads((dataset_dir / "manifest.json").read_text(), _Manifest)
+    overlap = manifest["extreme_overlap"]
     assert overlap[0]["in_neither"] == 1
     assert overlap[0]["derived_in_extreme_test"] == 2
     with pytest.raises(ValueError, match="come together"):
@@ -243,13 +341,8 @@ def test_rebuild_replaces_existing_dataset(tmp_path: Path) -> None:
             workers=1,
         )
         assert report.row_count == 1
-    catalogs = from_plain(
-        json_loads((dataset_dir / "manifest.json").read_text(), dict[str, object])[
-            "catalogs"
-        ],
-        list[dict[str, object]],
-    )
-    assert catalogs[0]["source_name"] == "cat_b"
+    manifest = json_loads((dataset_dir / "manifest.json").read_text(), _Manifest)
+    assert manifest["catalogs"][0]["source_name"] == "cat_b"
     assert not list(tmp_path.glob("dataset.old.*"))
 
 
@@ -301,6 +394,7 @@ def test_zip_catalog_reads_the_archive(tmp_path: Path) -> None:
             tmp_path / "other",
             archive=None,
             catalogs=(_spec("tiny", (), zip_member="data/tiny", expected_count=2),),
+            workers=1,
         )
 
 
@@ -344,6 +438,7 @@ def test_duplicated_zip_line_surfaces_as_the_unique_count_error(tmp_path: Path) 
             tmp_path / "dataset",
             archive=_archive(f"{PUZZLE_A}\n{PUZZLE_A}\n{PUZZLE_B}\n"),
             catalogs=(_spec("tiny", (), zip_member="data/tiny", expected_count=3),),
+            workers=1,
         )
 
 
@@ -430,12 +525,7 @@ def test_build_refuses_conflicting_labels_for_a_duplicate(
         )
 
 
-def test_parallel_labels_match_serial_labels(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(build_hard_catalogs, "ProcessPoolExecutor", _RecordingPool)
-    _RecordingPool.max_workers.clear()
+def test_parallel_labels_match_serial_labels(tmp_path: Path) -> None:
     catalogs = (_spec("cat_a", (PUZZLE_A, PUZZLE_B, PUZZLE_C)),)
     parallel = build_dataset(tmp_path / "parallel", archive=None, catalogs=catalogs)
     serial = build_dataset(

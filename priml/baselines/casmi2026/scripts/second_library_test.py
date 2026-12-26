@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 
 class _Manifest(TypedDict):
+    format_version: int
+    numpy: str
     rows: int
     peaks: int
     raw_peaks: bool
@@ -43,16 +45,16 @@ def _write_input(
     parquet.write_table(
         Table.from_pydict(
             {
-                "ms2_mzs": mzs,
-                "ms2_normalized_intensities": intensities,
                 "precursor_mz": [200.0, 300.0, 400.0, 500.0][:count],
                 "adduct": ["[M+H]+", "[M-H]-", "unknown", "[M+Na]+"][:count],
                 "molecular_formula": ["C2H6O", None, "Xx2", ""][:count],
                 "ionization_mode": ["positive", "negative", "positive", "positive"][
                     :count
                 ],
-                "instrument_type": ["timsTOF", "Orbitrap", None, "Tims TOF"][:count],
+                "instrument_type": ["TIMS-TOF", "Orbitrap", None, "Tims TOF"][:count],
                 "inchikey14": ["KEYB", "KEYA", "MISSING", None][:count],
+                "ms2_normalized_intensities": intensities,
+                "ms2_mzs": mzs,
             },
         ),
         path,
@@ -73,7 +75,7 @@ def test_prepare_writes_raw_peaks_aligned_metadata_and_pool_rows(
     source, pool, output = (
         tmp_path / "in.parquet",
         tmp_path / "pool.parquet",
-        tmp_path / "o",
+        tmp_path / "nested" / "o",
     )
     _write_input(
         source,
@@ -139,9 +141,34 @@ def test_prepare_writes_raw_peaks_aligned_metadata_and_pool_rows(
     ]
     assert metadata.num_rows == 4
     manifest = json_loads((output / "manifest.json").read_text(), _Manifest)
+    assert (manifest["format_version"], manifest["numpy"]) == (1, np.__version__)
     assert (manifest["rows"], manifest["peaks"], manifest["raw_peaks"]) == (4, 3, True)
     assert set(manifest["generator"]) == {"second_library.py"}
     assert set(manifest["inputs"]) == {str(source.resolve()), str(pool.resolve())}
+    with pytest.raises(ValueError, match="aliases protected input"):
+        prepare_second_library(source, pool=pool, output=pool)
+
+
+def test_prepare_stores_the_library_dtypes_for_a_single_row_group(
+    tmp_path: Path,
+) -> None:
+    source, pool = tmp_path / "in.parquet", tmp_path / "pool.parquet"
+    _write_input(source, mzs=[[100.0]], intensities=[[1.0]])
+    _write_pool(pool)
+    prepare_second_library(source, pool=pool, output=tmp_path / "o")
+    assert {
+        name: cast("NDArray[np.generic]", np.load(tmp_path / "o" / f"{name}.npy")).dtype
+        for name in ("off", "mz", "it", "prec", "nm", "row_p", "pol", "tims")
+    } == {
+        "off": np.int64,
+        "mz": np.float32,
+        "it": np.float32,
+        "prec": np.float64,
+        "nm": np.float64,
+        "row_p": np.int64,
+        "pol": np.int8,
+        "tims": np.bool_,
+    }
 
 
 @pytest.mark.parametrize(

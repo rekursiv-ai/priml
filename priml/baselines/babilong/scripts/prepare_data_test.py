@@ -165,6 +165,16 @@ def test_help_shows_the_docstring_after_its_shell_lines(
     assert "exec uv" not in printed
 
 
+def test_help_survives_a_docstring_stripped_by_optimized_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["prepare_data", "--help"])
+    monkeypatch.setattr(prepare_data, "__doc__", None)
+    with pytest.raises(SystemExit) as caught:
+        prepare_data.main()
+    assert caught.value.code == 0
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

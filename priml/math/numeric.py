@@ -39,7 +39,8 @@ def log_arctan_exp(x: Tensorable) -> Tensor:
 
     """
     x = convert_to_tensor(x)
-    z = torch.exp(-x.abs()).clamp(min=torch.finfo(x.dtype).tiny)
+    # Not ``-x.abs()``, whose gradient at 0 is 0 where the ``x >= 0`` branch needs -1.
+    z = torch.exp(torch.where(x < 0, x, -x)).clamp(min=torch.finfo(x.dtype).tiny)
     atan_z = torch.arctan(z)
     return torch.where(
         x < 0,
@@ -89,10 +90,14 @@ def log1mexp(x: Tensorable) -> Tensor:
 
     """
     x = convert_to_tensor(x)
+    # Near zero ``exp`` rounds to 1, where ``log1p``'s slope is infinite and ``where``
+    # would turn it into a NaN gradient. The clamp, anywhere in (log 0.5, 0), prevents
+    # that without touching a point that selects ``log1p``. ``0.0 -``, not a negation,
+    # keeps the zero positive at x = 0, so the slope there is -inf.
     return torch.where(
-        x > -math.log(2),
-        torch.log(-torch.expm1(x)),
-        torch.log1p(-torch.exp(x)),
+        x > math.log(0.5),  # pragma: no mutate -- At equality both formulas agree.
+        torch.log(0.0 - torch.expm1(x)),
+        torch.log1p(-torch.exp(x.clamp(max=-0.5))),
     )
 
 
@@ -134,12 +139,16 @@ def logsubexp(
 
     """
     x, y = convert_to_tensor(x, y)
-    hi = torch.maximum(x, y)
-    lo = torch.minimum(x, y)
-    # IEEE 754 indicates lo-hi<=0.
-    result = hi + log1mexp(lo - hi)
+    # Not ``maximum`` and ``minimum``, which halve a tie's gradient between x and y:
+    # the infinite slopes there would cancel to NaN.
+    swap = x < y
+    hi = torch.where(swap, y, x)
+    lo = torch.where(swap, x, y)
+    # IEEE 754 indicates lo-hi<=0. Unclamped, two -inf inputs would give -inf - -inf,
+    # a NaN, where log(0 - 0) is -inf.
+    result = hi + log1mexp(lo - hi.clamp(min=torch.finfo(hi.dtype).min))
     if return_sign:
-        return result, torch.where(x < y, -1, 1)
+        return result, torch.where(swap, -1, 1)
     return result
 
 
@@ -626,10 +635,8 @@ def kahan_sum(x: Tensorable, dim: int | None = None, keepdim: bool = False) -> T
     # the per-block order matches the sequential form; the leading axis is
     # then the one the vectorized step runs across.
     x = x.reshape(blocks, block_len, *x.shape[1:]).moveaxis(1, 0)
-    # An empty reduction sums to zero; ``x[0]`` would otherwise IndexError.
-    template = x[0] if block_len > 0 else x.new_zeros(x.shape[1:])
-    total = torch.zeros_like(template)
-    compensation = torch.zeros_like(template)
+    total = x.new_zeros(x.shape[1:])
+    compensation = torch.zeros_like(total)
     for i in range(block_len):
         total, compensation = _kbn_step(total, compensation, x[i])
     # Fold the per-block partials, compensations included, the same way.

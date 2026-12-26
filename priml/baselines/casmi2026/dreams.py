@@ -641,7 +641,7 @@ def _first_ranks[Identity: Hashable](
     identity: Callable[[str], Identity | None],
 ) -> dict[Identity, int]:
     ranks: dict[Identity, int] = {}
-    for rank, candidate in enumerate(candidates, start=1):
+    for rank, candidate in enumerate(candidates):
         candidate_identity = identity(candidate)
         if candidate_identity is not None:
             ranks.setdefault(candidate_identity, rank)

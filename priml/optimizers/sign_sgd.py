@@ -58,7 +58,7 @@ def _sparse_distributed_step(
     grad_flat = grad.reshape(grad.shape[0], -1)
     p_flat = p.reshape(p.shape[0], -1)
     touched = grad_flat.any(dim=-1)
-    local_ids = touched.nonzero(as_tuple=False).flatten().to(torch.long)
+    local_ids = touched.nonzero(as_tuple=False).flatten()
     world_size = dist.get_world_size()
     count = torch.tensor([local_ids.numel()], device=p.device, dtype=torch.long)
     counts = torch.empty(world_size, device=p.device, dtype=torch.long)
@@ -74,9 +74,8 @@ def _sparse_distributed_step(
         device=p.device,
         dtype=grad.dtype,
     )
-    if local_ids.numel() > 0:
-        ids_padded[: local_ids.numel()] = local_ids
-        grads_padded[: local_ids.numel()] = grad_flat[local_ids]
+    ids_padded[: local_ids.numel()] = local_ids
+    grads_padded[: local_ids.numel()] = grad_flat[local_ids]
 
     all_ids = torch.empty(world_size * max_count, device=p.device, dtype=torch.long)
     all_grads = torch.empty(
@@ -88,9 +87,8 @@ def _sparse_distributed_step(
     dist.all_gather(list(all_ids.chunk(world_size)), ids_padded)
     dist.all_gather(list(all_grads.chunk(world_size)), grads_padded)
 
-    valid = torch.arange(max_count, device=p.device).expand(world_size, -1)
-    valid = valid < counts.view(-1, 1)
-    valid = valid.flatten()
+    slots = torch.arange(max_count, device=p.device)
+    valid = (slots < counts.view(-1, 1)).flatten()
     grad_ids, inv = all_ids[valid].unique(return_inverse=True)
     grad_rows = torch.zeros(
         grad_ids.shape[0],

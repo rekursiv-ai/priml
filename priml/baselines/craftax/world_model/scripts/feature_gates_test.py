@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from functools import partial, partialmethod
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import copy
 import itertools
+import math
 import sys
 
 from configgle import PartialConfig
@@ -56,6 +58,7 @@ from priml.baselines.craftax.world_model.scripts.testing import (
     Clock,
     CpuTorch,
     FakeCuda,
+    help_text,
 )
 
 
@@ -132,6 +135,15 @@ def test_eager_steps_match_the_reference_of_the_held_history(
     )
     assert bool(partial_want[1].isnan().all())
     torch.testing.assert_close(partial_want[0], want[0], rtol=0, atol=2e-6)
+    tapped_lower = reference_features(
+        source.model,
+        layers=1,
+        cells=cells,
+        aux=aux,
+        actions=actions,
+        spans=row_zero,
+    )
+    assert not torch.allclose(tapped_lower[0], want[0])
 
 
 def test_a_graphed_step_replays_the_eager_step_exactly(
@@ -202,15 +214,31 @@ def test_a_graphed_step_captures_each_new_plan_on_first_replay(
     assert len(fake.cuda.graphs) == 4
 
 
+def test_a_capture_warms_up_and_records_on_one_side_stream_ordered_with_main(
+    source: WorldModelFeature,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _install(monkeypatch)
+    engine = source.make_engine(rows=2, device=torch.device("cpu"))
+    GraphedStep(engine, rows=2)
+    assert [call for call, _ in itertools.groupby(fake.cuda.calls)] == [
+        "side 0 waits main",
+        "step on side 0",
+        "main waits side 0",
+        "capture on side 0",
+        "main waits side 0",
+    ]
+
+
 def test_compare_reports_rms_max_cosine_and_argmax_agreement() -> None:
     want = torch.tensor([[3.0, 0.0], [0.0, 4.0]])
-    got = torch.tensor([[3.0, 0.0], [4.0, 0.0]])
+    got = torch.tensor([[3.0, 0.0], [8.0, 6.0]])
     head = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]])
     stats = compare(got, want, head)
     assert stats == {
-        "rel_rms": pytest.approx(cast(float, (32 / 25) ** 0.5)),
-        "max_abs": 4.0,
-        "min_cos": 0.0,
+        "rel_rms": pytest.approx(cast(float, (68 / 25) ** 0.5)),
+        "max_abs": 8.0,
+        "min_cos": pytest.approx(0.6),
         "argmax_agree": 0.5,
         "points": 2.0,
     }
@@ -257,12 +285,38 @@ def test_attention_gap_measures_a_kernel_against_masked_sdpa_per_layer() -> None
     assert first_wrong["kernel_vs_sdpa"] > 0
 
 
+def test_attention_gap_keeps_a_kernels_nan(source: WorldModelFeature) -> None:
+    engine = source.make_engine(rows=2, device=torch.device("cpu"))
+    gap = attention_gap(engine, attention=_nan_attention)
+    assert math.isnan(gap["kernel_vs_sdpa"])
+    assert math.isnan(gap["kernel_vs_fp32"])
+    assert gap["sdpa_vs_fp32"] >= 0
+
+
+def test_attention_gap_asks_two_queries_a_row_even_of_an_empty_cache(
+    source: WorldModelFeature,
+) -> None:
+    engine = source.make_engine(rows=3, device=torch.device("cpu"))
+    asked: list[tuple[tuple[int, ...], Tensor]] = []
+
+    def attention(q: Tensor, keys: Tensor, values: Tensor, seqused: Tensor) -> Tensor:
+        del keys, values
+        asked.append((tuple(q.shape), seqused))
+        return torch.zeros_like(q)
+
+    attention_gap(engine, attention=attention)
+    assert [shape[:3] for shape, _ in asked] == [(3, 2, engine.heads)] * 2
+    for _, seqused in asked:
+        assert seqused.dtype == torch.int32
+        assert seqused.tolist() == [2, 2, 2]
+
+
 def test_time_step_divides_the_replays_and_shares_the_reprefill(
     source: WorldModelFeature,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = _install(monkeypatch)
-    monkeypatch.setattr(feature_gates, "time", Clock(itertools.count(0.0, 0.5)))
+    monkeypatch.setattr(feature_gates, "time", Clock(itertools.count(7.0, 0.5)))
     reprefills: list[int] = []
     original = FeatureEngine._reprefill
     monkeypatch.setattr(
@@ -271,17 +325,30 @@ def test_time_step_divides_the_replays_and_shares_the_reprefill(
         partialmethod(_counted_reprefill, original, reprefills),
     )
     frame = decode(*(part[0, 0] for part in _frames(1, 1)[:2]))
-    timing = time_step(source, rows=2, frame=frame)
+    timing = time_step(source, rows=5, frame=frame)
     assert timing == {
-        "rows": 2.0,
+        "rows": 5.0,
         "fill_before": 3 * T_MAX // 4,
         "step_ms": 0.25,
-        "reprefill_rows": 1.0,
+        "reprefill_rows": 2.0,
         "reprefill_ms": 500.0,
         "reprefill_share_of_a_block": 500 / (500 + HOOK * 0.25),
     }
     assert fake.cuda.replays == 1 + 32
-    assert reprefills == [1, 1]
+    assert reprefills == [2, 2]
+
+
+def test_main_refuses_an_unknown_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = ["feature_gates.py", "c.pt", "corpus.json", "gates.json"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--attention", "none"])
+    with pytest.raises(SystemExit):
+        feature_gates.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(feature_gates.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 @pytest.mark.parametrize("attention", ["fa4", "masked"])
@@ -291,6 +358,8 @@ def test_main_writes_every_gate_and_exits_as_they_pass(
     attention: str,
 ) -> None:
     fake = _install(monkeypatch)
+    asked = mock.Mock(wraps=fake.device)
+    monkeypatch.setattr(fake, "device", asked)
     monkeypatch.setitem(
         sys.modules,
         "flash_attn.cute.interface",
@@ -301,33 +370,37 @@ def test_main_writes_every_gate_and_exits_as_they_pass(
         monkeypatch.setattr(module, "load_world_model", partial(_load, loads))
     # The timing has its own test; here only that main times the right engine.
     timed = _stub_timing(monkeypatch)
-    checkpoint, output = tmp_path / "step.pt", tmp_path / "out" / "gates.json"
+    checkpoint, output = tmp_path / "step.pt", tmp_path / "new" / "out" / "gates.json"
+    corpus = _corpus(tmp_path)
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "feature_gates.py",
-            *(str(checkpoint), str(_corpus(tmp_path)), str(output)),
+            *(str(checkpoint), str(corpus), str(output)),
             *("--experiment", "exp.smoke", "--override", "a=1"),
-            *("--episodes", "1", "--decisions", "9", "--replicate", "2"),
+            *("--episodes", "1", "--decisions", "10", "--replicate", "2"),
             *("--hook", str(HOOK), "--t-max", str(T_MAX), "--layers", "2"),
             *("--attention", attention, "--timing-rows", "3", "--compile"),
         ],
     )
     status = feature_gates.main()
+    asked.assert_called_once_with("cuda")
     assert loads == [("exp.smoke", checkpoint, ["a=1"])] * 2
     assert fake.compiled == [
         {"fullgraph": True, "dynamic": False, "mode": "max-autotune-no-cudagraphs"},
     ] * len(fake.compiled)
     assert fake.compiled
     report = json_loads(output.read_text(), dict[str, object])
+    assert (report["checkpoint"], report["corpus"]) == (str(checkpoint), str(corpus))
     assert report["rows"] == 2
+    assert f"keep={T_MAX // 4}" in str(report["engine"])
     assert report["reprefill_step"] == 2 * HOOK
     g2a = from_plain(report["g2a"], dict[str, dict[str, float]])
     assert list(g2a) == ["all", "before_reprefill", "after_reprefill"]
-    assert g2a["all"]["points"] == 2 * 9
+    assert g2a["all"]["points"] == 2 * 10
     assert g2a["before_reprefill"]["points"] == 2 * 8
-    assert g2a["after_reprefill"]["points"] == 2
+    assert g2a["after_reprefill"]["points"] == 2 * 2
     assert g2a["all"]["argmax_agree"] == 1
     g2c = from_plain(report["g2c"], dict[str, float])
     assert (g2c["kernel_vs_sdpa"] == 0) is (attention == "masked")
@@ -374,7 +447,51 @@ def test_main_exits_1_when_a_gate_fails(
     assert list(g2a) == ["all", "before_reprefill"]
     assert g2a["before_reprefill"] == g2a["all"]
     assert g2a["all"]["points"] == 6
+    assert g2a["all"]["rel_rms"] < 0.02, "engine and reference tap the same block"
     assert from_plain(report["gates"], dict[str, bool])["g2c"] is False
+
+
+@pytest.mark.parametrize(
+    ("missed", "passed"),
+    [
+        ({}, True),
+        ({"rel_rms": 0.0121}, False),
+        ({"min_cos": 0.9997}, False),
+        ({"argmax_agree": 0.994}, False),
+    ],
+)
+def test_g2a_passes_at_its_bounds_and_fails_past_any_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missed: dict[str, float],
+    passed: bool,
+) -> None:
+    _install(monkeypatch)
+    loads: list[tuple[str, Path, list[str]]] = []
+    for module in (feature, feature_gates):
+        monkeypatch.setattr(module, "load_world_model", partial(_load, loads))
+    bounds = {"rel_rms": 0.012, "min_cos": 0.9998, "argmax_agree": 0.995}
+
+    def measured(got: Tensor, want: Tensor, head: Tensor) -> dict[str, float]:
+        del got, want, head
+        return bounds | missed
+
+    monkeypatch.setattr(feature_gates, "compare", measured)
+    _stub_timing(monkeypatch)
+    output = tmp_path / "gates.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "feature_gates.py",
+            *(str(tmp_path / "step.pt"), str(_corpus(tmp_path)), str(output)),
+            *("--episodes", "1", "--decisions", "2", "--hook", str(HOOK)),
+            *("--t-max", str(T_MAX), "--layers", "1", "--attention", "masked"),
+        ],
+    )
+    assert feature_gates.main() == int(not passed)
+    report = json_loads(output.read_text(), dict[str, object])
+    assert report["gates"] == {"g2a": passed, "g2c": True}
 
 
 @pytest.fixture(scope="module")
@@ -404,10 +521,13 @@ def _recorded_call(
     cuda: FakeCuda,
     original: Callable[[FeatureEngine, Tensor, Tensor, Tensor], Tensor],
 ) -> Tensor:
-    """Run the engine's step; during a capture, also keep it as the graph's body."""
+    """Run the engine's step, noting its stream; a capture keeps it as the graph's body."""
     call = partial(original, engine, observation, terminals, previous_action)
+    kind = "step"
     if cuda.capturing is not None:
+        kind = "capture"
         cuda.capturing.body = call
+    cuda.calls.append(f"{kind} on {cuda.current_stream().name}")
     return call()
 
 
@@ -449,6 +569,12 @@ def _zero_attention(q: Tensor, keys: Tensor, values: Tensor, seqused: Tensor) ->
     """Attend to nothing: zeros shaped like ``q``."""
     del keys, values, seqused
     return torch.zeros_like(q)
+
+
+def _nan_attention(q: Tensor, keys: Tensor, values: Tensor, seqused: Tensor) -> Tensor:
+    """Attend as a broken kernel: NaN shaped like ``q``."""
+    del keys, values, seqused
+    return torch.full_like(q, torch.nan)
 
 
 class _FirstLayerZero:

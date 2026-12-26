@@ -399,7 +399,7 @@ def test_pinned_pages_are_served_decoded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(request, "urlopen", request.urlopen)
+    monkeypatch.setattr(request, "urlopen", pytest.fail)
     (tmp_path / "html").mkdir()
     (tmp_path / "repo").mkdir()
     (tmp_path / "html" / "a.html").write_bytes(gzip.compress(b"<p>A</p>"))
@@ -416,7 +416,7 @@ def test_a_script_can_run_with_every_stand_in_and_no_counts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(request, "urlopen", request.urlopen)
+    monkeypatch.setattr(request, "urlopen", pytest.fail)
     for package, module in (("wonderwords", "random_word"), ("nltk", "tokenize")):
         parent, child = ModuleType(package), ModuleType(f"{package}.{module}")
         vars(parent)[module] = child

@@ -9,6 +9,7 @@ from typing import Self, override
 from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
+from torch.nn import functional
 
 import torch
 
@@ -256,23 +257,11 @@ class AttentionProjections(nn.Module):
                 dim=-2,
             )
             return q, k, v
-        w = self.proj_qkv.weight.to(x.dtype)
-        bias = self.proj_qkv.bias
-        b = bias.to(x.dtype) if bias is not None else None
-        q_w = w[:q_end].reshape(q_end * c, -1)
-        k_w = w[q_end:k_end].reshape(self.num_heads_kv * c, -1)
-        v_w = w[k_end:].reshape(self.num_heads_kv * c, -1)
-        q = torch.matmul(x, q_w.T)
-        k = torch.matmul(x, k_w.T)
-        v = torch.matmul(x, v_w.T)
-        if b is not None:
-            q = q + b[:q_end].reshape(q_end * c)
-            k = k + b[q_end:k_end].reshape(self.num_heads_kv * c)
-            v = v + b[k_end:].reshape(self.num_heads_kv * c)
-        q = q.reshape(*x.shape[:-1], self.num_heads, c)
-        k = k.reshape(*x.shape[:-1], self.num_heads_kv, c)
-        v = v.reshape(*x.shape[:-1], self.num_heads_kv, c)
-        return q, k, v
+        return (
+            _project_heads(self.proj_qkv, x, heads=slice(q_end)),
+            _project_heads(self.proj_qkv, x, heads=slice(q_end, k_end)),
+            _project_heads(self.proj_qkv, x, heads=slice(k_end, None)),
+        )
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
@@ -286,6 +275,20 @@ class AttentionProjections(nn.Module):
             self.norm_out.reset_parameters()
         if isinstance(self.rope, HasResetParameters):
             self.rope.reset_parameters()
+
+
+# One ``linear`` call: adding the bias to a finished product rounds twice, which
+# separate query, key and value layers do not.
+def _project_heads(projection: EnsembleLinear, x: Tensor, *, heads: slice) -> Tensor:
+    """Project ``x`` through some of a fused projection's heads, as one layer."""
+    weight = projection.weight.to(x.dtype)[heads]
+    bias = projection.bias
+    projected = functional.linear(
+        x,
+        weight.flatten(0, 1),
+        None if bias is None else bias.to(x.dtype)[heads].flatten(),
+    )
+    return projected.unflatten(-1, weight.shape[:2])
 
 
 # Only the inference contract, never a dimension's sign: torch raises on a negative
@@ -580,12 +583,7 @@ class Attention(AttentionProjections):
                 self.num_heads + 2 * self.num_heads_kv,
                 self.channels_head,
             )[..., : self.num_heads, :]
-        w = self.proj_qkv.weight.to(x.dtype)[: self.num_heads]
-        q = torch.matmul(x, w.reshape(-1, w.shape[-1]).T)
-        bias = self.proj_qkv.bias
-        if bias is not None:
-            q = q + bias.to(x.dtype)[: self.num_heads].reshape(-1)
-        return q.reshape(*x.shape[:-1], *w.shape[:-1])
+        return _project_heads(self.proj_qkv, x, heads=slice(self.num_heads))
 
     def project_memory(self, memory: Tensor) -> tuple[Tensor, Tensor]:
         """Project keys and values through the remaining heads of ``proj_qkv``.
@@ -608,12 +606,7 @@ class Attention(AttentionProjections):
             )[..., self.num_heads :, :]
             k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
             return k, v
-        w = self.proj_qkv.weight.to(memory.dtype)[self.num_heads :]
-        kv = torch.matmul(memory, w.reshape(-1, w.shape[-1]).T)
-        bias = self.proj_qkv.bias
-        if bias is not None:
-            kv = kv + bias.to(memory.dtype)[self.num_heads :].reshape(-1)
-        kv = kv.reshape(*memory.shape[:-1], *w.shape[:-1])
+        kv = _project_heads(self.proj_qkv, memory, heads=slice(self.num_heads, None))
         k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
         return k, v
 

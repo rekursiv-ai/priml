@@ -10,8 +10,10 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import random
 import sys
@@ -21,12 +23,16 @@ import numpy as np
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision.testing import Returning
 from priml.baselines.mlsbench.tl.poison_robust_learning import reference, upstream
 from priml.baselines.mlsbench.tl.poison_robust_learning.data import flipped_labels
-from priml.testing.golden import read_tensors
+from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import exp000
+from priml.testing.golden import read_tensors, rng_fingerprint
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from PIL import Image
     from torch import Tensor
 
@@ -65,6 +71,10 @@ class ResNet(nn.Module):
 
     def forward(self, x):
         return self.fc(torch.relu(self.conv(x)).mean((2, 3)))
+
+
+class VGG(nn.Module):
+    VGG16_CFG = []
 
 
 def build_model(arch, num_classes):
@@ -190,7 +200,7 @@ EDITED: Final = {
     name: LOSS.replace("F.cross_entropy(logits, labels)", body)
     for name, body in {
         "cross_entropy": "F.cross_entropy(logits, labels)",
-        "generalized_ce": "F.cross_entropy(logits, labels) * 2",
+        "generalized_ce": "F.cross_entropy(logits, labels) * (epoch + 2)",
         "symmetric_ce": "F.cross_entropy(logits, labels) + 1",
         "bootstrap": "F.cross_entropy(logits, labels, label_smoothing=0.1)",
     }.items()
@@ -250,13 +260,13 @@ def test_each_variant_imports_its_own_loss(tmp_path: Path) -> None:
     assert list(variants) == ["pristine", *upstream.EDITED]
     logits, label = vision_reference.fixed_logits()
     plain, _ = upstream.loss_value(variants["pristine"], logits, label, epoch=0)
-    doubled, grad = upstream.loss_value(
+    scaled, grad = upstream.loss_value(
         variants["generalized_ce"],
         logits,
         label,
-        epoch=0,
+        epoch=2,
     )
-    assert torch.equal(doubled, plain * 2)
+    assert torch.equal(scaled, plain * 4)
     assert grad.shape == logits.shape
     assert "custom_robust_loss" not in sys.modules
 
@@ -313,8 +323,76 @@ def test_main_is_traced_update_by_update(tmp_path: Path) -> None:
     assert len(trace.results) == 2
     (dataset,) = trace.poisoned
     assert int(dataset.is_poison.sum()) == 3
-    assert trace.evaluated
+    assert not trace.loaders
     assert "TEST_METRICS" in trace.printed
+    final = trace.states[-1]
+    assert len(trace.evaluated) == 2
+    for images, logits in trace.evaluated:
+        torch.testing.assert_close(
+            logits,
+            images.flatten(1) @ final["1.weight"].T + final["1.bias"],
+        )
+
+
+def test_serial_loaders_batch_and_shuffle_as_the_driver_asks(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["pristine"]
+    trace = upstream.trace_main(
+        script,
+        upstream.recipe_argv("resnet20-cifar10", epochs=1, batch_size=4),
+        build=upstream.linear_model,
+        split=vision_reference.synthetic_split(),
+        serial=True,
+    )
+    assert [(x["batch_size"], x["shuffle"]) for x in trace.loaders] == [
+        (4, True),
+        (4, False),
+        (4, False),
+    ]
+    assert [len(x) for x in trace.labels] == [4, 3]
+    order = torch.cat(trace.labels)
+    (dataset,) = trace.poisoned
+    assert torch.equal(order.sort().values, dataset.labels.sort().values)
+    assert not torch.equal(order, dataset.labels)
+
+
+def test_a_run_builds_its_network_by_architecture_and_notes_the_draws_so_far(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["pristine"]
+    trace = upstream.trace_main(
+        script,
+        upstream.recipe_argv("vgg16bn-cifar100"),
+        build=_norm_named_by_architecture,
+        split=vision_reference.synthetic_split(),
+        serial=True,
+        stop=True,
+    )
+    assert {name: len(value) for name, value in trace.initial.items()} == {
+        "vgg16bn.weight": 10,
+        "vgg16bn.bias": 10,
+    }
+    with vision_reference.seeded(vision_reference.SEED):
+        assert torch.equal(trace.draws, rng_fingerprint())
+
+
+def _norm_named_by_architecture(
+    script: object,
+    arch: str,
+    classes: int,
+) -> torch.nn.Module:
+    del script
+    return torch.nn.ModuleDict({arch: torch.nn.LayerNorm(classes)})
+
+
+def test_the_full_and_tiny_networks_are_the_drivers_of_that_architecture(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["pristine"]
+    build_model = Returning(torch.nn.Identity())
+    with mock.patch.object(script, "build_model", build_model):
+        upstream.full_model(script, "vgg16bn", 5)
+        upstream.tiny_model(script, "vgg16bn", 3)
+    assert build_model.calls == [(("vgg16bn", 5), {}), (("vgg16bn", 3), {})]
 
 
 def test_a_run_restores_every_generator_and_leaves_python_and_numpy_unused(
@@ -353,22 +431,49 @@ def test_a_stopped_run_records_the_initial_state_and_no_update(tmp_path: Path) -
     assert [loader["num_workers"] for loader in trace.loaders] == [4, 4]
 
 
-def test_the_lockstep_record_has_the_ports_keys(tmp_path: Path) -> None:
-    record, states = upstream.upstream_lockstep(
-        scripts(tmp_path)["bootstrap"],
-        "bootstrap",
-    )
-    stored = read_tensors(DATA / "reference.pt")
-    assert record.keys() == {k for k in stored if k.startswith("lockstep/bootstrap/")}
+def test_the_lockstep_record_has_the_ports_keys_and_dtypes(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["generalized_ce"]
+    record, states = upstream.upstream_lockstep(script, "generalized_ce")
+    assert {k: v.dtype for k, v in record.items()} == {
+        k: v.dtype
+        for k, v in read_tensors(DATA / "reference.pt").items()
+        if k.startswith("lockstep/generalized_ce/")
+    }
     assert len(states) == 2
+
+
+def test_the_lockstep_metrics_end_in_the_robustness_mean(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["pristine"]
+    accuracy = partial(_reported, 0.25, script.evaluate_test_acc)
+    fit = partial(_reported, 0.8, script.evaluate_poison_fit)
+    with (
+        mock.patch.object(script, "evaluate_test_acc", accuracy),
+        mock.patch.object(script, "evaluate_poison_fit", fit),
+    ):
+        record, _ = upstream.upstream_lockstep(script, "pristine")
+    assert record["lockstep/pristine/metrics"].tolist() == [
+        0.25,
+        0.8,
+        (0.25 + (1 - 0.8)) / 2,
+    ]
 
 
 def test_the_recipe_arguments_are_the_settings_scripts() -> None:
     argv = upstream.recipe_argv("mobilenetv2-fmnist")
     assert argv[:4] == ["--arch", "mobilenetv2", "--dataset", "fmnist"]
     assert argv[argv.index("--poison-fraction") + 1] == "0.15"
+    assert argv[argv.index("--epochs") + 1] == str(reference.EPOCHS)
+    batch_size = exp000().dataset.batch_size
+    assert argv[argv.index("--batch-size") + 1] == str(batch_size)
     shrunk = upstream.lockstep_argv()
-    assert shrunk[shrunk.index("--epochs") + 1] == str(upstream.LOCKSTEP_EPOCHS)
+    assert shrunk[shrunk.index("--epochs") + 1] == str(reference.LOCKSTEP_EPOCHS)
+    assert shrunk[shrunk.index("--batch-size") + 1] == str(reference.LOCKSTEP_BATCH)
+
+
+def _reported(value: float, evaluate: Callable[..., float], *args: object) -> float:
+    """Run an evaluation, but return ``value`` as its result."""
+    evaluate(*args)
+    return value
 
 
 class _Pixels:

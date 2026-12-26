@@ -330,6 +330,32 @@ def test_cosine_restarts_returns_to_the_full_rate() -> None:
     assert cosine_restarts(1 / 6, cycles=3) == pytest.approx(0.5)
 
 
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        partial(cyclic, peak=-0.1),
+        partial(trapezoidal, flat=-0.1),
+        partial(one_cycle, warmup_fraction=-0.1),
+        partial(exponential, decay=-1.0),
+        partial(cosine_restarts, cycles=-1),
+    ],
+)
+def test_a_share_below_its_range_is_refused(schedule: Schedule[float]) -> None:
+    with pytest.raises(ValueError, match="must"):
+        schedule(0.5)
+
+
+def test_schedules_reach_their_edges_exactly() -> None:
+    assert cyclic(0.0, peak=0.5) == 1e-4
+    assert cyclic(0.5, peak=0.5) == 1.0
+    assert cyclic(1.0, peak=0.5, final=0.25) == 0.25
+    assert polynomial(1.0, power=0.0) == 1.0
+    assert exponential(0.0, decay=2.0) == 1.0
+    assert staircase(0.25) == 0.1
+    assert staircase(1.0, drops=0, gamma=0.5) == 1.0
+    assert cosine_restarts(1.0, final=0.2) == 0.2
+
+
 def test_cosine_restarts_ends_annealed_not_restarted() -> None:
     """The last point lands on a boundary, which reads as a restart.
 

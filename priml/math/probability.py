@@ -74,8 +74,11 @@ def weyl_rand(
       values: Weyl values, uniform on ``[0, 1)``.
 
     """
-    values = _weyl_unit(salt << 20, math.prod(size)).to(dtype).reshape(size)
-    return values.requires_grad_(requires_grad)
+    # Capped at ``dtype``'s largest value below 1, or the nearest units round up to 1.
+    unit = _weyl_unit(salt << 20, math.prod(size)).clamp_max(
+        1 - torch.finfo(dtype).eps / 2,
+    )
+    return unit.to(dtype).reshape(size).requires_grad_(requires_grad)
 
 
 def weyl_randint(
@@ -469,21 +472,25 @@ def quantile_truncated_normal(
 def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     """Quantile function of Student's t-distribution with integer degrees of freedom.
 
-    Solves for ``|t|`` on whichever side of it is the smaller probability: the
-    upper tail, or the mass between 0 and ``|t|``. Neither is formed by
-    subtraction, so neither loses digits. Newton steps in ``log |t|`` converge
-    monotonically from a start the root bounds. Computes in ``p``'s dtype.
+    Solves for ``|t|`` from its upper tail where that is below 0.1, else from the
+    mass between 0 and ``|t|``, by Newton steps in ``log |t|`` from a start that
+    bounds the root. Computes in ``p``'s dtype, or in float32 for half precision.
+    Measured against 60-digit mpmath for ``p`` from 1e-12 to 0.9999 and ``df`` from
+    1 to 10,000, float64 results are within 2e-14 relative. The rest of a batch can
+    change an entry's last digits, as every entry iterates until all have converged.
 
     Args:
-      p: Cumulative probability in (0, 1), in float32 or float64.
+      p: Cumulative probability in (0, 1).
       df: Degrees of freedom; at least one.
 
     Returns:
-      quantile: Value at which the CDF equals p; NaN outside [0, 1].
+      quantile: Value at which the CDF equals p, in ``p``'s dtype; NaN outside
+        [0, 1].
 
     Raises:
       ValueError: ``df`` is below one.
-      TypeError: ``p`` is neither float32 nor float64.
+      TypeError: ``p`` is not floating point.
+      RuntimeError: Newton did not converge.
 
     References:
       https://personal.math.ubc.ca/~cbm/aands/page_948.htm
@@ -509,14 +516,17 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     if df < 1:
         raise ValueError(f"df must be at least 1; got {df}.")
     p = convert_to_tensor(p)
+    if not p.is_floating_point():
+        raise TypeError(f"p must be floating point; got {p.dtype}.")
+    dtype = p.dtype
+    # Half precision overflows the intermediates: float16 cannot hold 65,536.
+    p = p.to(torch.promote_types(dtype, torch.float32))
     finfo = torch.finfo(p.dtype)
-    if finfo.bits < 32:
-        raise TypeError(f"p must be float32 or float64; got {p.dtype}.")
     p = torch.where((p >= 0) & (p <= 1), p, math.nan)
-    # Whichever is the smaller is exact (Sterbenz).
+    # The tail's fraction converges slowly for small t, the center's for large t.
     tail = torch.minimum(p, 1 - p)
-    target = torch.minimum(tail, (p - 0.5).abs())
-    on_tail = tail == target
+    on_tail = tail.lt(0.1)
+    target = torch.where(on_tail, tail, (p - 0.5).abs())
     n = float(df)
     half, half_n = torch.tensor([0.5, n / 2], dtype=torch.float64)
     log_gamma_ratio = -float(log_gamma_difference(half, half_n))
@@ -527,6 +537,7 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     a = torch.where(on_tail, half_df, halves)
     b = torch.where(on_tail, halves, half_df)
     last = torch.zeros_like(x)
+    # Far in float32's tail, rounding alone moves x by isclose's default 1e-5.
     rtol = cast(float, finfo.eps**0.5)
     for _ in range(finfo.bits):
         close = torch.isclose(x, last, rtol=rtol, equal_nan=True)
@@ -543,7 +554,9 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
         # Newton squares the error, so the step after a close one leaves only rounding.
         if bool(close.all()):
             break
-    return torch.copysign(x, p - 0.5)
+    else:
+        raise RuntimeError(f"Newton did not converge at df={df}.")
+    return torch.copysign(x, p - 0.5).to(dtype)
 
 
 def pdf_logit_distribution(x: Tensorable, base_pdf: TensorableFn) -> Tensor:
@@ -817,8 +830,8 @@ def random_gumbel(
       samples: Tensor of shape ``samples_size``; ``-inf`` wherever ``U`` is 0.
 
     """
-    # No clamp: a draw of 0 gives -inf, which loses every argmax and keeps a
-    # masked -inf logit at -inf, never NaN. Clamping U would move the bits of
+    # No clamp: a draw of 0 gives -inf, which loses to every finite score and keeps
+    # a masked -inf logit at -inf, never NaN. Clamping U would move the bits of
     # every sample a Gumbel-max caller has pinned.
     uniform = torch.rand(
         _unpack_size(*samples_size),
@@ -1187,8 +1200,12 @@ def _gumbel_scores(
         device=logits.device,
     )
     # Divided in float32 at least: a bfloat16 quotient would round the logits.
-    tempered = logits.to(torch.promote_types(logits.dtype, torch.float32)) / temperature
-    return tempered, tempered + noise
+    scaled = logits.to(torch.promote_types(logits.dtype, torch.float32))
+    tempered = scaled / temperature
+    # A zero draw, or a quotient that overflows, makes an unmasked score -inf too. The
+    # floor keeps it above the masked ones and changes no other order.
+    scores = (tempered + noise).clamp_min(torch.finfo(scaled.dtype).min)
+    return tempered, scores.masked_fill(scaled.isneginf(), -math.inf)
 
 
 # ROCm calls its GPUs ``cuda`` too; the kernel's libdevice and PTX are NVIDIA's.

@@ -1,8 +1,11 @@
 """Check that a corpus is frozen, indexed, counted, and reported with its costs."""
 
 from pathlib import Path
+from typing import cast
+from unittest import mock
 
 import sys
+import time
 
 from treekle import from_plain, json_loads
 
@@ -18,8 +21,10 @@ from priml.baselines.craftax.world_model.archive import (
 from priml.baselines.craftax.world_model.capture.control import CaptureHaltedError, halt
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
-from priml.baselines.craftax.world_model.index import FLOOR_AUX
+from priml.baselines.craftax.world_model.coverage import load_coverage
+from priml.baselines.craftax.world_model.index import FLOOR_AUX, load_index
 from priml.baselines.craftax.world_model.scripts import coverage_report
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
@@ -115,6 +120,7 @@ def test_bytes_per_decision_are_the_shard_files_over_their_decisions(
 
 def test_every_shard_is_timed_for_index_and_coverage(tmp_path: Path) -> None:
     _archive(tmp_path)
+    clock = time.monotonic()
     result = coverage_report.build_report(
         tmp_path,
         corpus="small",
@@ -122,10 +128,14 @@ def test_every_shard_is_timed_for_index_and_coverage(tmp_path: Path) -> None:
         cache_dir=tmp_path / "index",
         workers=1,
     )
+    elapsed = time.monotonic() - clock
     seconds = from_plain(result["seconds"], dict[str, object])
-    assert len(from_plain(seconds["index"], list[float])) == 3
-    assert len(from_plain(seconds["coverage"], list[float])) == 3
-    assert from_plain(seconds["report"], float) >= 0
+    index = cast(list[float], seconds["index"])
+    coverage = cast(list[float], seconds["coverage"])
+    assert (len(index), len(coverage)) == (3, 3)
+    parts = [*index, *coverage, cast(float, seconds["report"])]
+    assert min(parts) >= 0
+    assert sum(parts) <= elapsed
 
 
 def test_an_existing_corpus_is_read_not_refrozen(tmp_path: Path) -> None:
@@ -140,7 +150,7 @@ def test_an_existing_corpus_is_read_not_refrozen(tmp_path: Path) -> None:
     extra = shard_directory(tmp_path, split=TRAIN, arm=3, worker=2)
     extra.mkdir(parents=True)
     write_shard(extra, index=0, episodes=[_episode([0], split=TRAIN)], provenance={})
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=r"corpora/small\.json"):
         coverage_report.build_report(
             tmp_path,
             corpus="small",
@@ -235,28 +245,58 @@ def test_a_corpus_of_replay_shards_reports_as_its_frames(
     assert from_plain(rates["snap"], float) == snap / 14
 
 
+@pytest.mark.parametrize("flag", ["--corpus=base", "--output=report.json"])
+def test_main_needs_a_corpus_and_an_output(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["coverage_report.py", "root", flag])
+    with pytest.raises(SystemExit):
+        coverage_report.main()
+
+
+def test_every_build_takes_the_processes_asked_for(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _archive(tmp_path)
+    builds = [mock.Mock(wraps=load) for load in (load_index, load_coverage)]
+    monkeypatch.setattr(coverage_report, "load_index", builds[0])
+    monkeypatch.setattr(coverage_report, "load_coverage", builds[1])
+    coverage_report.build_report(
+        tmp_path,
+        corpus="small",
+        freeze=True,
+        cache_dir=tmp_path / "index",
+        workers=1,
+    )
+    for build in builds:
+        asked = [cast("dict[str, object]", call.kwargs) for call in build.mock_calls]
+        assert [given["workers"] for given in asked] == [1] * 3
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(coverage_report.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
+
+
 def test_main_writes_the_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _archive(tmp_path)
-    output = tmp_path / "reports" / "small.json"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "coverage_report.py",
-            str(tmp_path),
-            "--corpus=small",
-            "--freeze",
-            f"--output={output}",
-            "--workers=1",
-        ],
-    )
+    output = tmp_path / "new" / "reports" / "small.json"
+    argv = ["coverage_report.py", str(tmp_path), "--corpus=small"]
+    argv += [f"--output={output}", "--workers=1"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--freeze"])
     assert coverage_report.main() == 0
     written = json_loads(output.read_text(), dict[str, object])
     assert written["decisions"] == 14
+    assert written["corpus"] == str(tmp_path / "corpora" / "small.json")
     assert (tmp_path / "index").is_dir()
+    monkeypatch.setattr(sys, "argv", argv)
+    assert coverage_report.main() == 0, "a rerun replaces its report"
 
 
 if __name__ == "__main__":

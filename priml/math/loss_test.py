@@ -604,6 +604,252 @@ def test_tensor_smoothing_matches_scalar_with_subunit_weight(ignored: bool) -> N
     torch.testing.assert_close(actual, expected, equal_nan=True)
 
 
+def test_tensor_smoothing_zeroes_an_ignored_row_with_a_masked_class() -> None:
+    logits = torch.tensor([[-math.inf, 1.0, 2.0], [0.0, 1.0, 3.0]])
+    target = torch.tensor([-100, 1])
+    actual = cross_entropy_with_batched_smoothing(
+        logits,
+        target,
+        label_smoothing=torch.tensor([0.5, 0.0]),
+        reduction="none",
+    )
+    expected = nn.functional.cross_entropy(logits, target, reduction="none")
+    torch.testing.assert_close(actual, expected)
+
+
+def test_zero_tensor_smoothing_of_a_masked_class_is_the_plain_loss() -> None:
+    logits = torch.tensor([[-math.inf, 1.0, 2.0]], requires_grad=True)
+    target = torch.tensor([2])
+    actual = cross_entropy_with_batched_smoothing(
+        logits,
+        target,
+        label_smoothing=torch.zeros(1),
+    )
+    expected = nn.functional.cross_entropy(logits, target)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, logits),
+        torch.autograd.grad(expected, logits),
+    )
+
+
+@pytest.mark.parametrize("weight", [None, torch.tensor([0.5, 1.5, 2.0])])
+@pytest.mark.parametrize("logits", [[0.0, 0.0, 0.0], [0.0, 1.0, 3.0]])
+def test_smoothing_gradient_at_zero_is_the_smooth_loss_less_the_plain_one(
+    logits: list[float],
+    weight: torch.Tensor | None,
+) -> None:
+    row = torch.tensor([logits, logits], dtype=torch.float64)
+    weight = None if weight is None else weight.double()
+    smoothing = torch.tensor([0.0, 0.25], dtype=torch.float64, requires_grad=True)
+    cross_entropy_with_batched_smoothing(
+        row,
+        torch.tensor([0, 0]),
+        weight=weight,
+        reduction="sum",
+        label_smoothing=smoothing,
+    ).backward()
+    assert smoothing.grad is not None
+    plain, smooth = (
+        nn.functional.cross_entropy(
+            row,
+            torch.tensor([0, 0]),
+            weight=weight,
+            reduction="none",
+            label_smoothing=amount,
+        )
+        for amount in (0.0, 1.0)
+    )
+    torch.testing.assert_close(smoothing.grad, smooth - plain)
+
+
+@pytest.mark.parametrize("weight", [None, torch.tensor([0.0, 1.5, 2.0])])
+def test_a_masked_class_gives_the_plain_gradient_and_none_to_zero_smoothing(
+    weight: torch.Tensor | None,
+) -> None:
+    logits = torch.tensor([[-math.inf, 1.0, 2.0], [-math.inf, 1.0, 3.0]])
+    logits.requires_grad_()
+    target = torch.tensor([-100, 1])
+    smoothing = torch.tensor([0.5, 0.0], requires_grad=True)
+    actual = cross_entropy_with_batched_smoothing(
+        logits,
+        target,
+        weight=weight,
+        label_smoothing=smoothing,
+    )
+    expected = nn.functional.cross_entropy(logits, target, weight=weight)
+    torch.testing.assert_close(actual, expected)
+    by_logits, by_smoothing = torch.autograd.grad(actual, (logits, smoothing))
+    torch.testing.assert_close(by_logits, *torch.autograd.grad(expected, logits))
+    assert by_smoothing.tolist() == [0.0, 0.0]
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize(
+    "smoothing",
+    [[[0.0, 0.25]], [[0.1, 0.25]], [[0.0], [0.0]], [[0.1], [0.25], [0.0]]],
+    ids=["row", "row_without_zeros", "column_of_zeros", "column"],
+)
+@pytest.mark.parametrize(
+    "logits",
+    [
+        [[-math.inf, 1.0, 2.0], [0.0, 1.0, 3.0]],
+        [[-math.inf, 1.0], [0.0, 1.0]],
+        [[0.3, -1.2], [1.7, 0.4]],
+        [
+            [[-math.inf, 0.0], [1.0, 1.0], [2.0, 3.0]],
+            [[0.0, 2.0], [1.0, 3.0], [3.0, 1.0]],
+        ],
+    ],
+    ids=["more_classes_than_rows", "as_many_classes", "as_many_finite", "rank_three"],
+)
+def test_a_smoothing_with_an_axis_more_than_the_target_broadcasts(
+    logits: list[object],
+    smoothing: list[list[float]],
+    weighted: bool,
+) -> None:
+    """Each entry of the first axis is a smoothing of the target's own shape."""
+    x = torch.tensor(logits, requires_grad=True)
+    target = torch.ones_like(x[:, 0], dtype=torch.long)
+    weight = torch.tensor([0.5, 1.5, 2.0])[: x.shape[1]].requires_grad_()
+    amounts = torch.tensor(smoothing).view(-1, len(smoothing[0]), *([1] * (x.ndim - 2)))
+    amounts.requires_grad_()
+    actual, *rows = (
+        cross_entropy_with_batched_smoothing(
+            x,
+            target,
+            weight=weight if weighted else None,
+            reduction="none",
+            label_smoothing=amount,
+        )
+        for amount in (amounts, *(row.expand(target.shape) for row in amounts))
+    )
+    expected = torch.stack(rows)
+    assert actual.shape == (len(smoothing), *target.shape)
+    torch.testing.assert_close(actual, expected)
+    leaves = (x, amounts, weight) if weighted else (x, amounts)
+    for by_actual, by_expected in zip(
+        torch.autograd.grad(actual.sum(), leaves),
+        torch.autograd.grad(expected.sum(), leaves),
+        strict=True,
+    ):
+        torch.testing.assert_close(by_actual, by_expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("weight", [None, torch.tensor([0.5])])
+def test_an_ignored_target_is_no_error_with_a_single_class(
+    weight: torch.Tensor | None,
+) -> None:
+    loss = cross_entropy_with_batched_smoothing(
+        torch.tensor([[2.0], [-1.0], [3.0]]),
+        torch.tensor([0, -100, 0]),
+        weight=weight,
+        reduction="none",
+        label_smoothing=torch.tensor([0.0, 0.5, 0.25]),
+    )
+    assert loss.tolist() == [0.0, 0.0, 0.0]
+
+
+def test_a_masked_class_reaches_the_weights_only_by_the_plain_loss() -> None:
+    weight = torch.tensor([0.5, 1.5, 2.0], requires_grad=True)
+    loss = cross_entropy_with_batched_smoothing(
+        torch.tensor([[-math.inf, 1.0, 2.0], [-math.inf, 1.0, 2.0]]),
+        torch.tensor([2, -100]),
+        weight=weight,
+        reduction="sum",
+        label_smoothing=torch.tensor(0.0),
+    )
+    (gradient,) = torch.autograd.grad(loss, weight)
+    plain = math.log(1 + math.exp(-1))
+    torch.testing.assert_close(gradient, torch.tensor([0.0, 0.0, plain]))
+
+
+@pytest.mark.parametrize("weight", [None, torch.tensor([0.5, 1.5, 0.0])])
+def test_one_zero_smoothing_takes_its_gradient_from_the_finite_rows(
+    weight: torch.Tensor | None,
+) -> None:
+    logits = torch.tensor([[-math.inf, 1.0, 2.0], [0.0, 1.0, 3.0]])
+    target = torch.tensor([1, 0])
+    smoothing = torch.tensor(0.0, requires_grad=True)
+    loss = cross_entropy_with_batched_smoothing(
+        logits,
+        target,
+        weight=weight,
+        reduction="sum",
+        label_smoothing=smoothing,
+    )
+    (gradient,) = torch.autograd.grad(loss, smoothing)
+    plain, smooth = (
+        nn.functional.cross_entropy(
+            logits[1:],
+            target[1:],
+            weight=weight,
+            reduction="sum",
+            label_smoothing=amount,
+        )
+        for amount in (0.0, 1.0)
+    )
+    torch.testing.assert_close(gradient, smooth - plain)
+
+
+@pytest.mark.parametrize(("logit", "slope"), [(-12_000.0, 8_000.0), (-40_000.0, 0.0)])
+def test_zero_smoothing_has_no_gradient_once_the_smooth_sum_overflows(
+    logit: float,
+    slope: float,
+) -> None:
+    smoothing = torch.tensor(0.0, dtype=torch.float16, requires_grad=True)
+    loss = cross_entropy_with_batched_smoothing(
+        torch.tensor([[0.0, logit, logit]], dtype=torch.float16),
+        torch.tensor([0]),
+        weight=torch.ones(3, dtype=torch.float16),
+        label_smoothing=smoothing,
+    )
+    (gradient,) = torch.autograd.grad(loss, smoothing)
+    assert loss.item() == 0.0
+    assert gradient.item() == slope
+
+
+@pytest.mark.parametrize("weight", [None, torch.tensor([0.5, 1.5, 2.0])])
+@pytest.mark.parametrize(
+    ("dtype", "wider"),
+    [(torch.float32, torch.float32), (torch.bfloat16, torch.float32)],
+)
+def test_one_smoothing_keeps_the_bits_of_the_formula(
+    weight: torch.Tensor | None,
+    dtype: torch.dtype,
+    wider: torch.dtype,
+) -> None:
+    """The gradient of a smoothing spread over the rows would sum in another order."""
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn(7, 3, generator=generator).to(dtype).requires_grad_()
+    target = torch.tensor([0, 1, 2, 0, 1, 2, 0])
+    smoothing = torch.tensor(0.1, dtype=wider, requires_grad=True)
+    class_weight = torch.ones(3, dtype=dtype) if weight is None else weight.to(dtype)
+    log_probs = logits.log_softmax(dim=1)
+    nll = -class_weight[target] * log_probs.gather(1, target.unsqueeze(1)).squeeze(1)
+    smooth = (
+        -log_probs.mean(dim=1)
+        if weight is None
+        else -(log_probs * class_weight).sum(dim=1) / 3
+    )
+    expected = (1.0 - smoothing) * nll + smoothing * smooth
+    actual = cross_entropy_with_batched_smoothing(
+        logits,
+        target,
+        weight=None if weight is None else class_weight,
+        reduction="none",
+        label_smoothing=smoothing,
+    )
+    assert actual.dtype == dtype
+    assert torch.equal(actual, expected)
+    for by_actual, by_expected in zip(
+        torch.autograd.grad(actual.sum(), (logits, smoothing)),
+        torch.autograd.grad(expected.sum(), (logits, smoothing)),
+        strict=True,
+    ):
+        assert torch.equal(by_actual, by_expected)
+
+
 @pytest.mark.parametrize("target", [torch.tensor([0, 3]), torch.tensor([-1, 0])])
 def test_tensor_smoothing_rejects_invalid_targets(target: torch.Tensor) -> None:
     with pytest.raises((IndexError, RuntimeError), match=r"(bounds|range)"):

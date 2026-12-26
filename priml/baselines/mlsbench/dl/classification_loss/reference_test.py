@@ -9,16 +9,26 @@ tolerance.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+from configgle import PartialConfig
 
 import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.classification_loss import reference
+from priml.baselines.mlsbench.dl.classification_loss.experiments import exp000
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.train_step import LossContext, cross_entropy
 from priml.testing.golden import mismatches, read_tensors
 
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+    from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
+    from priml.loss.custom_types import LossOutput
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -144,6 +154,32 @@ def test_setting_logits_span_the_class_count_and_reach_the_last_class() -> None:
     assert logits.shape == (3, 10)
     assert label.tolist() == [0, 9, 5]
     assert len(set(logits[0].tolist())) == 10
+    assert (logits.min(), logits.max()) == (-3.5, 3.5)
+
+
+def test_every_loss_is_told_its_class_count_and_the_runs_horizon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    told: list[LossContext] = []
+
+    def recording(logits: Tensor, *, label: Tensor, context: LossContext) -> LossOutput:
+        told.append(context)
+        return cross_entropy(logits, label=label, context=context)
+
+    def experiment() -> VisionTrainLoop:
+        cfg = exp000()
+        cfg.step.loss = PartialConfig(recording)
+        return cfg
+
+    monkeypatch.setattr(reference, "LOSSES", {"x": experiment})
+    settings = {"mobilenetv2-fmnist": {"x": experiment}}
+    monkeypatch.setattr(reference, "SETTING_LOSSES", settings)
+    reference.loss_record()
+    reference.setting_loss_record()
+    assert told == [
+        LossContext(num_classes=4, epoch=0, total_epochs=1),
+        LossContext(num_classes=10, epoch=0, total_epochs=200),
+    ]
 
 
 def test_the_comparison_sees_a_change_of_one_ulp() -> None:

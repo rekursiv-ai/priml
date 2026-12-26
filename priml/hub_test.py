@@ -28,6 +28,7 @@ from priml.hub import (
     hf_auxiliary_files,
     hf_checkpoint_dir,
     hf_checkpoint_file,
+    hf_config_dtype,
     load_hf_checkpoint,
     load_local_state_dict,
     load_transformers_model,
@@ -329,6 +330,41 @@ def test_resolve_hf_dtype_maps_names_and_defaults_to_float32(
     assert resolve_hf_dtype(name) == expected
 
 
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        ({}, torch.bfloat16),
+        ({"torch_dtype": "float16"}, torch.float16),
+        ({"torch_dtype": "float32"}, torch.float32),
+        ({"torch_dtype": None}, torch.float32),
+        ({"dtype": "float32"}, torch.float32),
+        ({"dtype": None}, torch.bfloat16),
+        ({"dtype": None, "torch_dtype": "float16"}, torch.float16),
+        ({"dtype": "float32", "torch_dtype": "float16"}, torch.float32),
+        ({"dtype": "float16", "torch_dtype": "float32"}, torch.float16),
+        ({"dtype": "bfloat16", "torch_dtype": "float16"}, torch.bfloat16),
+    ],
+)
+def test_hf_config_dtype_reads_dtype_before_torch_dtype(
+    declared: dict[str, object],
+    expected: torch.dtype,
+) -> None:
+    assert hf_config_dtype(declared) == expected
+
+
+@pytest.mark.parametrize("unfamiliar", ["auto", "torch.float16", {"": "float16"}])
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [({}, torch.bfloat16), ({"torch_dtype": "float16"}, torch.float16)],
+)
+def test_hf_config_dtype_passes_over_an_unfamiliar_dtype(
+    unfamiliar: object,
+    declared: dict[str, object],
+    expected: torch.dtype,
+) -> None:
+    assert hf_config_dtype({"dtype": unfamiliar, **declared}) == expected
+
+
 def test_load_local_state_dict_merges_pytorch_shards(tmp_path: Path) -> None:
     torch.save({"a": torch.ones(3)}, tmp_path / "pytorch_model-00001-of-00002.bin")
     torch.save({"b": torch.zeros(2)}, tmp_path / "pytorch_model-00002-of-00002.bin")
@@ -492,9 +528,11 @@ def test_hf_checkpoint_file_fetches_a_repo_and_maps_a_missing_entry_to_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "vocab.json").write_text("{}")
-    monkeypatch.setattr(hub, "hf_hub_download", _FakeHubDownload(tmp_path))
+    download = _FakeHubDownload(tmp_path)
+    monkeypatch.setattr(hub, "hf_hub_download", download)
     assert hf_checkpoint_file("org/tiny", "vocab.json") == tmp_path / "vocab.json"
     assert hf_checkpoint_file("org/tiny", "merges.txt") is None
+    assert download.repo_ids == ["org/tiny", "org/tiny"]
 
 
 def test_hf_checkpoint_file_raises_any_other_hub_failure(
@@ -765,8 +803,56 @@ def test_save_hf_checkpoint_failure_never_publishes_partial_directory(
     with pytest.raises(RuntimeError, match="write failed"):
         save_hf_checkpoint(out, {}, {"w": torch.ones(1)})
 
-    assert not out.exists()
-    assert not list(tmp_path.glob(".out.staging-*"))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_hf_checkpoint_reports_the_write_error_when_cleanup_fails_too(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hub, "save_file", _remove_staging_and_fail)
+    with pytest.raises(RuntimeError, match="write failed"):
+        save_hf_checkpoint(tmp_path / "out", {}, {"w": torch.ones(1)})
+
+
+def _remove_staging_and_fail(state: object, filename: str) -> None:
+    del state
+    staging = Path(filename).parent
+    (staging / "config.json").unlink()
+    staging.rmdir()
+    raise RuntimeError("write failed")
+
+
+def test_save_hf_checkpoint_writes_beside_the_export_it_renames_onto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rename is atomic only within one filesystem, which a sibling shares."""
+    write = Mock(wraps=save_file)
+    monkeypatch.setattr(hub, "save_file", write)
+    out = tmp_path / "exports" / "out"
+    for value in (1.0, 2.0):
+        save_hf_checkpoint(out, {}, {"w": torch.tensor([value])})
+
+    staged, replacement = (
+        Path(cast(str, call.args[1])) for call in write.call_args_list
+    )
+    assert staged.parent.parent == replacement.parent == out.parent
+
+
+def test_save_hf_checkpoint_updates_an_export_an_earlier_release_wrote(
+    tmp_path: Path,
+) -> None:
+    """An update compares ``config.json`` byte for byte, so its layout is fixed."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "config.json").write_text('{\n  "model_type": "toy"\n}\n')
+    save_file({"w": torch.ones(1)}, str(out / "model.safetensors"))
+
+    save_hf_checkpoint(out, {"model_type": "toy"}, {"w": torch.zeros(1)})
+
+    _, state = load_hf_checkpoint(out)
+    assert torch.equal(state["w"], torch.zeros(1))
 
 
 def test_save_hf_checkpoint_atomically_replaces_owned_weights(tmp_path: Path) -> None:
@@ -814,7 +900,7 @@ def test_failed_owned_overwrite_preserves_old_export(
         save_hf_checkpoint(out, {"model_type": "toy"}, {"w": torch.zeros(1)})
 
     assert (out / "model.safetensors").read_bytes() == before
-    assert not list(tmp_path.glob(".out.weights-*"))
+    assert list(tmp_path.iterdir()) == [out]
 
 
 def test_load_local_state_dict_merges_safetensors_shards(
@@ -1055,8 +1141,10 @@ class _FakeHubDownload:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.repo_ids: list[str] = []
 
     def __call__(self, repo_id: str, filename: str) -> str:
+        self.repo_ids.append(repo_id)
         path = self.root / filename
         if not path.exists():
             url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"

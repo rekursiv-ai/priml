@@ -18,7 +18,14 @@ import torch
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention import flash, kernel
-from priml.model.attention.kernel import Sdpa, SdpaNaive, SdpaPaged, SdpaTorch
+from priml.model.attention.kernel import (
+    Sdpa,
+    SdpaNaive,
+    SdpaPaged,
+    SdpaTorch,
+    divide_by_root,
+    multiply_by_inverse_root,
+)
 from priml.model.attention.paged_decode import PagedDecode
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
 from priml.testing.devices import assert_forward_placed
@@ -325,23 +332,40 @@ def test_kernel_bfb(
 
 
 @pytest.mark.parametrize("window", [-1, 0, 2])
+@pytest.mark.parametrize("scale", [None, 0.3])
 def test_sdpa_segments_attends_within_each_segment_with_grouped_heads(
+    *,
     window: int,
+    scale: float | None,
 ) -> None:
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
     q = torch.randn(2, 8, 6, 4)
     k, v = torch.randn(2, 8, 3, 4), torch.randn(2, 8, 3, 4)
-    out = Sdpa.Config().make()(q, k, v, cu_seqlens=cu_seqlens, window=window)
-    torch.testing.assert_close(out, _segment_reference(q, k, v, window=window))
+    out = Sdpa.Config().make()(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        window=window,
+        scale=scale,
+    )
+    expected = _segment_reference(q, k, v, window=window, scale=scale)
+    torch.testing.assert_close(out, expected)
 
 
 def test_sdpa_segments_flattens_any_leading_axes_into_rows() -> None:
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
     q, k, v = (torch.randn(2, 8, 3, 4) for _ in range(3))
     kernel = Sdpa.Config().make()
-    rows = kernel(q, k, v, cu_seqlens=cu_seqlens)
-    nested = kernel(*(t.unflatten(0, (1, 2)) for t in (q, k, v)), cu_seqlens=cu_seqlens)
+    rows = kernel(q, k, v, cu_seqlens=cu_seqlens, record_max_logit=True)
+    max_logit = kernel.max_logit
+    nested = kernel(
+        *(t.unflatten(0, (1, 2)) for t in (q, k, v)),
+        cu_seqlens=cu_seqlens,
+        record_max_logit=True,
+    )
     torch.testing.assert_close(nested, rows.unflatten(0, (1, 2)))
+    torch.testing.assert_close(kernel.max_logit, max_logit)
 
 
 def test_sdpa_segments_records_the_exact_max_logit_of_admitted_pairs() -> None:
@@ -368,7 +392,16 @@ def test_sdpa_segments_records_the_exact_max_logit_of_admitted_pairs() -> None:
     torch.testing.assert_close(kernel.max_logit, expected)
 
 
-@pytest.mark.parametrize("window", [-1, 3])
+def test_sdpa_segments_scales_the_max_logit_it_records() -> None:
+    cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
+    q, k = torch.randn(2, 8, 6, 4), torch.randn(2, 8, 3, 4)
+    kernel = Sdpa.Config().make()
+    kernel(q, k, k, cu_seqlens=cu_seqlens, record_max_logit=True, scale=2.0)
+    expected = _segment_max_logit(q, k) * (2.0 / 4**-0.5)
+    torch.testing.assert_close(kernel.max_logit, expected)
+
+
+@pytest.mark.parametrize("window", [-1, 0, 3])
 @pytest.mark.parametrize("query_lengths", [(1, 1), (2, 4)])
 def test_sdpa_segments_attends_each_sequence_over_its_pages(
     query_lengths: tuple[int, int],
@@ -389,14 +422,42 @@ def test_sdpa_segments_attends_each_sequence_over_its_pages(
         seqused_k=torch.tensor(SEQUSED_K, dtype=torch.int32),
         page_table=torch.tensor(PAGE_TABLE, dtype=torch.int32),
         window=window,
+        scale=0.3,
     )
     bounds = itertools.pairwise([0, *itertools.accumulate(query_lengths)])
     for pages, used, (start, end) in zip(PAGE_TABLE, SEQUSED_K, bounds, strict=True):
         k, v = (pool[list(pages)].flatten(0, 1)[:used] for pool in (k_pool, v_pool))
         torch.testing.assert_close(
             out[start:end],
-            Sdpa()(q[start:end], k, v, is_causal=True, window=window),
+            Sdpa()(q[start:end], k, v, is_causal=True, window=window, scale=0.3),
         )
+
+
+def test_sdpa_over_pages_places_its_indices_and_reads_no_device_values() -> None:
+    assert_forward_placed(
+        Sdpa.Config().make(),
+        (
+            torch.randn(6, 4, 8),
+            torch.randn(PAGES, PAGE_SIZE, 2, 8),
+            torch.tensor([0, 2, 6], dtype=torch.int32),
+            torch.tensor(SEQUSED_K, dtype=torch.int32),
+            torch.tensor(PAGE_TABLE, dtype=torch.int32),
+        ),
+        _attend_pages,
+    )
+
+
+def _attend_pages(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+    """Attend ``(q, pool, cu_seqlens, seqused_k, page_table)``, the pool as keys and values."""
+    q, pool, cu_seqlens, seqused_k, page_table = inputs
+    return cast(Sdpa, module)(
+        q,
+        pool,
+        pool,
+        cu_seqlens=cu_seqlens,
+        seqused_k=seqused_k,
+        page_table=page_table,
+    )
 
 
 @pytest.mark.parametrize(
@@ -620,13 +681,36 @@ def test_sdpa_records_no_max_logit_over_rows() -> None:
         Sdpa()(q, q, q, is_causal=True, record_max_logit=True)
 
 
+def test_sdpa_naive_scales_its_logits_as_configured_unless_the_call_does() -> None:
+    q, k, v = (weyl_randn(2, 5, 3, 7, salt=salt) for salt in range(3))
+    heads = [t.movedim(-3, -2) for t in (q, k, v)]
+    logits = heads[0] @ heads[1].mT
+    for scale_logits, scaled in (
+        (multiply_by_inverse_root, logits * 7**-0.5),
+        (divide_by_root, logits / 7**0.5),
+    ):
+        module = SdpaNaive.Config(scale_logits=scale_logits).make()
+        expected = (scaled.softmax(-1) @ heads[2]).movedim(-3, -2)
+        assert torch.equal(module(q, k, v), expected)
+        expected = ((logits * 0.25).softmax(-1) @ heads[2]).movedim(-3, -2)
+        assert torch.equal(module(q, k, v, scale=0.25), expected)
+    assert not torch.equal(divide_by_root(logits, 7), logits * 7**-0.5)
+
+
 def test_sdpa_naive_full_dropout_zeroes_the_output() -> None:
     q, k, v = (torch.randn(2, 3, 4, 5) for _ in range(3))
     out = SdpaNaive.Config().make()(q, k, v, dropout_p=1.0)
     assert torch.equal(out, torch.zeros_like(out))
 
 
-def _segment_reference(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tensor:
+def _segment_reference(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    window: int,
+    scale: float | None,
+) -> Tensor:
     """Attend inside each segment of ``CU_SEQLENS`` alone, through ``Sdpa``."""
     flat = [t.flatten(0, 1) for t in (q, k, v)]
     groups = q.shape[-2] // k.shape[-2]
@@ -636,7 +720,14 @@ def _segment_reference(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tenso
         if end > start:
             sq, sk, sv = (t[start:end] for t in flat)
             sk, sv = (t.repeat_interleave(groups, dim=-2) for t in (sk, sv))
-            out[start:end] = fused(sq, sk, sv, is_causal=True, window=window)
+            out[start:end] = fused(
+                sq,
+                sk,
+                sv,
+                is_causal=True,
+                window=window,
+                scale=scale,
+            )
     return out.view_as(q)
 
 

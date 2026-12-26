@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -19,6 +19,8 @@ from priml.baselines.tmax.scripts.testing import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from priml.baselines.tmax.scripts import custom_types
+
 
 def test_unused_fails_the_test_that_reaches_it() -> None:
     with pytest.raises(AssertionError, match="does not reach this upstream call"):
@@ -31,7 +33,7 @@ def test_fake_ray_records_its_init_and_shutdown() -> None:
     assert ray.is_initialized()
     assert ray.init_calls == [{"env_vars": {"A": "1"}}]
     ray.shutdown()
-    assert not ray.is_initialized()
+    assert ray.is_initialized() is False
     assert ray.events == ["shutdown"]
 
 
@@ -95,9 +97,20 @@ def test_upstream_api_binds_one_module_to_every_upstream_slot() -> None:
 
 def test_upstream_api_takes_the_named_overrides() -> None:
     ray, rl_utils = FakeRay(), _RlUtils()
-    api = upstream_api(object(), ray=ray, rl_utils=rl_utils)
+    actors = cast("custom_types.ActorManagerModule", object())
+    base = cast("custom_types.WeightTransferBase", object())
+    nccl = cast("custom_types.WeightTransferNccl", object())
+    api = upstream_api(
+        object(),
+        ray=ray,
+        rl_utils=rl_utils,
+        actor_manager=actors,
+        weight_transfer=(base, nccl),
+    )
     assert api.ray is ray
     assert api.rl_utils is rl_utils
+    assert api.actor_manager is actors
+    assert api.weight_transfer == (base, nccl)
 
 
 def test_session_holds_the_engines_and_an_empty_runtime() -> None:
@@ -111,6 +124,9 @@ def test_session_holds_the_engines_and_an_empty_runtime() -> None:
     assert (built.started_ray, built.pools) == (False, {})
     loader = FakeLoader()
     assert session(api, loader=loader).iter_dataloader is loader
+    assert built.actor_manager is not None
+    actor_manager = cast("custom_types.ActorManagerHandle", object())
+    assert session(api, actor_manager=actor_manager).actor_manager is actor_manager
 
 
 def _tagged(ref: object) -> object:

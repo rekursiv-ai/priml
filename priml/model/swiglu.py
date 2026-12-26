@@ -426,12 +426,11 @@ class SwiGLU(nn.Module):
         w = self.up_proj.weight.to(x.dtype)
         bias = self.up_proj.bias
         b = bias.to(x.dtype) if bias is not None else None
-        gate = x @ w[:c].T
-        up = x @ w[c:].T
-        if b is not None:
-            gate = gate + b[:c]
-            up = up + b[c:]
-        return gate, up
+        # The bias goes into the product: added after it, it would round twice.
+        return (
+            functional.linear(x, w[:c], None if b is None else b[:c]),
+            functional.linear(x, w[c:], None if b is None else b[c:]),
+        )
 
 
 def _activate(ffn: SwiGLU, gate: Tensor | None, x: Tensor) -> Tensor:

@@ -7,8 +7,9 @@ it -- state construction, phase order, sort devices, postsolve validation, the
 How Numba specializes the compiled kernels is ``presolve_parity.py``'s, by hand.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
+from functools import partial
 from typing import Final, cast
 
 from numpy.typing import NDArray
@@ -27,6 +28,7 @@ from priml.baselines.convextok.presolver.presolve import (
     _trivial,
     new_state,
     presolve,
+    presolve_steps,
 )
 from priml.baselines.convextok.program import LinearProgram
 from priml.baselines.convextok.testing import (
@@ -98,10 +100,40 @@ def test_snapshot_names_the_reduced_program() -> None:
     reduced = presolved.program
     assert (fields["m"], fields["n"]) == (reduced.num_rows, reduced.num_columns)
     # Compaction leaves the arrays their full size; the live entries lead.
-    a_x = cast(np.ndarray, fields["A_x"])[: len(reduced.values)]
-    c = cast(np.ndarray, fields["c"])[: reduced.num_columns]
-    assert np.array_equal(a_x, reduced.values.numpy())
-    assert np.array_equal(c, reduced.objective.numpy())
+    for field, tensor in (
+        (fields["A_x"], reduced.values),
+        (fields["A_i"], reduced.col_indices),
+        (fields["lhs"], reduced.row_lower),
+        (fields["rhs"], reduced.row_upper),
+        (fields["c"], reduced.objective),
+        (fields["lb"], reduced.lower),
+        (fields["ub"], reduced.upper),
+    ):
+        live = cast(np.ndarray, field)[: len(tensor)]
+        assert np.array_equal(live, tensor.numpy())
+    rows, columns = reduced.num_rows, reduced.num_columns
+    assert len(reduced.row_lower) == len(reduced.row_upper) == rows
+    assert len(reduced.lower) == len(reduced.upper) == columns
+
+
+def test_a_program_presolve_solves_keeps_its_objective_as_the_offset() -> None:
+    program = LinearProgram(
+        crow_indices=torch.tensor([0, 1, 2]),
+        col_indices=torch.tensor([0, 1]),
+        values=torch.tensor([2.0, 4.0], dtype=torch.float64),
+        num_columns=2,
+        row_lower=torch.tensor([4.0, 12.0], dtype=torch.float64),
+        row_upper=torch.tensor([4.0, 12.0], dtype=torch.float64),
+        objective=torch.tensor([5.0, 7.0], dtype=torch.float64),
+        lower=torch.zeros(2, dtype=torch.float64),
+        upper=torch.full((2,), 9.0, dtype=torch.float64),
+        objective_offset=0.5,
+    )
+    presolved = presolve(program, _CPU)
+    assert presolved.program.num_columns == 0
+    assert presolved.program.objective_offset == 0.5 + 5 * 2 + 7 * 3
+    solution = presolved.postsolve(torch.zeros(0, dtype=torch.float64))
+    assert solution.tolist() == [2.0, 3.0]
 
 
 def test_postsolve_rejects_a_point_of_the_wrong_size() -> None:
@@ -196,6 +228,72 @@ def test_new_state_converts_all_kernel_arrays_to_fixed_dtypes(
 def test_position_overflow_check_includes_exact_largest_valid_size() -> None:
     assert not _positions_overflow(1, 536_870_911, 1)
     assert _positions_overflow(1, 536_870_911, 2)
+
+
+@pytest.mark.parametrize(
+    ("left", "phases"),
+    [
+        ([950, 949, 949, 949], ["fast", "medium", "fast", "medium"]),
+        ([1000, 950], ["fast", "medium"]),
+        (
+            [900, 800, 800, 800, 800, 800],
+            ["fast", "fast", "fast", "medium", "fast", "medium"],
+        ),
+    ],
+    ids=["5%-ends-fast", "5%-ends-the-cycle", "over-5%-repeats-fast"],
+)
+def test_phases_alternate_until_a_medium_cycle_removes_at_most_5_percent(
+    monkeypatch: pytest.MonkeyPatch,
+    left: list[int],
+    phases: list[str],
+) -> None:
+    def nonzeros(state: core.Core) -> int:
+        del state
+        return counts[-1]
+
+    def no_hashes(state: core.Core, columns: bool) -> tuple[()]:
+        del state, columns
+        return ()
+
+    state = new_state(small_program(), _CPU)
+    counts, played = [1000], list[str]()
+    end_phase = partial(_end_phase, played=played, counts=counts, left=iter(left))
+    _stub_trivial_core(monkeypatch, events=[])
+    monkeypatch.setattr(core, "remove_ston_cols", partial(end_phase, name="fast"))
+    monkeypatch.setattr(core, "check_activities", partial(end_phase, name="medium"))
+    monkeypatch.setattr(core, "nnz", nonzeros)
+    monkeypatch.setattr(core, "parallel_hashes", no_hashes)
+    for module, name in (
+        (core, "dton_pending"),
+        (core, "propagate_primal"),
+        (core, "remove_parallel_rows"),
+        (core, "remove_parallel_cols"),
+        (core, "problem_clean"),
+        (bulk, "sort_rows"),
+    ):
+        monkeypatch.setattr(module, name, _nothing)
+    for _ in presolve_steps(state, _CPU):
+        pass
+    assert played == phases
+
+
+def _end_phase(
+    state: core.Core,
+    *,
+    name: str,
+    played: list[str],
+    counts: list[int],
+    left: Iterator[int],
+) -> None:
+    """Stand in for a phase's first kernel: note it, and what the phase leaves."""
+    del state
+    played.append(name)
+    counts.append(next(left))
+
+
+def _nothing(*arguments: object) -> None:
+    """Stand in for a kernel that reduces nothing."""
+    del arguments
 
 
 def test_trivial_phase_finishes_after_singleton_rows_stop(

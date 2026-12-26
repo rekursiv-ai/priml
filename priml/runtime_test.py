@@ -201,7 +201,9 @@ def test_multiprocess_process_group_timeout_defaults_to_pytorch(
     assert record["init_kwargs"]["timeout"] == torch.distributed.default_pg_timeout
 
 
+@pytest.mark.parametrize("timeout", [0.5, 12.5])
 def test_multiprocess_passes_explicit_process_group_timeout(
+    timeout: float,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pass an explicit timeout to the process group as a timedelta."""
@@ -210,13 +212,13 @@ def test_multiprocess_passes_explicit_process_group_timeout(
     process = MultiProcess.Config(
         device="cpu",
         mesh_topology={"dp": 1, "pp": 1, "tp": 1},
-        process_group_timeout_sec=12.5,
+        process_group_timeout_sec=timeout,
     ).make()
-    assert process.process_group_timeout_sec == 12.5
+    assert process.process_group_timeout_sec == timeout
     process.initialize()
 
     assert "init_kwargs" in record
-    assert record["init_kwargs"]["timeout"] == timedelta(seconds=12.5)
+    assert record["init_kwargs"]["timeout"] == timedelta(seconds=timeout)
 
 
 @pytest.mark.parametrize(
@@ -1262,6 +1264,39 @@ def test_runtime_restores_cublas_environment(
         runtime.destroy_global_device_mesh()
     restored = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
     assert restored == prior
+
+
+@pytest.mark.usefixtures("torch_globals_restored")
+def test_destroy_undoes_what_changed_while_the_runtime_ran(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    process = SingleProcess.Config(device="cpu", deterministic=True).make()
+    process.initialize()
+    torch.use_deterministic_algorithms(False)
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+    process.destroy()
+
+    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
+    assert torch.are_deterministic_algorithms_enabled()
+    assert torch.is_deterministic_algorithms_warn_only_enabled()
+
+
+@pytest.mark.usefixtures("torch_globals_restored")
+def test_a_second_destroy_leaves_later_settings_alone() -> None:
+    process = SingleProcess.Config(
+        device="cpu",
+        float32_matmul_precision="medium",
+    ).make()
+    process.initialize()
+    process.destroy()
+    torch.set_float32_matmul_precision("high")
+
+    process.destroy()
+
+    assert torch.get_float32_matmul_precision() == "high"
 
 
 @pytest.mark.usefixtures("torch_globals_restored")

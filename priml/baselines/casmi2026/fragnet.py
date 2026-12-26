@@ -453,7 +453,7 @@ def prepare_peaks(spectra: Sequence[SpectrumRequest]) -> Peaks | None:
         hi=np.array([row[2]["prec"] - 2.0 for row in rows]),
         top=top,
         wtot=np.array([row[1].sum() for row in rows]),
-        mode=np.array([int(row[2]["mode"]) for row in rows], np.int64),
+        mode=np.array([_polarity(row[2]["mode"]) for row in rows], np.int64),
         ce=np.array([_energy(row[2]) for row in rows]),
     )
 
@@ -1004,6 +1004,15 @@ def _read_chains(raw: bytes) -> tuple[tuple[tuple[str, ...], ...], ...]:
             )
         chains.append(tuple(levels))
     return tuple(chains)
+
+
+def _polarity(mode: int | str) -> int:
+    """Read a polarity given as a sign or as its word."""
+    if mode == "positive":
+        return 1
+    if mode == "negative":
+        return -1
+    return int(mode)
 
 
 def _energy(spectrum: SpectrumRequest) -> float:

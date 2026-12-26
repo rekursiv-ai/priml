@@ -55,13 +55,17 @@ def test_the_sum_of_squares_uses_the_halving_tree() -> None:
     assert float(sum_squares(values)) == 16_777_218.0
 
 
-@pytest.mark.parametrize("count", [1, 300, 256 * 256 * 2 + 5])
+@pytest.mark.parametrize("count", [1, 300, 256 * 3, 256 * 256 + 1, 256 * 256 * 2 + 5])
 def test_the_sum_of_squares_covers_every_element_across_stripes(count: int) -> None:
-    assert float(sum_squares(torch.ones(count, dtype=torch.bfloat16))) == count
+    values = 1 + torch.arange(count) % 5
+    assert float(sum_squares(values.bfloat16())) == int((values**2).sum())
 
 
 @pytest.mark.gpu_triton
-@pytest.mark.parametrize("count", [1, 300, 256 * 256 * 2 + 5, 14_304_672])
+@pytest.mark.parametrize(
+    "count",
+    [1, 257, 300, 256 * 256 + 1, 256 * 256 * 2 + 5, 14_304_672],
+)
 def test_the_cuda_kernels_sum_the_squares_in_the_torch_trees_order(count: int) -> None:
     if not torch.cuda.is_available():
         pytest.skip("the Triton kernels need a CUDA device")
@@ -79,7 +83,7 @@ def test_the_sum_of_squares_is_one_op_on_every_device() -> None:
     with log:
         host = sum_squares(torch.ones(3))
     with fake_accelerator("sum_squares") as cuda, log:
-        total = sum_squares(torch.ones(3, device=cuda))
+        total = sum_squares(torch.ones(3, dtype=torch.bfloat16, device=cuda))
     assert float(host) == 3.0
     assert (total.shape, total.dtype, total.device.type) == ((), torch.float32, "cuda")
     assert [name for name in log.names if name.startswith("priml_")] == [

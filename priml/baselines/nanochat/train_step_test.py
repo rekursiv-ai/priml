@@ -24,7 +24,11 @@ from priml.baselines.nanochat.model import (
     OutputNormFeedForward,
     ScaledSoftCap,
 )
-from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp, FFNScaledNorMuon
+from priml.baselines.nanochat.optimizers import (
+    BiasCorrectedRMSProp,
+    FFNScaledNorMuon,
+    ScheduledOptimizerUpdate,
+)
 from priml.baselines.nanochat.train_step import NanoChatTrainStep, nanochat_optimizer
 from priml.math.schedules import trapezoidal
 from priml.model.attention.value_gated_attention import (
@@ -46,6 +50,8 @@ from priml.train.parallelism import NoParallel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from priml.loss.custom_types import LossOutput
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -229,11 +235,33 @@ def test_bounded_loss_preserves_saved_precision_and_ignored_gradient() -> None:
     assert torch.equal(logits.grad, expected.to(torch.bfloat16).float())
 
 
-@pytest.mark.parametrize("bound", [-1.0, 0.0, 50.0, float("inf")])
+@pytest.mark.parametrize("bound", [-1.0, 0.0, 40.5, float("inf")])
 def test_bounded_loss_rejects_an_unsafe_fixed_shift(bound: float) -> None:
     """The symmetric logit domain must stay inside normal FP32 exponentials."""
     with pytest.raises(ValueError, match="logit_upper_bound"):
         train_step.BoundedTokenCrossEntropy.Config(logit_upper_bound=bound).make()
+
+
+@pytest.mark.parametrize("bound", [0.5, 40.0])
+def test_bounded_loss_matches_cross_entropy_across_its_whole_bound(
+    bound: float,
+) -> None:
+    config = train_step.BoundedTokenCrossEntropy.Config(logit_upper_bound=bound)
+    logits = torch.tensor([[[-bound, bound, 0.0], [-bound, -bound, -bound]]])
+    label = torch.tensor([[0, 2]])
+    torch.testing.assert_close(
+        config.make()(logits, label=label)["loss"],
+        train_step.TokenCrossEntropy.Config().make()(logits, label=label)["loss"],
+    )
+
+
+def test_bounded_loss_differentiates_on_the_logits_device() -> None:
+    loss = train_step.BoundedTokenCrossEntropy.Config().make()
+    logits = torch.zeros(2, 3, 4, device="meta", requires_grad=True)
+    label = torch.zeros(2, 3, dtype=torch.long, device="meta")
+    loss(logits, label=label)["loss"].sum().backward()
+    assert logits.grad is not None
+    assert logits.grad.device.type == "meta"
 
 
 @pytest.mark.parametrize("capped", [False, True])
@@ -291,6 +319,101 @@ def test_an_injected_update_rejects_a_schedule_it_would_ignore() -> None:
 def _no_update(step: train_step.NgramTrainStep) -> dict[str, float | Tensor]:
     del step
     return {}
+
+
+def test_an_injected_update_anneals_from_the_rates_the_optimizer_was_built_with() -> (
+    None
+):
+    config = train_step.NgramTrainStep.Config()
+    config.optimizer_update = ScheduledOptimizerUpdate.Config(
+        adam_beta1_final=0.5,
+        adam_beta1_members=(0,),
+        muon_beta2_final=0.5,
+    )
+    step = _step(config=config, train_budget_sec=100.0)
+    before = [dict(group) for group in _groups(step)]
+    # Both warmdowns cover the last half of the budget, so this is halfway down.
+    step.elapsed_sec = 75.0
+    metrics = step.train_step(**_batch()).get("metrics", {})
+    assert metrics == {"lr/muon_multiplier": 0.5, "lr/adam_multiplier": 0.5}
+    after = _groups(step)
+    for was, now in zip(before, after, strict=True):
+        assert now["lr"] == pytest.approx(0.5 * cast(float, was["lr"]))
+    assert before[0]["betas"] == (0.8, 0.95)
+    assert after[0]["betas"] == pytest.approx((0.65, 0.95))
+    assert after[1]["betas"] == before[1]["betas"]
+    assert after[-1]["beta2"] == pytest.approx(
+        (cast(float, before[-1]["beta2"]) + 0.5) / 2,
+    )
+
+
+def test_a_diverged_update_leaves_no_gradients_when_its_policy_kept_them() -> None:
+    config = train_step.NgramTrainStep.Config()
+    config.optimizer_update = PartialConfig(_no_update)
+    step = _step(config=config, divergence_threshold=1e-6)
+    with pytest.raises(RuntimeError, match="diverged"):
+        step.train_step(**_batch())
+    assert all(parameter.grad is None for parameter in step.model.parameters())
+
+
+def test_a_loss_at_the_divergence_threshold_does_not_stop_the_run() -> None:
+    batch = _batch()
+    worst = float(_step().train_step(**batch)["loss"])
+    step = _step(divergence_threshold=worst)
+    step.train_step(**batch)
+    assert step.global_step == 1
+
+
+def test_momentum_ramps_over_its_warmup_updates_then_holds() -> None:
+    step = _step(momentum_start=0.5, momentum_end=0.75, momentum_warmup_steps=2)
+    muon = _groups(step)[-1]
+    seen: list[tuple[object, object]] = []
+    for update in range(4):
+        step.timer_step.global_count = update
+        seen.append((step._apply_update()["momentum"], muon["momentum"]))
+    assert seen == [(momentum, momentum) for momentum in (0.5, 0.625, 0.75, 0.75)]
+    assert all("momentum" not in group for group in _groups(step)[:-1])
+
+
+@pytest.mark.parametrize(("decay_to_zero", "kept"), [(True, 0.25), (False, 1.0)])
+def test_weight_decay_follows_the_budget_only_when_annealed(
+    decay_to_zero: bool,
+    kept: float,
+) -> None:
+    step = _step(train_budget_sec=100.0, decay_to_zero=decay_to_zero)
+    step.elapsed_sec = 75.0
+    initial = cast(float, _groups(step)[-1]["weight_decay"])
+    assert initial > 0
+    assert step._apply_update()["progress"] == 0.75
+    assert _groups(step)[-1]["weight_decay"] == initial * kept
+
+
+def test_an_optimizer_without_weight_decay_is_scheduled_without_it() -> None:
+    step = _step(optimizer=PartialConfig(torch.optim.Rprop, lr=0.5))
+    step._apply_update()
+    assert "weight_decay" not in _groups(step)[0]
+
+
+def _groups(step: NanoChatTrainStep) -> list[dict[str, object]]:
+    return cast("list[dict[str, object]]", step.optimizer.param_groups)
+
+
+def _media_loss(prediction: Tensor, *, media: Tensor, label: Tensor) -> LossOutput:
+    del prediction, label
+    return {"loss": media.float()}
+
+
+def test_a_loss_receives_the_inputs_beside_the_targets() -> None:
+    batch = _batch()
+    scored = _step(loss=PartialConfig(_media_loss)).train_loss(**batch)["model"]
+    assert torch.equal(scored, batch["media"].float())
+
+
+def test_token_cross_entropy_scores_kept_targets_and_zeroes_ignored_ones() -> None:
+    loss = train_step.TokenCrossEntropy.Config().make()
+    logits = torch.tensor([[[0.0, 0.0, 0.0], [5.0, 1.0, 2.0]]])
+    scored = loss(logits, label=torch.tensor([[2, -1]]))["loss"]
+    torch.testing.assert_close(scored, torch.tensor([[math.log(3), 0.0]]))
 
 
 class _EndpointTrajectory(nn.Module):

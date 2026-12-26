@@ -320,7 +320,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--cifar100",
         type=Path,
-        default=None,
         help=(
             "torchvision's CIFAR-100 root (holding cifar-100-python, as "
             "prepare_data leaves it), to compare the real cut too."

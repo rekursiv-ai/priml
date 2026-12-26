@@ -63,7 +63,7 @@ RUNGS: Final[dict[str, Callable[[], MazeTrainLoop]]] = {
 
 
 def shrunk(factory: Callable[[], MazeTrainLoop]) -> BoundaryLossTrainStep.Config:
-    """Return the rung's finalized step on a 4x4 grid, width 8, three slots.
+    """Return the rung's finalized step on a 2x2 grid, width 4, three slots.
 
     The pool runs at most two ACT steps.
 

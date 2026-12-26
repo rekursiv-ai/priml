@@ -15,7 +15,12 @@ from priml.baselines.craftax.ghosts.extract import (
     NEW_TILE,
     Ghost,
 )
-from priml.baselines.craftax.ghosts.layout import Events, QuietRule, TimeRule
+from priml.baselines.craftax.ghosts.layout import (
+    Composition,
+    Events,
+    QuietRule,
+    TimeRule,
+)
 from priml.baselines.craftax.ghosts.sets import (
     Pool,
     activity,
@@ -64,11 +69,27 @@ def _picked(chosen: tuple[tuple[int, Ghost], ...]) -> list[tuple[int, int]]:
 
 
 def test_all_takes_the_main_captures_first_episodes() -> None:
-    main = _pool(*(_ghost(i, "death", 50) for i in range(5)))
-    chosen = all_set([main, _pool(_ghost(0, "win", 10))], count=3)
-    assert _picked(chosen.episodes) == [(0, 0), (0, 1), (0, 2)]
-    assert (chosen.composition.run, chosen.composition.qualified) == (5, 5)
-    assert chosen.composition.deaths == 3
+    outcomes = ("death", "timeout", "truncated", "win", "death")
+    main = _pool(*(_ghost(i, o, 50 + i) for i, o in enumerate(outcomes)))
+    chosen = all_set([main, _pool(_ghost(0, "win", 10))], count=4)
+    assert _picked(chosen.episodes) == [(0, 0), (0, 1), (0, 2), (0, 3)]
+    assert chosen.composition == Composition(
+        run=5,
+        qualified=5,
+        deaths=1,
+        wins=1,
+        timeouts=1,
+        truncated=1,
+        added_wins=0,
+        natural_win_share=2 / 4,
+        death_decisions=(50, 50),
+        win_decisions=(53, 53),
+    )
+
+
+def test_a_tier_whose_episodes_never_ended_has_no_natural_share_of_wins() -> None:
+    chosen = all_set([_pool(_ghost(0, "timeout", 9))], count=1)
+    assert chosen.composition.natural_win_share == 0.0
 
 
 def test_short_takes_ends_within_the_cap_by_ordinal_then_capture() -> None:
@@ -168,11 +189,14 @@ def test_activity_counts_active_live_and_dying_or_winning_episodes() -> None:
         _ghost(0, "death", 3, active=bytes([1, 0, 16])),
         _ghost(1, "win", 5, active=bytes([0, 2, 4, 0, 16])),
         _ghost(2, "timeout", 4, active=bytes([0, 0, 0, 16])),
+        _ghost(3, "death", 3, active=bytes([0, 0, 16])),
+        _ghost(4, "timeout", 3, active=bytes([0, 0, 16])),
     ]
     active, live, decisive = activity(ghosts)
-    assert active.tolist() == [1, 1, 2, 1, 1]
-    assert live.tolist() == [3, 3, 3, 2, 1]
-    assert decisive.tolist() == [0, 0, 1, 0, 1]
+    assert active.tolist() == [1, 1, 4, 1, 1]
+    assert live.tolist() == [5, 5, 5, 2, 1]
+    assert decisive.tolist() == [0, 0, 2, 0, 1]
+    assert active.dtype == live.dtype == decisive.dtype == np.int64
 
 
 def test_quiet_runs_collapse_to_their_ends_and_short_ones_stay() -> None:
@@ -183,6 +207,7 @@ def test_quiet_runs_collapse_to_their_ends_and_short_ones_stay() -> None:
     none = np.zeros(300, np.int64)
     segments = quiet_segments(active, live=live, decisive=none, rule=rule)
     assert segments.tolist() == [[0, 8], [92, 139], [242, 300]]
+    assert segments.dtype == np.int64
     crowd = np.full(300, 100, np.int64)
     busy = np.full(300, 1, np.int64)
     assert quiet_segments(busy, live=crowd, decisive=none, rule=rule).tolist() == [
@@ -218,11 +243,18 @@ def test_wins_takes_every_win_of_every_capture_by_ordinal_then_capture() -> None
     extra = _pool(_ghost(1, "win", 30), _ghost(2, "timeout", 99), _ghost(0, "win", 50))
     chosen = wins_set([main, extra])
     assert _picked(chosen.episodes) == [(1, 0), (0, 1), (1, 1), (0, 3)]
-    assert (
-        chosen.composition.run,
-        chosen.composition.qualified,
-        chosen.composition.wins,
-    ) == (6, 4, 4)
+    assert chosen.composition == Composition(
+        run=6,
+        qualified=4,
+        deaths=0,
+        wins=4,
+        timeouts=0,
+        truncated=0,
+        added_wins=0,
+        natural_win_share=4 / 5,
+        death_decisions=(),
+        win_decisions=(30, 70),
+    )
     assert not wins_set([_pool(_ghost(0, "death", 9))]).episodes
 
 
@@ -239,14 +271,53 @@ def test_wins_puts_the_one_win_pinned_by_seed_first() -> None:
 def test_unbroken_spreads_short_wins_over_their_lengths_after_the_pinned_one() -> None:
     wins = [_ghost(k, "win", 10 * k) for k in range(1, 11)]
     pool = _pool(*wins, _ghost(50, "win", 45), _ghost(60, "death", 5))
-    chosen = unbroken_set([pool], pinned=50, count=4, steps=95)
+    chosen = unbroken_set([pool], pinned=50, count=4, steps=90)
     assert [g.decisions for _, g in chosen.episodes] == [45, 10, 50, 90]
-    assert (chosen.composition.qualified, chosen.composition.added_wins) == (10, 0)
-    few = unbroken_set([pool], pinned=50, count=4, steps=25)
-    assert [g.decisions for _, g in few.episodes] == [45, 10, 20, 30]
-    assert few.composition.added_wins == 1
+    assert chosen.composition == Composition(
+        run=12,
+        qualified=10,
+        deaths=0,
+        wins=4,
+        timeouts=0,
+        truncated=0,
+        added_wins=0,
+        natural_win_share=11 / 12,
+        death_decisions=(),
+        win_decisions=(10, 90),
+    )
     with pytest.raises(ValueError, match="at least 3"):
         unbroken_set([pool], pinned=50, count=2, steps=95)
+
+
+@pytest.mark.parametrize(
+    ("count", "steps", "decisions", "qualified", "added"),
+    [
+        (4, 45, [45, 10, 30, 40], 5, 0),
+        (4, 25, [45, 10, 20, 30], 2, 1),
+        (3, 90, [45, 10, 90], 10, 0),
+    ],
+    ids=["one-more-fits", "too-few-fit", "fewest"],
+)
+def test_unbroken_picks_among_the_wins_that_fit_or_adds_the_next_longer(
+    count: int,
+    steps: int,
+    decisions: list[int],
+    qualified: int,
+    added: int,
+) -> None:
+    wins = [_ghost(k, "win", 10 * k) for k in range(1, 11)]
+    pool = _pool(*wins, _ghost(50, "win", 45))
+    chosen = unbroken_set([pool], pinned=50, count=count, steps=steps)
+    assert [g.decisions for _, g in chosen.episodes] == decisions
+    assert chosen.composition.qualified == qualified
+    assert chosen.composition.added_wins == added
+
+
+def test_unbroken_breaks_equal_length_and_ordinal_ties_by_capture() -> None:
+    main = _pool(_ghost(1, "win", 20), _ghost(50, "win", 45))
+    extra = _pool(_ghost(1, "win", 20), _ghost(2, "win", 30))
+    chosen = unbroken_set([main, extra], pinned=50, count=4, steps=50)
+    assert _picked(chosen.episodes) == [(0, 50), (0, 1), (1, 1), (1, 2)]
 
 
 def _flags(decisions: int, **at: int) -> bytearray:
@@ -274,6 +345,13 @@ def test_a_time_map_keeps_progress_with_context_and_spreads_idle_stretches() -> 
     assert (np.diff(runs.ravel()) > 0).all()
 
 
+@pytest.mark.parametrize("decisions", [1, 3, 4])
+def test_a_win_shorter_than_its_context_window_is_kept_whole(decisions: int) -> None:
+    rule = TimeRule(steps=100, levels=((2, 0),))
+    runs, level = keep_runs(bytes(_flags(decisions)), rule=rule)
+    assert (int_rows(runs), level) == ([(0, decisions)], 0)
+
+
 def test_a_time_map_tightens_until_it_fits_and_always_keeps_floors_and_the_end() -> (
     None
 ):
@@ -289,6 +367,28 @@ def test_a_time_map_tightens_until_it_fits_and_always_keeps_floors_and_the_end()
     assert level == 1
     assert len(kept) == 40
     assert {0, 505, 999} <= kept
+
+
+@pytest.mark.parametrize(
+    ("steps", "kept", "used"),
+    [
+        (6, [0, 2, 4, 6, 8, 10], 0),
+        (4, [0, 2, 8, 10], 1),
+        (3, [0, 2, 10], 1),
+        (2, [0, 10], 1),
+        (1, [0, 10], 1),
+    ],
+    ids=["just-fits", "two-spare", "one-spare", "none-spare", "always-kept-past-it"],
+)
+def test_a_time_map_over_its_budget_thins_progress_evenly_from_its_first(
+    steps: int,
+    kept: list[int],
+    used: int,
+) -> None:
+    flags = _flags(11, tile1=2, tile2=4, tile3=6, tile4=8)
+    runs, level = keep_runs(bytes(flags), rule=TimeRule(steps=steps, levels=((0, 0),)))
+    assert [t for a, b in int_rows(runs) for t in range(a, b)] == kept
+    assert level == used
 
 
 def test_a_time_map_keeps_the_forced_decisions_like_the_always_kept_ones() -> None:

@@ -131,6 +131,20 @@ def test_import_isolation_restores_after_the_block_raises() -> None:
     assert sys.path == path
 
 
+def test_import_isolation_drops_an_entry_that_is_no_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``None`` blocks an import and a bare object fakes one; neither has a spec."""
+    path = list(sys.path)
+    with import_isolation():
+        sys.path.append("isolated-entry")
+        monkeypatch.setitem(sys.modules, "isolated_blocked", None)
+        monkeypatch.setitem(sys.modules, "isolated_fake", types.SimpleNamespace())
+    assert "isolated_blocked" not in sys.modules
+    assert "isolated_fake" not in sys.modules
+    assert sys.path == path
+
+
 def test_import_isolation_keeps_the_path_list_object() -> None:
     """``sys.path`` is restored in place: holders of the list see the restore."""
     path = sys.path

@@ -54,7 +54,8 @@ class Qwen3MMDiTGraft(MMDiTGraft):
           config: Unfinalized graft configuration for the added streams. The
               checkpoint replaces its backbone; the caller's config is unchanged.
           device: Target device; defaults to CPU.
-          dtype: Parameter dtype; defaults to the checkpoint's declared dtype.
+          dtype: Parameter dtype; defaults to the checkpoint's declared dtype, or
+              bfloat16 when it declares none.
 
         Returns:
           model: Graft with strictly loaded language weights and fresh modalities.
@@ -70,10 +71,7 @@ class Qwen3MMDiTGraft(MMDiTGraft):
         model = graft.make()
         assert isinstance(model, cls)
         model.load_backbone_state(remap_hf_state_dict(hf_state, graft.backbone))
-        model = model.to(
-            dtype=dtype
-            or hub.resolve_hf_dtype(str(hf_config.get("torch_dtype", "bfloat16"))),
-        )
+        model = model.to(dtype=dtype or hub.hf_config_dtype(hf_config))
         if device is not None:
             model = model.to(device=device)
         return model

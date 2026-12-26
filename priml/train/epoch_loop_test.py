@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, override
 
+import math
+
 from configgle import Fig, PartialConfig
 from torch import Tensor, nn
 
@@ -74,7 +76,7 @@ def _loop_config(
 
 def test_the_reference_policy_picks_the_first_every_tenth_and_the_last() -> None:
     picked = [
-        e for e in range(1, 26) if first_periodic_and_last(e, total_epochs=25, every=10)
+        e for e in range(1, 30) if first_periodic_and_last(e, total_epochs=25, every=10)
     ]
     assert picked == [1, 10, 20, 25]
 
@@ -98,14 +100,60 @@ def test_the_loop_evaluates_only_after_the_picked_epochs(
     assert epochs == [1, 3, 4]
 
 
-def test_early_stopping_counts_epochs_since_a_strict_improvement() -> None:
-    stopping = EarlyStopping.Config(patience=2).make()
+@pytest.mark.parametrize(
+    ("max_epochs", "expected"),
+    [(math.inf, [1, 3]), (3.5, [1, 3, 4])],
+)
+def test_the_policy_follows_a_run_of_no_whole_number_of_epochs(
+    monkeypatch: pytest.MonkeyPatch,
+    max_epochs: float,
+    expected: list[int],
+) -> None:
+    """A run that ends on steps has no last epoch; a half epoch ends after the next."""
+    config = _loop_config(epochs=1)
+    config.max_epochs = max_epochs
+    config.max_steps = 9
+    config.eval_epochs = PartialConfig(first_periodic_and_last, every=3)
+    loop = config.make()
+    epochs: list[int] = []
+    evaluate = loop.eval
+
+    def spy() -> dict[str, object]:
+        epochs.append(loop.current_epoch)
+        return evaluate()
+
+    monkeypatch.setattr(loop, "eval", spy)
+    loop.train()
+    assert epochs == expected
+
+
+@pytest.mark.parametrize(
+    ("config", "values"),
+    [
+        (EarlyStopping.Config(patience=2), [5.0, 4.0, 4.0, 4.0, 3.0]),
+        (EarlyStopping.Config(mode="min", patience=2), [5.0, 4.0, 4.0, 4.0, 3.0]),
+        (EarlyStopping.Config(mode="max", patience=2), [1.0, 2.0, 2.0, 2.0, 3.0]),
+    ],
+    ids=["default", "min", "max"],
+)
+def test_early_stopping_counts_epochs_since_a_strict_improvement(
+    config: EarlyStopping.Config,
+    values: list[float],
+) -> None:
+    stopping = config.make()
     verdicts = [
-        stopping.update({"total_loss": loss}, epoch=epoch)
-        for epoch, loss in enumerate([5.0, 4.0, 4.0, 4.0, 3.0], start=1)
+        stopping.update({"total_loss": value}, epoch=epoch)
+        for epoch, value in enumerate(values, start=1)
     ]
     assert verdicts == [False, False, False, True, False]
     assert (stopping.best, stopping.best_epoch) == (3.0, 5)
+
+
+def test_early_stopping_ends_a_run_whose_metric_is_never_a_number() -> None:
+    stopping = EarlyStopping.Config(patience=2).make()
+    assert stopping.stop is False
+    assert not stopping.update({"total_loss": math.nan}, epoch=1)
+    assert stopping.update({"total_loss": math.nan}, epoch=2)
 
 
 def test_early_stopping_waits_for_min_epochs_and_honors_the_mode() -> None:

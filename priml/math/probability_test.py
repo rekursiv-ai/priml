@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from unittest.mock import ANY, Mock, call
 
+import itertools
 import math
 
 
@@ -515,7 +516,7 @@ def test_quantile_student_t_is_within_its_stated_bound_in_both_tails(
     df: int,
     quantile: float,
 ) -> None:
-    """1e-14 relative, the bound its docstring states."""
+    """1e-14 relative at these points; the docstring's 2e-14 also covers mixed batches."""
     got = quantile_student_t(torch.tensor([p, 1 - p], dtype=torch.float64), df=df)
     expected = torch.tensor([quantile, -quantile], dtype=torch.float64)
     torch.testing.assert_close(got, expected, rtol=1e-14, atol=0)
@@ -548,9 +549,27 @@ def test_quantile_student_t_is_accurate_in_float32(df: int) -> None:
     torch.testing.assert_close(got.double(), expected, rtol=1e-6, atol=0)
 
 
-def test_quantile_student_t_rejects_half_precision() -> None:
-    with pytest.raises(TypeError, match=r"float32 or float64; got torch\.float16"):
-        quantile_student_t(torch.tensor(0.975, dtype=torch.float16), df=8)
+def test_quantile_student_t_converges_far_in_the_float32_tail() -> None:
+    """At df 2 the quantile is ``(2p - 1) / sqrt(2p (1 - p))``."""
+    # In this batch, though not alone, rounding keeps an entry near 4e-31 moving by 1e-5.
+    p = torch.logspace(-37, -0.31, 4000)
+    wide = p.double()
+    expected = (2 * wide - 1) / (2 * wide * (1 - wide)).sqrt()
+    got = quantile_student_t(p, df=2)
+    torch.testing.assert_close(got.double(), expected, rtol=2e-5, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_quantile_student_t_rounds_half_precision_once(dtype: torch.dtype) -> None:
+    p = torch.tensor([0.01, 0.025, 0.3, 0.6, 0.975], dtype=dtype)
+    got = quantile_student_t(p, df=1000)
+    assert got.dtype == dtype
+    assert torch.equal(got, quantile_student_t(p.double(), df=1000).to(dtype))
+
+
+def test_quantile_student_t_rejects_an_integer_p() -> None:
+    with pytest.raises(TypeError, match=r"floating point; got torch\.int64"):
+        quantile_student_t(torch.tensor(1), df=8)
 
 
 @pytest.mark.parametrize(
@@ -579,6 +598,20 @@ def test_quantile_student_t_is_nan_outside_the_unit_interval() -> None:
 def test_quantile_student_t_is_infinite_at_the_bounds() -> None:
     got = quantile_student_t(torch.tensor([0.0, 1.0], dtype=torch.float64), df=3)
     assert got.tolist() == [-math.inf, math.inf]
+
+
+def test_quantile_student_t_raises_rather_than_return_an_unconverged_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flips = itertools.cycle([1.0, 4.0])
+
+    def fraction(a: Tensor, *, b: Tensor, v: Tensor) -> Tensor:
+        del a, b
+        return torch.full_like(v, next(flips))
+
+    monkeypatch.setattr("priml.math.probability._beta_fraction", fraction)
+    with pytest.raises(RuntimeError, match="did not converge"):
+        quantile_student_t(0.975, df=3)
 
 
 def test_quantile_student_t_rejects_zero_degrees_of_freedom() -> None:
@@ -1289,6 +1322,24 @@ def test_a_zero_uniform_is_minus_infinite_noise_that_never_makes_nan(
     assert gumbel_max(logits).tolist() == [1, 2]
 
 
+@pytest.mark.parametrize(
+    ("logits", "uniform", "temperature"),
+    [
+        pytest.param([-math.inf, 0.0], [0.25, 0.0], 1.0, id="zero_uniform"),
+        pytest.param([-math.inf, -1.0], [0.25, 0.25], 1e-40, id="quotient_overflows"),
+    ],
+)
+def test_gumbel_max_never_picks_a_masked_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    logits: list[float],
+    uniform: list[float],
+    temperature: float,
+) -> None:
+    monkeypatch.setattr(torch, "rand", Mock(return_value=torch.tensor([uniform])))
+    index = gumbel_max(torch.tensor([logits]), temperature=temperature)
+    assert index.tolist() == [1]
+
+
 def test_gumbel_max_frequencies_match_softmax() -> None:
     logits = torch.tensor([0.5, -1.0, 2.0, 0.0, float("-inf"), 1.0])
     draws = 20_000
@@ -1919,6 +1970,16 @@ def test_weyl_uniform_defaults() -> None:
     assert actual.dtype == torch.float32
     assert not actual.requires_grad
     assert torch.equal(actual, weyl_rand(2, 3, salt=0))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_weyl_uniform_rounds_only_a_would_be_one_down(dtype: torch.dtype) -> None:
+    rounded = weyl_rand(4096, dtype=torch.float64).to(dtype)
+    actual = weyl_rand(4096, dtype=dtype)
+    assert (rounded == 1).any()
+    assert (actual < 1).all()
+    assert torch.equal(actual[rounded < 1], rounded[rounded < 1])
+    assert (actual[rounded == 1] == 1 - torch.finfo(dtype).eps / 2).all()
 
 
 def test_weyl_normal_defaults_and_salt_offset_match_the_uniform_sequence() -> None:

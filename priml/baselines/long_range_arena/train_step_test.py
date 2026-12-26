@@ -82,13 +82,17 @@ def test_the_rate_needs_a_warmup() -> None:
 
 
 def test_metrics_sum_the_loss_count_hits_and_count_examples() -> None:
-    logits = torch.tensor([[0.0, 2.0, 1.0], [3.0, 0.0, 0.0]])
-    summed = metrics(logits, torch.tensor([1, 2]), num_classes=3)
-    expected = -(torch.log_softmax(logits, -1)[[0, 1], [1, 2]]).sum()
+    logits = torch.tensor(
+        [[0.0, 2.0, 1.0], [3.0, 0.0, 0.0], [0.0, 1.0, 4.0], [1.0, 2.0, 0.0]],
+    )
+    label = torch.tensor([1, 2, 2, 1])
+    summed = metrics(logits, label, num_classes=3)
+    expected = -torch.log_softmax(logits, -1)[torch.arange(4), label].sum()
     torch.testing.assert_close(summed["loss"], expected)
     assert summed["accuracy"].dtype == torch.int32
-    assert summed["accuracy"].item() == 1
-    assert summed["denominator"].item() == 2.0
+    assert summed["accuracy"].item() == 3
+    assert summed["denominator"].dtype == logits.dtype
+    assert summed["denominator"].item() == 4.0
 
 
 def test_an_update_runs_at_its_scheduled_rate_on_the_mean_loss() -> None:

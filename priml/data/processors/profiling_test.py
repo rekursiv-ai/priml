@@ -74,16 +74,22 @@ def test_cuda_profile_records_and_logs_each_sample(
 
 
 class _OrderedEvent:
+    """A CUDA event, which refuses to time from one that nothing recorded."""
+
     log: ClassVar[list[str]] = []
 
     def __init__(self, *, enable_timing: bool) -> None:
         del enable_timing
+        self.recorded = False
 
     def record(self) -> None:
+        self.recorded = True
         self.log.append("record")
 
     def elapsed_time(self, end_event: object) -> float:
         del end_event
+        if not self.recorded:
+            raise ValueError("Both events must be recorded.")
         return 1.0
 
 
@@ -103,6 +109,38 @@ def test_cuda_timing_starts_after_the_upstream_pull(
 
     assert list(processor(source())) == [{"x": 1}]
     assert log == ["pull", "record", "record"]
+
+
+class YieldsFirst:
+    """Yields a header before it pulls any input."""
+
+    class Config(Fig["YieldsFirst"]): ...
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def __call__(
+        self,
+        samples: Iterator[dict[str, object]],
+    ) -> Iterator[dict[str, object]]:
+        yield {"header": True}
+        yield from samples
+
+
+def test_an_output_before_any_pull_passes_untimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log: list[str] = []
+    monkeypatch.setattr(torch.cuda, "Event", _OrderedEvent)
+    monkeypatch.setattr(_OrderedEvent, "log", log)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    processor = ProfiledProcessor.Config(processor=YieldsFirst.Config()).make()
+    processor.use_cuda = True
+
+    outputs = processor(iter([dict[str, object](x=1)]))
+    assert next(outputs) == {"header": True}
+    assert log == []
+    assert list(outputs) == [{"x": 1}]
 
 
 class YieldsEmpty:

@@ -177,6 +177,8 @@ class SpectralSignature:
         del poison_fraction
         x = features.astype(np.float64)
         self.labels = labels.copy()
+        self.centers.clear()
+        self.directions.clear()
         for cls in _classes(labels):
             mask: NDArray[np.bool_] = np.equal(labels, cls)
             rows = x[mask]
@@ -228,7 +230,7 @@ class ActivationClustering:
         """K-means iterations, stopping early once no image changes cluster."""
 
         min_class_size: int = 4
-        """A class with fewer images is not clustered; all of it is the small cluster's."""
+        """A class with fewer images is not clustered; none of it scores ``membership``."""
 
         membership: float = 10.0
         """Score added to every image of a small cluster."""
@@ -263,6 +265,9 @@ class ActivationClustering:
         """
         del poison_fraction
         x = features.astype(np.float64)
+        self.indices.clear()
+        self.small.clear()
+        self.small_center.clear()
         for cls in _classes(labels):
             mask: NDArray[np.bool_] = np.equal(labels, cls)
             rows = x[mask]
@@ -338,6 +343,7 @@ class FeatureZScore:
         del poison_fraction
         x = features.astype(np.float64)
         self.labels = labels.copy()
+        self.stats.clear()
         for cls in _classes(labels):
             mask: NDArray[np.bool_] = np.equal(labels, cls)
             rows = x[mask]

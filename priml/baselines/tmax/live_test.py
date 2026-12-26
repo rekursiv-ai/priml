@@ -176,8 +176,10 @@ def test_live_resume_rejects_a_cursor_that_disagrees_with_the_learner() -> None:
         cast("TrainStepProtocol", SimpleNamespace(pad_token_id=0, global_step=2)),
     )
     data.load_state_dict({"next_step": 3})
-    with pytest.raises(ValueError, match="cursor does not match"):
-        data._ensure_runtime()
+    for _attempt in range(2):
+        with pytest.raises(ValueError, match="cursor does not match"):
+            data._ensure_runtime()
+    assert data.state_dict()["next_step"] == 3
 
 
 def test_live_runtime_rejects_a_different_prompt_group_size() -> None:
@@ -213,28 +215,30 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
     """
     events: list[str] = []
     captured: dict[str, object] = {}
+    upstream_api = SimpleNamespace(
+        ray=SimpleNamespace(
+            _private=SimpleNamespace(
+                services=SimpleNamespace(get_node_ip_address=lambda: "127.0.0.1"),
+            ),
+        ),
+        utils=SimpleNamespace(find_free_port=lambda: 29_500),
+    )
+
+    def load_state_dict(state: Mapping[str, object]) -> None:
+        events.append(f"restore-loader-{state['position']}")
+
+    built = SimpleNamespace(
+        iter_dataloader=SimpleNamespace(load_state_dict=load_state_dict),
+    )
 
     def load_api(root: object, policy: object) -> object:
-        del root, policy
-        return SimpleNamespace(
-            ray=SimpleNamespace(
-                _private=SimpleNamespace(
-                    services=SimpleNamespace(get_node_ip_address=lambda: "127.0.0.1"),
-                ),
-            ),
-            utils=SimpleNamespace(find_free_port=lambda: 29_500),
-        )
+        captured["upstream"] = (root, policy)
+        return upstream_api
 
     def build(runner: object, api: object) -> object:
-        del runner, api
+        captured["build"] = (runner, api)
         events.append("build")
-
-        def load_state_dict(state: Mapping[str, object]) -> None:
-            events.append(f"restore-loader-{state['position']}")
-
-        return SimpleNamespace(
-            iter_dataloader=SimpleNamespace(load_state_dict=load_state_dict),
-        )
+        return built
 
     class _WeightSync:
         def __init__(
@@ -244,7 +248,7 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
             tensor_parallel_size: int,
             name_mapper: object = None,
         ) -> None:
-            del session
+            assert session is built
             captured["tensor_parallel_size"] = tensor_parallel_size
             captured["name_mapper"] = name_mapper
             events.append("sync-construct")
@@ -256,24 +260,22 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
 
     class _Writer:
         def __init__(self, directory: object, run_name: str) -> None:
-            del directory, run_name
+            captured["writer"] = (directory, run_name)
 
         def committed_live_steps(self, records: int) -> set[int]:
-            del records
-            return {0}
+            assert records == 2
+            return {0, 1}
 
         def live_cursor_after(self, step: int, records: int) -> dict[str, int]:
-            del records
-            assert step == 0
-            return {"position": 10}
+            assert records == 2
+            return {"position": 10 + step}
 
         def recover_uncommitted_live_tail(
             self,
             first_missing_step: int,
             records: int,
         ) -> set[int]:
-            del records
-            assert first_missing_step == 1
+            assert (first_missing_step, records) == (2, 2)
             return set()
 
     def prime(runner: object, session: object) -> int:
@@ -291,7 +293,13 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
     monkeypatch.setattr(live, "RolloutWriter", _Writer)
     monkeypatch.setattr(live, "prime_prompts", prime)
 
-    runner = RunnerConfig(num_updates=1, num_prompts=1, samples_per_prompt=2)
+    runner = RunnerConfig(
+        num_updates=1,
+        num_prompts=1,
+        samples_per_prompt=2,
+        tensor_parallel_size=3,
+        run_name="name",
+    )
     config = LiveTMaxRolloutData.Config(
         working_dir="/unused",
         records_per_update=2,
@@ -310,11 +318,17 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
         "build",
         "sync-construct",
         "sync-initialize",
-        "restore-loader-10",
+        "restore-loader-11",
         "initial-sync",
     ]
-    assert data._first_missing_step == 1
-    assert captured["tensor_parallel_size"] == runner.tensor_parallel_size
+    assert data._next_step == 0
+    assert data._first_missing_step == 2
+    live_runner = data.live_config.runner
+    assert captured["build"] == (live_runner, upstream_api)
+    assert captured["upstream"] == (live_runner.upstream_root, live_runner.ray_runtime)
+    assert captured["writer"] == (live_runner.output_dir, "name")
+    assert (captured["node_ip"], captured["port"]) == ("127.0.0.1", 29_500)
+    assert captured["tensor_parallel_size"] == 3
     # Qwen3.5's checkpoint needs the vLLM ``language_model.`` namespace prefix.
     mapper = captured["name_mapper"]
     assert callable(mapper)
@@ -364,11 +378,11 @@ def test_live_replays_committed_step_without_priming(
     replayed: list[dict[str, object]] = [{**asdict(r)} for r in _records(0)]
 
     def committed_live_steps(count: int) -> set[int]:
-        del count
+        assert count == 2
         return {0}
 
     def records_for_step(step: int, count: int) -> list[dict[str, object]]:
-        del step, count
+        assert (step, count) == (0, 2)
         return replayed
 
     data._writer = cast(
@@ -390,8 +404,10 @@ def test_live_replays_committed_step_without_priming(
     assert data._records_for_next_step() == _records(0)
 
 
+@pytest.mark.parametrize("first", [0, 1])
 def test_live_primes_once_and_commits_captured_cursor(
     monkeypatch: pytest.MonkeyPatch,
+    first: int,
 ) -> None:
     # Prompts prime once, and each update commits the loader cursor it ended on.
     data = LiveTMaxRolloutData.Config(
@@ -413,7 +429,7 @@ def test_live_primes_once_and_commits_captured_cursor(
     commits: list[tuple[int, object]] = []
 
     def committed_live_steps(count: int) -> set[int]:
-        del count
+        assert count == 2
         return set()
 
     def write_live(
@@ -421,7 +437,7 @@ def test_live_primes_once_and_commits_captured_cursor(
         records: Sequence[Mapping[str, object]],
         prompt_loader_state_after: Mapping[str, object],
     ) -> None:
-        del records
+        assert records == [asdict(record) for record in _records(step)]
         commits.append((step, prompt_loader_state_after))
 
     data._writer = cast(
@@ -434,11 +450,13 @@ def test_live_primes_once_and_commits_captured_cursor(
             ),
         ),
     )
-    data._first_missing_step = 0
+    data._next_step = data._first_missing_step = first
     primes: list[int] = []
     monkeypatch.setattr(live, "is_rank_zero", lambda: True)
 
-    def prime(*_args: object) -> None:
+    def prime(runner: object, session: object) -> None:
+        assert runner is data.live_config.runner
+        assert session is data._session
         primes.append(1)
 
     monkeypatch.setattr(live, "prime_prompts", prime)
@@ -450,18 +468,18 @@ def test_live_primes_once_and_commits_captured_cursor(
         *,
         max_result_age_steps: int | None,
     ) -> list[dict[str, object]]:
-        del session
+        assert session is data._session
         assert max_result_age_steps == runner.async_steps
         return [cast("dict[str, object]", asdict(record)) for record in _records(step)]
 
     monkeypatch.setattr(live, "records_for_update", records_for_update)
 
     data._records_for_next_step()
-    data._next_step = 1
+    data._next_step = first + 1
     data._records_for_next_step()
 
     assert primes == [1]
-    assert commits == [(0, {"position": 1}), (1, {"position": 2})]
+    assert commits == [(first, {"position": 1}), (first + 1, {"position": 2})]
     assert data.state_dict()["prompt_loader"] == {"position": 2}
 
 
@@ -549,6 +567,28 @@ def test_runtime_rejects_a_different_update_size() -> None:
         data._ensure_runtime()
 
 
+@pytest.mark.parametrize("cursor", [0, 2])
+def test_runtime_resumes_at_the_learners_step(
+    monkeypatch: pytest.MonkeyPatch,
+    cursor: int,
+) -> None:
+    """A dataset without its own cursor, or with the learner's, resumes there."""
+    data = _live_data(num_updates=1, start_step=2)
+    _bound(data, _ExportingStep(global_step=2))
+    data.load_state_dict({"next_step": cursor})
+    received = iter((2, [asdict(record) for record in _records(2)]))
+
+    def broadcast(payload: list[object], *, src: int) -> None:
+        del src
+        payload[0] = next(received)
+
+    monkeypatch.setattr(live, "is_rank_zero", lambda: False)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
+    assert len(list(data.train_dataloader())) == 1
+    assert data.state_dict()["next_step"] == 3
+
+
 def _never(*_args: object, **_kwargs: object) -> NoReturn:
     raise AssertionError("must not be called")
 
@@ -601,13 +641,16 @@ class _StubSync:
         del node_ip, port
 
 
-def test_runtime_rejects_non_consecutive_commit_markers(
+def test_a_start_refused_for_a_marker_gap_still_closes_its_ray(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     data = _live_data()
     _bound(data, _ExportingStep())
+    events: list[str] = []
     api = SimpleNamespace(
         ray=SimpleNamespace(
+            is_initialized=lambda: True,
+            shutdown=lambda: events.append("shutdown"),
             _private=SimpleNamespace(
                 services=SimpleNamespace(get_node_ip_address=lambda: "127.0.0.1"),
             ),
@@ -619,7 +662,7 @@ def test_runtime_rejects_non_consecutive_commit_markers(
         return api
 
     def build(*_args: object) -> object:
-        return SimpleNamespace()
+        return SimpleNamespace(api=api, started_ray=True)
 
     monkeypatch.setattr(live, "is_rank_zero", lambda: True)
     monkeypatch.setattr(live, "load_upstream_api", load_api)
@@ -627,7 +670,9 @@ def test_runtime_rejects_non_consecutive_commit_markers(
     monkeypatch.setattr(live, "WeightSync", _StubSync)
     monkeypatch.setattr(live, "RolloutWriter", _GapWriter)
     with pytest.raises(ValueError, match=r"first gap is 1.*\[2\]"):
-        data._ensure_runtime()
+        next(iter(data.train_dataloader()))
+    data.close()
+    assert events == ["shutdown"]
 
 
 def test_non_zero_rank_adopts_rank_zeros_replay_frontier(
@@ -787,9 +832,11 @@ def test_close_without_a_session_is_a_no_op() -> None:
 def test_load_state_dict_accepts_a_checkpoint_without_a_prompt_cursor() -> None:
     data = _live_data()
     data._prompt_loader_state = {"position": 1}
-    data.load_state_dict({"next_step": 3})
+    data.load_state_dict({"next_step": 3, "position": 2})
     assert data._next_step == 3
     assert data._prompt_loader_state is None
+    assert data.state_dict()["position"] == 2
+    assert "prompt_loader" not in data.state_dict()
 
 
 def test_live_config_rejects_a_non_live_config(monkeypatch: pytest.MonkeyPatch) -> None:

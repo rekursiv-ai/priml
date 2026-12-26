@@ -22,6 +22,12 @@ PAGE = (
 )
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test whose stand-in for the download is not the one used."""
+    monkeypatch.setattr("urllib.request.urlopen", pytest.fail)
+
+
 def archive(members: dict[str, bytes]) -> bytes:
     """Return a zip holding ``members``."""
     buffer = io.BytesIO()

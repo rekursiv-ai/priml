@@ -59,7 +59,8 @@ StaircaseSieveEval.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=False,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       share_qk_norm=True,
         │   │       norm_out=None,
@@ -86,7 +87,8 @@ StaircaseSieveEval.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=False,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       act=priml.model.swiglu.silu,
         │   │       depth_index=(),
@@ -104,7 +106,8 @@ StaircaseSieveEval.Config(
         │   │       eps=1e-05,
         │   │       elementwise_affine=False,
         │   │       device=None,
-        │   │       dtype=None
+        │   │       dtype=None,
+        │   │       dtype_autocast=None
         │   │   ),
         │   │   norm2=RMSNorm.Config(
         │   │       channels_in=512,
@@ -112,7 +115,8 @@ StaircaseSieveEval.Config(
         │   │       eps=1e-05,
         │   │       elementwise_affine=False,
         │   │       device=None,
-        │   │       dtype=None
+        │   │       dtype=None,
+        │   │       dtype_autocast=None
         │   │   ),
         │   │   prenorm=False,
         │   │   checkpoint=False,
@@ -234,7 +238,8 @@ StaircaseSieveEval.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=False,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       share_qk_norm=True,
         │   │       norm_out=None,
@@ -261,7 +266,8 @@ StaircaseSieveEval.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=False,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       act=priml.model.swiglu.silu,
         │   │       depth_index=(),
@@ -279,7 +285,8 @@ StaircaseSieveEval.Config(
         │   │       eps=1e-05,
         │   │       elementwise_affine=False,
         │   │       device=None,
-        │   │       dtype=None
+        │   │       dtype=None,
+        │   │       dtype_autocast=None
         │   │   ),
         │   │   norm2=RMSNorm.Config(
         │   │       channels_in=512,
@@ -287,7 +294,8 @@ StaircaseSieveEval.Config(
         │   │       eps=1e-05,
         │   │       elementwise_affine=False,
         │   │       device=None,
-        │   │       dtype=None
+        │   │       dtype=None,
+        │   │       dtype_autocast=None
         │   │   ),
         │   │   prenorm=False,
         │   │   checkpoint=False,

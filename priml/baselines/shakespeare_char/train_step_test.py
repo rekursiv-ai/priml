@@ -133,6 +133,18 @@ def test_evaluation_returns_the_forward_s_mean_cross_entropy() -> None:
     assert model.training is True
 
 
+def test_a_label_of_minus_one_is_not_scored() -> None:
+    batch = tiny_batch()
+    label = batch["label"].clone()
+    label[:, 0] = -1
+    result = tiny_step().make().eval_loss(media=batch["media"], label=label)
+    expected = functional.cross_entropy(
+        result["model"][:, 1:].reshape(-1, VOCAB),
+        label[:, 1:].reshape(-1),
+    )
+    torch.testing.assert_close(result["loss"], expected.reshape(1))
+
+
 @pytest.mark.parametrize(
     ("progress", "expected"),
     [

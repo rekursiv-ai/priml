@@ -48,6 +48,11 @@ def test_vgg16bn_cifar100_classifies_cifar100() -> None:
     assert cfg.dataset.mean == exp000().dataset.mean
 
 
+def test_vgg16bn_cifar100_brings_a_cifar10_recipe_back_to_cifar100() -> None:
+    switched = settings.vgg16bn_cifar100(settings.resnet20_cifar10(exp000()))
+    assert switched.dataset.udiff(exp000().dataset, mode="fields") == ""
+
+
 def test_mobilenetv2_fmnist_classifies_fashion_mnist_with_its_statistics() -> None:
     cfg = settings.mobilenetv2_fmnist(exp000())
     assert isinstance(cfg.step.model, MobileNetV2.Config)
@@ -91,7 +96,7 @@ def test_resnet20_cifar10_shortens_the_resnet_and_reads_cifar10() -> None:
 def test_a_resnet_setting_refuses_a_network_that_is_no_resnet(
     switch: Callable[[VisionTrainLoop], VisionTrainLoop],
 ) -> None:
-    with pytest.raises(TypeError, match="ResNet"):
+    with pytest.raises(TypeError, match=r"ResNet.*VGG16BN"):
         switch(settings.vgg16bn_cifar100(exp000()))
 
 

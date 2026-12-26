@@ -46,6 +46,9 @@ from priml.baselines.craftax.world_model.feature import (
     TrainedWeights,
     WorldModelFeature,
     context_inputs,
+    encode_frames,
+    post_attention,
+    pre_attention,
 )
 from priml.baselines.craftax.world_model.model import FrameEncoder
 from priml.baselines.craftax.world_model.schema import craftax_schema
@@ -63,7 +66,9 @@ from priml.baselines.craftax.world_model.testing import (
 from priml.model.attention.flash import Flash4UnavailableError
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
+from priml.model.norm import RMSNorm
 from priml.model.transformer.block import TransformerBlock
+from priml.testing.devices import fake_accelerator
 
 
 if TYPE_CHECKING:
@@ -210,6 +215,190 @@ def test_the_obs_input_is_the_frame_encoders_pooled_output(
     assert int(engine.invalid) == 0
 
 
+def test_a_two_block_encoder_pools_as_its_training_forward() -> None:
+    weights = InitialWeights.Config()
+    weights.experiment = SMOKE
+    weights.overrides = ["step.model.encoder.stack.num_layers=2"]
+    model = weights.make()()
+    encoder = model.encoder
+    assert isinstance(encoder, FrameEncoder)
+    cells, aux, _ = _frames(3, 1)
+    with torch.no_grad():
+        got = encode_frames(model, encoder, cells[:, 0], aux[:, 0])
+        pooled, _ = encoder(model.frame_slots(cells[:, 0], aux[:, 0]))
+        want = model.obs_proj(pooled)
+    torch.testing.assert_close(got, want, rtol=0, atol=1e-6)
+
+
+def test_a_block_without_a_batch_runs_as_one_row_of_a_batch() -> None:
+    block = _two_layer_model().transformer.blocks[0]
+    assert isinstance(block, TransformerBlock)
+    attn = block.attn
+    assert isinstance(attn, VarlenAttention)
+    assert isinstance(attn.rope, RoPE)
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(2, 5, 36, generator=generator)
+    out = torch.randn(2, 5, attn.num_heads, attn.channels_head, generator=generator)
+    cos, sin = attn.rope(torch.arange(5)[:, None])
+    with torch.no_grad():
+        batched = (
+            *pre_attention(block, attn, x, cos, sin),
+            post_attention(block, attn, x, out),
+        )
+        alone = (
+            *pre_attention(block, attn, x[1], cos, sin),
+            post_attention(block, attn, x[1], out[1]),
+        )
+    for row, whole in zip(alone, batched, strict=True):
+        torch.testing.assert_close(row, whole[1])
+
+
+@pytest.mark.parametrize("sliding", [False, True], ids=["refill", "sliding"])
+def test_an_engine_runs_on_its_models_device_in_its_dtype(*, sliding: bool) -> None:
+    """``meta`` stands in for a GPU: combining it with a host tensor raises."""
+    config = _sliding_config() if sliding else _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    config.dtype = torch.bfloat16
+    config.joint = True
+    config.practice = DonorHistory.Config()
+    source = config.make()
+    meta = torch.device("meta")
+    engine = source.make_engine(rows=3, device=meta)
+    engine.begin_window(torch.tensor([True, False, False]))
+    observation = torch.zeros(3, 843, device=meta)
+    zeros = torch.zeros(3, device=meta)
+    output = engine(observation, zeros, zeros)
+    archive = source.history_archive(4, device=meta)
+    assert archive is not None
+    engine.save_history(
+        archive,
+        torch.arange(3, device=meta),
+        slice(0, 3),
+        previous_action=zeros,
+        fresh=zeros,
+    )
+    assert engine.last_decisions(engine.ring).cells.device == meta
+    for tensor in (output, engine.keys, engine.values, engine.obs_ring, engine.feature):
+        assert (tensor.device, tensor.dtype) == (meta, torch.bfloat16)
+    for counter in (engine.overflow, engine.invalid, engine.nonfinite):
+        assert (counter.device, counter.dtype) == (meta, torch.long)
+
+
+@pytest.mark.parametrize("joint", [False, True], ids=["frozen", "joint"])
+def test_an_archive_lies_on_the_engines_device_in_its_dtype(*, joint: bool) -> None:
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    config.dtype = torch.bfloat16
+    config.joint = joint
+    config.practice = DonorHistory.Config()
+    source = config.make()
+    archive = source.history_archive(3, device=torch.device("meta"))
+    assert archive is not None
+    ring = source.ring
+    rings = (
+        {"cells": ((3, ring, 99, 8), torch.uint8), "aux": ((3, ring, 51), torch.int16)}
+        if joint
+        else {"obs": ((3, ring, 36), torch.bfloat16)}
+    )
+    assert {name: (tuple(t.shape), t.dtype) for name, t in archive.items()} == {
+        **rings,
+        "actions": ((3, ring), torch.uint8),
+        "count": ((3,), torch.long),
+        "length": ((3,), torch.long),
+        "previous_action": ((3,), torch.float32),
+    }
+    assert {t.device.type for t in archive.values()} == {"meta"}
+
+
+def test_a_full_row_about_to_restart_needs_no_reprefill(
+    source: WorldModelFeature,
+) -> None:
+    cells, aux, actions = _frames(2, 8)
+    engine = _engine(source, rows=2)
+    for t in range(8):
+        engine(decode(cells[:, t], aux[:, t]), torch.zeros(2), _led_to(actions, t))
+    engine.begin_window(torch.tensor([True, False]))
+    assert engine.ensure_room(HOOK)["feature/reprefill_rows"] == 1
+
+
+def test_a_fresh_engine_holds_no_context(source: WorldModelFeature) -> None:
+    decisions, anchored = _engine(source, rows=2).context()
+    assert decisions.tolist() == [0, 0]
+    assert anchored.tolist() == [False, False]
+
+
+def test_a_source_freezes_its_weights() -> None:
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    assert not any(p.requires_grad for p in config.make().model.parameters())
+
+
+def test_a_window_begins_from_rows_on_the_host() -> None:
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    source = config.make()
+    with fake_accelerator("the feature engine") as device:
+        engine = source.make_engine(rows=2, device=device)
+        engine.begin_window(torch.tensor([True, False]))
+        assert engine.window.device.type == "cuda"
+
+
+def test_blocks_of_one_step_and_prefills_of_one_row_are_taken() -> None:
+    config = _sliding_config()
+    config.weights = _TwoLayerWeights.Config()
+    config.hook_interval = config.reprefill_rows = 1
+    config.history = Sliding.Config(decisions=1, fallback_rows=1)
+    source = config.make()
+    assert source.hook_interval == source.context_decisions == 1
+
+
+@pytest.mark.parametrize(
+    ("t_max", "keep", "bound"),
+    [(3, 1, 1), (11, 5, 1), (12, 2, 4)],
+)
+def test_a_refill_makes_room_for_the_whole_steps_past_its_kept_decisions(
+    t_max: int,
+    keep: int,
+    bound: int,
+) -> None:
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    config.history = Refill.Config(t_max=t_max, keep=keep)
+    config.hook_interval = 1
+    source = config.make()
+    assert source.history.hook_interval_bound == bound
+    assert _engine(source, rows=1).hook_interval_bound == bound
+    with pytest.raises(ValueError, match=rf"1\.\.{bound}\b"):
+        _engine(source, rows=1).ensure_room(bound + 1)
+
+
+def test_the_legal_probabilities_tap_keeps_the_states_dtype() -> None:
+    model = copy.deepcopy(_two_layer_model()).to(torch.bfloat16)
+    tap = LegalActionProbabilities.Config().make()
+    hidden = torch.zeros(2, 36, dtype=torch.bfloat16)
+    output = tap(model, hidden, torch.ones(2, 43))
+    assert output.dtype == torch.bfloat16
+
+
+def test_an_engine_steps_under_flash4_as_under_the_masked_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    source: WorldModelFeature,
+) -> None:
+    interface = _Flash4Interface(returns_tuple=False)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", interface)
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    config.attention = Flash4CacheAttention.Config()
+    engines = _engine(config.make(), rows=2), _engine(source, rows=2)
+    cells, aux, actions = _frames(2, 3)
+    for t in range(3):
+        flash, masked = (
+            engine(decode(cells[:, t], aux[:, t]), torch.zeros(2), _led_to(actions, t))
+            for engine in engines
+        )
+        torch.testing.assert_close(flash, masked, rtol=0, atol=2e-6)
+
+
 def test_ensure_room_reports_the_context_and_reprefills_full_rows(
     source: WorldModelFeature,
 ) -> None:
@@ -319,6 +508,18 @@ def test_an_out_of_schema_frame_is_counted_then_raised_by_name(
     assert int(engine.invalid) == 1
     with pytest.raises(ValueError, match=r"1 frames held .* Latest frame: .*index"):
         engine.ensure_room(HOOK)
+
+
+def test_every_out_of_schema_frame_counts_once_whatever_its_bad_values(
+    source: WorldModelFeature,
+) -> None:
+    cells, aux, _ = _frames(3, 1)
+    obs = decode(cells[:, 0], aux[:, 0])
+    obs[0, :3] = 0.5
+    obs[1, 0] = 0.5
+    engine = _engine(source, rows=3)
+    engine(obs, torch.zeros(3), torch.zeros(3))
+    assert int(engine.invalid) == 2
 
 
 def test_the_legal_probabilities_tap_scales_the_action_heads_legal_softmax_then_the_state() -> (
@@ -743,10 +944,11 @@ def test_a_history_saved_as_an_episode_or_window_begins_restores_as_a_window(
         archive,
         torch.tensor([2, 0, 1]),
         slice(0, 3),
-        previous_action=actions[:, 1].float(),
+        previous_action=actions[:, 1],
         fresh=torch.tensor([0.0, 0.0, 1.0]),
     )
     assert archive["length"].tolist() == [0, 0, 4]
+    assert torch.equal(archive["previous_action"][[2, 0, 1]], actions[:, 1].float())
     restored.restore_history(archive, torch.tensor([2, 0, 1]))
     restored(obs[:, 2], torch.zeros(3), actions[:, 1].float())
     decisions, anchored = restored.context()
@@ -846,8 +1048,10 @@ def test_last_decisions_hold_each_contexts_frames_and_the_actions_before_them() 
     assert torch.equal(recent.previous_actions[0], actions[0, 2:5].to(torch.uint8))
     assert torch.equal(recent.cells[1, 1:], cells[1, 4:])
     assert recent.previous_actions[1].tolist() == [0, 0, int(actions[1, 4])]
-    assert not recent.cells[1, 0].any()
-    assert not recent.cells[2].any()
+    for frames in (recent.cells, recent.aux):
+        assert not frames[1, 0].any()
+        assert not frames[2].any()
+    assert engine.last_decisions(DECISIONS).cells.shape == (4, DECISIONS, 99, 8)
     assert int(actions[3, 3]) != 0
     assert recent.previous_actions[3].tolist() == [0, 0, 0]
     with pytest.raises(ValueError, match="n=5 exceeds the ring's 4"):
@@ -937,7 +1141,12 @@ def test_trained_weights_restore_the_checkpoint(
 
 @pytest.mark.parametrize(
     ("t_max", "keep", "hook", "match"),
-    [(16, 4, 5, "hook_interval=5"), (16, 0, 1, "keep=0"), (16, 9, 1, "keep=9")],
+    [
+        (16, 4, 5, "hook_interval=5"),
+        (16, 0, 1, "keep=0"),
+        (16, 9, 1, "keep=9"),
+        (8, 4, 1, "keep=4"),
+    ],
 )
 def test_a_window_that_cannot_hold_a_block_is_refused(
     t_max: int,
@@ -1170,6 +1379,8 @@ def test_frame_rings_need_both_rings(source: WorldModelFeature) -> None:
     assert set(engine._frame_rings()) == {"cells", "aux"}
     engine.aux_ring = None
     assert engine._frame_rings() == {}
+    with pytest.raises(ValueError, match="keeps no frames"):
+        engine.last_decisions(1)
     assert set(_engine(source, rows=2)._rings()) == {"obs", "actions"}
 
 
@@ -1257,6 +1468,18 @@ def _post_norm(block: TransformerBlock) -> None:
     block.prenorm = False
 
 
+def _split_projections(block: TransformerBlock) -> None:
+    """Give a block's attention a projection each for its queries, keys and values."""
+    assert isinstance(block.attn, VarlenAttention)
+    block.attn.split_qkv_projection = True
+
+
+def _normed_output(block: TransformerBlock) -> None:
+    """Norm a block's attention output."""
+    assert isinstance(block.attn, VarlenAttention)
+    block.attn.norm_out = RMSNorm.Config(channels_in=2).make()
+
+
 def _unrotated(block: TransformerBlock) -> None:
     """Drop a block's rotary embedding."""
     assert isinstance(block.attn, VarlenAttention)
@@ -1268,6 +1491,8 @@ def _unrotated(block: TransformerBlock) -> None:
     [
         (_unattended, TypeError, "runs VarlenAttention"),
         (_post_norm, ValueError, "fused-QKV"),
+        (_split_projections, ValueError, "fused-QKV"),
+        (_normed_output, ValueError, "fused-QKV"),
         (_unrotated, TypeError, "rotary"),
     ],
 )
@@ -1506,6 +1731,7 @@ class _Flash4Interface(types.ModuleType):
     ) -> Tensor | tuple[Tensor, None]:
         """Attend bottom-right causally, as FA4 does; wrap in a tuple if asked."""
         assert causal
+        assert seqused_k.dtype == torch.int32
         out = _bottom_right_causal(q, k, v, seqused_k=seqused_k)
         return (out, None) if self.returns_tuple else out
 

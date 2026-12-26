@@ -10,6 +10,7 @@ from priml.baselines.wellbore_geology.particles import read_particle_cache
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.baselines.wellbore_geology.scripts import prepare_pf
 from priml.baselines.wellbore_geology.testing import tiny_family, write_training_wells
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 def _study(root: Path, *, particle: bool = True) -> WellboreStudy.Config:
@@ -30,12 +31,32 @@ def test_check_only_validates_all_split_pairs_without_creating_a_cache(
     assert not (tmp_path / "cache").exists()
 
 
+def test_check_only_reaches_the_test_split(tmp_path: Path) -> None:
+    write_training_wells(tmp_path / "data/train", count=2)
+    with pytest.raises(FileNotFoundError, match="No paired well CSVs"):
+        prepare_pf.prepare(_study(tmp_path), check_only=True)
+
+
+def test_preparation_refuses_to_write_its_cache_over_the_dataset(
+    tmp_path: Path,
+) -> None:
+    study = _study(tmp_path)
+    study.dataset_directory = tmp_path / "train"
+    study.families[0].pf_directory = tmp_path
+    for split in ("train", "test"):
+        write_training_wells(study.dataset_directory / split, count=2)
+    with pytest.raises(ValueError, match="protected input"):
+        prepare_pf.prepare(study, check_only=False)
+
+
 def test_preparation_stages_only_the_experiments_particle_families(
     tmp_path: Path,
 ) -> None:
     for split in ("train", "test"):
         write_training_wells(tmp_path / "data" / split, count=2)
-    prepare_pf.prepare(_study(tmp_path), check_only=False)
+    study = _study(tmp_path)
+    study.families.reverse()
+    prepare_pf.prepare(study, check_only=False)
     assert [path.name for path in (tmp_path / "cache").iterdir()] == ["0803_V2"]
     for split in ("train", "test"):
         directory = tmp_path / "cache/0803_V2" / split
@@ -46,6 +67,7 @@ def test_preparation_stages_only_the_experiments_particle_families(
         ]
         record = read_particle_cache(directory / "well0.npz")
         assert record["last_seen_idx"].item() == 3
+        assert record["target_mask"].any() == (split == "train")
 
 
 def test_main_resolves_the_named_experiment_and_dispatches_its_study(
@@ -88,6 +110,12 @@ def test_particle_preparation_help_is_owned_by_the_script(
     assert "--check-only" in output
     assert "--dataset" not in output
     assert "exec uv" not in output
+
+
+def test_particle_preparation_help_survives_a_stripped_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, prepare_pf, prepare_pf.main)
 
 
 if __name__ == "__main__":

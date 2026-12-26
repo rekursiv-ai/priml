@@ -224,6 +224,10 @@ class Arc2Data:
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
+        if config.batch_size <= 0 or (
+            config.eval_batch_size is not None and config.eval_batch_size <= 0
+        ):
+            raise ValueError("Batch sizes must be positive.")
         self.config = config
         self.prepared = ResidentSplits(config)
         self.timer_epoch = CheckpointableStepTimer()

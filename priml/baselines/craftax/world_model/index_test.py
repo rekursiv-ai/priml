@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Self, cast
 
 import dataclasses
+import hashlib
 import pickle
 import stat
 
@@ -32,6 +33,7 @@ from priml.baselines.craftax.world_model.index import (
     decision_strata,
     floor_trace,
     load_index,
+    load_tensors,
     map_chunks,
     save_tensors,
     shard_key,
@@ -42,6 +44,12 @@ from priml.baselines.craftax.world_model.index import (
 
 type _Built = tuple[int, object, tuple[object, ...]]
 """A pool's worker count, initializer and its arguments."""
+
+
+@pytest.fixture(autouse=True)
+def no_real_pools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start no worker process: a fork of a process that ran torch can hang."""
+    inline_pools(monkeypatch)
 
 
 def _episode(floors: list[int], *, died: bool, split: int = 0) -> Episode:
@@ -135,12 +143,10 @@ def test_load_index_builds_once_then_reads_the_cache(tmp_path: Path) -> None:
     )
     cache = tmp_path / "cache"
     built = load_index(shards, line, index_dir=cache)
-    assert len(list(cache.iterdir())) == 1
+    assert [path.name for path in cache.iterdir()] == [f"index-v1-{shard_key(line)}.pt"]
     for path in shards.glob("shard-*"):
         path.unlink()
-    cached = load_index(shards, line, index_dir=cache)
-    assert torch.equal(cached.span_length, built.span_length)
-    assert torch.equal(cached.span_stratum, built.span_stratum)
+    _assert_same_index(load_index(shards, line, index_dir=cache), built)
 
 
 def test_a_cached_index_is_as_readable_as_any_new_file(tmp_path: Path) -> None:
@@ -163,6 +169,39 @@ def test_shard_key_changes_with_every_file_digest(suffix: str) -> None:
     )
     digests = {**line.sha256, suffix: "0" * 64}
     assert shard_key(dataclasses.replace(line, sha256=digests)) != shard_key(line)
+
+
+def test_shard_key_digests_the_file_digests_in_suffix_order() -> None:
+    line = ManifestLine(
+        shard="shard-000000",
+        episodes=1,
+        decisions=1,
+        sha256={"meta": "c" * 64, "bin": "a" * 64, "snap": "d" * 64},
+        provenance={},
+    )
+    digests = "a" * 64 + "c" * 64 + "d" * 64
+    assert shard_key(line) == hashlib.sha256(digests.encode()).hexdigest()
+
+
+def test_loaded_tensors_leave_out_every_other_entry(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pt"
+    torch.save({"kept": torch.arange(3), "version": 1}, path)
+    loaded = load_tensors(path)
+    assert loaded.keys() == {"kept"}
+    assert torch.equal(loaded["kept"], torch.arange(3))
+
+
+def test_saved_tensors_create_every_directory_above_them(tmp_path: Path) -> None:
+    path = tmp_path / "caches" / "index" / "a.pt"
+    save_tensors({"a": torch.arange(3)}, path)
+    assert torch.equal(load_tensors(path)["a"], torch.arange(3))
+
+
+def test_a_cache_file_that_pickles_an_object_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "objects.pt"
+    torch.save({"a": SimpleNamespace()}, path)
+    with pytest.raises(pickle.UnpicklingError, match="Weights only"):
+        load_tensors(path)
 
 
 def test_republished_split_misses_the_index_cache(tmp_path: Path) -> None:
@@ -247,6 +286,8 @@ def test_map_chunks_splits_at_episode_boundaries_in_order(tmp_path: Path) -> Non
     assert exact == [[70], [10, 3, 70]]
     exact = map_chunks(tmp_path, line, _decisions, workers=1, chunk_decisions=80)
     assert exact == [[70, 10], [3, 70]]
+    later = map_chunks(tmp_path, line, _decisions, workers=1, chunk_decisions=14)
+    assert later == [[70], [10, 3, 70]]
     assert map_chunks(tmp_path, line, _decisions, workers=1, chunk_decisions=1) == [
         [70],
         [10],

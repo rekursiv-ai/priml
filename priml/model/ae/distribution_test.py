@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from priml.model.ae.custom_types import Distribution
 from priml.model.ae.distribution import DiagonalGaussian, PointMass
+from priml.testing.devices import fake_accelerator
 
 
 def _moments() -> tuple[torch.Tensor, torch.Tensor]:
@@ -32,10 +34,17 @@ def test_gaussian_mode_is_the_mean_and_std_is_half_logvar_exponentiated() -> Non
     assert torch.equal(gaussian.std, torch.exp(0.5 * logvar))
 
 
-def test_gaussian_clamps_the_log_variance() -> None:
+@pytest.mark.parametrize(("logvar", "clamped"), [(100.0, 20.0), (-100.0, -30.0)])
+def test_gaussian_clamps_the_log_variance(logvar: float, clamped: float) -> None:
     mean, _ = _moments()
-    gaussian = DiagonalGaussian(mean, torch.full_like(mean, 100.0))
-    assert torch.equal(gaussian.logvar, torch.full_like(mean, 20.0))
+    gaussian = DiagonalGaussian(mean, torch.full_like(mean, logvar))
+    assert torch.equal(gaussian.logvar, torch.full_like(mean, clamped))
+
+
+def test_gaussian_draws_its_noise_on_the_codes_device() -> None:
+    with fake_accelerator("DiagonalGaussian") as device:
+        mean = torch.zeros(2, 3, device=device)
+        assert DiagonalGaussian(mean, mean).sample().device == mean.device
 
 
 def test_gaussian_draw_is_mean_plus_std_times_the_generator_noise() -> None:

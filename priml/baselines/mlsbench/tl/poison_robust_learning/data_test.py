@@ -72,17 +72,33 @@ def test_the_dataset_trains_on_the_flipped_labels(tmp_path: Path) -> None:
     label, index = flipped_labels(clean, num_classes=10, fraction=0.5, seed=42)
     assert torch.equal(data.train_label, label)
     assert torch.equal(data.clean_label, clean)
-    assert data.is_poison.tolist() == [i in index.tolist() for i in range(7)]
+    mask = torch.zeros(7, dtype=torch.bool)
+    mask[index] = True
+    assert torch.equal(data.is_poison, mask)
+    assert data.is_poison.dtype == torch.bool
     labels = torch.cat([b["label"] for b in data.train_dataloader()])
     assert torch.equal(labels.sort().values, label.sort().values)
 
 
-def test_a_dataset_without_a_class_count_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("classes", [-1, 0])
+def test_a_dataset_without_a_class_count_is_refused(
+    tmp_path: Path,
+    classes: int,
+) -> None:
     write_split(tmp_path)
     cfg = config(tmp_path)
-    cfg.num_classes = -1
+    cfg.num_classes = classes
     with pytest.raises(ValueError, match="num_classes"):
         cfg.make()
+
+
+def test_a_flip_among_one_class_changes_no_label(tmp_path: Path) -> None:
+    write_split(tmp_path, classes=1)
+    cfg = config(tmp_path)
+    cfg.num_classes = 1
+    data = cfg.make()
+    assert int(data.is_poison.sum()) == 3
+    assert torch.equal(data.train_label, data.clean_label)
 
 
 def test_evaluation_scores_the_test_split_then_the_augmented_poisoned_split(

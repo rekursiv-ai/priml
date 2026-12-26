@@ -36,7 +36,7 @@ def test_orthogonal_relu_rows_are_orthogonal_at_relus_gain() -> None:
 
 
 def test_fixup_refuses_a_network_without_basic_blocks() -> None:
-    with pytest.raises(ValueError, match="BasicBlocks"):
+    with pytest.raises(ValueError, match="Sequential"):
         fixup(torch.nn.Sequential(torch.nn.Conv2d(3, 3, 3)))
 
 

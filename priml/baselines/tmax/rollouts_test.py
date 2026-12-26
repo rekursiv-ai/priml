@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Final, cast
 
+import dataclasses
 import gzip
 import json
 
-from treekle import json_loads
+from treekle import ReadError, json_loads
 
 import pytest
 import torch
@@ -18,8 +19,10 @@ from priml.baselines.tmax.rollouts import (
     group_advantages,
     pack_rollouts,
     read_rollout_records,
+    segment_positions,
 )
 from priml.math.advantage import centered_group_advantage
+from priml.testing.bfb import host_agnostic_numerics
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -74,35 +77,85 @@ def test_group_advantages_matches_the_recorded_advantage_fixture() -> None:
 
 
 def test_packing_keeps_tool_mask_and_shifts_nothing_early() -> None:
-    """Packed segments keep their own positions and masks."""
-    records = [
-        _record(mask=(1, 0)),
-        RolloutRecord(
-            step=2,
-            sample_idx=1,
-            prompt_idx=0,
-            prompt_tokens=(5,),
-            response_tokens=(6, 7),
-            logprobs=(-0.5, -0.6),
-            reward=0.0,
-            finish_reason="stop",
-            tool_mask=(0, 1),
-        ),
-    ]
-    rows = pack_rollouts(
-        records,
-        advantages=torch.tensor([0.5, -0.5]),
+    """Every per-token field of a row stays aligned with its own rollout."""
+    padded = dataclasses.replace(
+        _record(mask=(0, 1, 1)),
+        step=3,
+        sample_idx=9,
+        prompt_tokens=(5,),
+        response_tokens=(6, 0, 7),
+        logprobs=(-0.5, -0.9, -0.75),
+    )
+    [row] = pack_rollouts(
+        [_record(mask=(1, 0)), _unanswered_record(), padded],
+        advantages=torch.tensor([0.5, 0.25, -0.5]),
         pack_length=10,
         pad_token_id=0,
         mask_tool_use=True,
     )
-    row = rows[0]
-    assert row.query_responses.tolist() == [1, 2, 3, 4, 5, 6, 7]
-    assert row.response_mask.tolist() == [0, 0, 1, 0, 0, 0, 2]
-    assert row.attention_mask.tolist() == [1, 1, 1, 1, 2, 2, 2]
-    assert row.position_ids.tolist() == [0, 1, 2, 3, 0, 1, 2]
-    assert row.dones.tolist() == [0, 0, 0, 1, 0, 0, 2]
-    assert row.advantages.tolist() == [0.0, 0.0, 0.5, 0.0, 0.0, 0.0, -0.5]
+    assert row.query_responses.tolist() == [1, 2, 3, 4, 8, 5, 6, 7]
+    assert row.response_mask.tolist() == [0, 0, 1, 0, 0, 0, 0, 3]
+    assert row.prompt_mask.tolist() == [1, 1, 0, 0, 1, 1, 0, 0]
+    assert row.attention_mask.tolist() == [1, 1, 1, 1, 2, 3, 3, 3]
+    assert row.position_ids.tolist() == [0, 1, 2, 3, 0, 0, 1, 2]
+    assert row.rollout_sample_ids.tolist() == [0, 0, 0, 0, 7, 9, 9, 9]
+    assert row.model_steps.tolist() == [1, 1, 1, 1, 2, 3, 3, 3]
+    assert row.dones.tolist() == [0, 0, 0, 1, 2, 0, 0, 3]
+    assert row.advantages.tolist() == [0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, -0.5]
+    nan = float("nan")
+    torch.testing.assert_close(
+        row.vllm_logprobs,
+        torch.tensor([nan, nan, -0.2, -0.4, nan, nan, -0.5, -0.75]),
+        equal_nan=True,
+    )
+    assert row.num_actions == 4
+    assert row.packed_seq_lens == (4, 1, 3)
+    assert row.original_responses == ((3, 4), (), (6, 7))
+
+
+def _unanswered_record() -> RolloutRecord:
+    """Return a one-token prompt whose response is empty."""
+    return dataclasses.replace(
+        _record(mask=()),
+        step=2,
+        sample_idx=7,
+        prompt_tokens=(8,),
+        response_tokens=(),
+        logprobs=(),
+    )
+
+
+def test_packing_without_masking_trains_on_every_response_token() -> None:
+    """The row is float32 whatever the ambient default dtype."""
+    with host_agnostic_numerics():
+        [row] = pack_rollouts(
+            [_record(mask=None)],
+            advantages=torch.tensor([0.5]),
+            pack_length=10,
+            pad_token_id=0,
+            mask_tool_use=False,
+        )
+    assert row.response_mask.tolist() == [0, 0, 1, 1]
+    assert row.advantages.dtype == row.vllm_logprobs.dtype == torch.float32
+
+
+def test_packing_rejects_logprobs_that_do_not_cover_the_response() -> None:
+    record = dataclasses.replace(_record(), logprobs=(-0.2,))
+    with pytest.raises(ValueError, match="shorter"):
+        pack_rollouts(
+            [record],
+            advantages=torch.tensor([1.0]),
+            pack_length=10,
+            pad_token_id=0,
+        )
+
+
+def test_segment_positions_restart_in_each_segment_on_its_device() -> None:
+    segments = torch.tensor([1, 1, 2, 3, 3, 3], dtype=torch.int32)
+    with torch.device("meta"):
+        positions = segment_positions(segments)
+    assert positions.tolist() == [0, 1, 0, 0, 1, 2]
+    assert positions.dtype == torch.int64
 
 
 def test_packing_refuses_published_records_without_tool_masks(
@@ -117,7 +170,6 @@ def test_packing_refuses_published_records_without_tool_masks(
             advantages=torch.tensor([record.reward]),
             pack_length=100_000,
             pad_token_id=0,
-            mask_tool_use=True,
         )
 
 
@@ -145,6 +197,67 @@ def test_blank_lines_are_skipped(tmp_path: Path) -> None:
     path = tmp_path / "rollouts.jsonl"
     path.write_text("\n\n", encoding="utf-8")
     assert read_rollout_records(path) == []
+
+
+def test_a_record_after_a_blank_line_is_read_whole(tmp_path: Path) -> None:
+    payload: dict[str, object] = {
+        "step": 4,
+        "sample_idx": 5,
+        "prompt_idx": 6,
+        "prompt_tokens": [1, 2],
+        "response_tokens": [3, 4],
+        "logprobs": [-0.5, -0.25],
+        "reward": 1,
+        "finish_reason": "length",
+        "tool_mask": [1, 0],
+    }
+    path = tmp_path / "rollouts.jsonl"
+    path.write_text("\n" + json.dumps(payload) + "\n", encoding="utf-8")
+    assert read_rollout_records(path) == [
+        RolloutRecord(
+            step=4,
+            sample_idx=5,
+            prompt_idx=6,
+            prompt_tokens=(1, 2),
+            response_tokens=(3, 4),
+            logprobs=(-0.5, -0.25),
+            reward=1.0,
+            finish_reason="length",
+            tool_mask=(1, 0),
+            advantage=None,
+        ),
+    ]
+
+
+def test_a_line_that_is_not_an_object_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "rollouts.jsonl"
+    path.write_text("[]\n", encoding="utf-8")
+    with pytest.raises(ReadError):
+        read_rollout_records(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("step", "x"),
+        ("prompt_idx", "x"),
+        ("prompt_tokens", ["x"]),
+        ("prompt_tokens", 5),
+        ("response_tokens", 5),
+        ("logprobs", ["x"]),
+        ("logprobs", 5),
+        ("tool_mask", ["x"]),
+    ],
+)
+def test_a_malformed_field_names_its_line_and_field(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    payload = _published_payload()
+    payload[field] = value
+    with pytest.raises(ValueError, match=rf"rollouts\.jsonl:1: {field}"):
+        _read_written(tmp_path, payload)
 
 
 def test_a_logprob_count_mismatch_is_refused(tmp_path: Path) -> None:
@@ -233,6 +346,13 @@ def test_group_advantages_rejects_a_non_positive_group_size() -> None:
         group_advantages([1.0], num_samples_per_prompt=0)
 
 
+def test_a_group_of_one_has_no_advantage_and_whole_rewards_stay_float32() -> None:
+    """Whole-number rewards arrive as Python ints; the baseline still averages."""
+    advantages = group_advantages([1, 0], num_samples_per_prompt=1)
+    assert advantages.tolist() == [0.0, 0.0]
+    assert advantages.dtype == torch.float32
+
+
 def test_group_advantages_rejects_a_partial_group() -> None:
     """Reject an incomplete prompt group."""
     with pytest.raises(ValueError, match="whole number of groups"):
@@ -285,6 +405,42 @@ def test_min_num_batches_shrinks_the_effective_pack_length() -> None:
         min_num_batches=4,
     )
     assert len(rows) == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [((3, 0), [(2, 2), (2, 2)]), ((0, 0), [(1, 1), (1, 1)])],
+    ids=["eight-tokens", "four-tokens"],
+)
+def test_min_num_batches_splits_the_kept_tokens_evenly(
+    response: tuple[int, ...],
+    expected: list[tuple[int, ...]],
+) -> None:
+    """Padding never counts toward a row, and a row fills to its budget."""
+    record = dataclasses.replace(
+        _record(),
+        prompt_tokens=(1,),
+        response_tokens=response,
+    )
+    rows = pack_rollouts(
+        [record] * 4,
+        advantages=torch.zeros(4),
+        pack_length=100,
+        pad_token_id=0,
+        min_num_batches=2,
+    )
+    assert [row.packed_seq_lens for row in rows] == expected
+
+
+def test_the_smallest_row_budget_is_one_token() -> None:
+    rows = pack_rollouts(
+        [_unanswered_record()] * 2,
+        advantages=torch.zeros(2),
+        pack_length=100,
+        pad_token_id=0,
+        min_num_batches=2,
+    )
+    assert [row.packed_seq_lens for row in rows] == [(1,), (1,)]
 
 
 def test_packing_refuses_a_padded_prompt() -> None:

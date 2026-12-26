@@ -146,6 +146,41 @@ def test_a_negative_stratum_power_draws_only_present_strata() -> None:
     assert sampler.anchor(np.random.default_rng(0))[2] < 100
 
 
+def test_a_stratum_of_one_decision_is_drawn_too() -> None:
+    sampler = CorpusSampler([build_index([_episode(65)])], power=0.5)
+    probabilities = sampler.probabilities
+    assert probabilities[Event.ENTRY] == pytest.approx(8 / 9)
+    assert probabilities[Event.ORDINARY] == pytest.approx(1 / 9)
+
+
+def test_anchors_follow_the_stratum_weights_and_each_stratums_episodes() -> None:
+    crossing = _episode(20)
+    crossing.aux[1::2, FLOOR_AUX] = 1
+    shards = [[_episode(70), crossing], [_episode(8, floor=1), _episode(66)]]
+    sampler = CorpusSampler([build_index(episodes) for episodes in shards], power=0.5)
+    surface, below = Event.ENTRY, len(Event) + Event.ENTRY
+    members = {
+        surface: [(0, 0), (0, 1), (1, 1)],
+        Event.ORDINARY: [(0, 0), (1, 1)],
+        below: [(0, 1), (1, 0)],
+    }
+    drawn = collections.Counter[tuple[int, int, int]]()
+    rng, draws = np.random.default_rng(0), 1_000
+    for _ in range(draws):
+        shard, episode, decision = sampler.anchor(rng)
+        e = shards[shard][episode]
+        strata = decision_strata(aux=e.aux, reward=e.reward, done=e.done)
+        drawn[int(strata[decision]), shard, episode] += 1
+    assert drawn == {
+        (stratum, *member): pytest.approx(
+            draws * cast(float, sampler.probabilities[stratum]) / len(episodes),
+            abs=0.04 * draws,
+        )
+        for stratum, episodes in members.items()
+        for member in episodes
+    }
+
+
 def test_episodes_are_drawn_uniformly_within_a_stratum() -> None:
     long, short = _episode(1_000), _episode(70)
     index = build_index([long, short])
@@ -460,11 +495,22 @@ def test_counts_pad_to_their_multiple_with_inert_jobs_and_frames(
         assert len(media.aux) - frames < 8
         assert len(media.job_at) - jobs < 8
         for name in ("cells", "aux", *(f.name for f in _JOB_FIELDS)):
-            limit = frames if name in {"cells", "aux"} else jobs
-            head = cast("torch.Tensor", getattr(media, name))[:limit]
-            assert torch.equal(head, cast("torch.Tensor", getattr(original, name))), (
-                name
-            )
+            framed = name in {"cells", "aux"}
+            limit = frames if framed else jobs
+            values = cast("torch.Tensor", getattr(media, name))
+            assert len(values) == len(media.aux if framed else media.job_at), name
+            assert torch.equal(
+                values[:limit],
+                cast("torch.Tensor", getattr(original, name)),
+            ), name
+        for zeros in (
+            media.cells[frames:],
+            media.aux[frames:],
+            media.job_at[jobs:],
+            media.job_reward[jobs:],
+            media.job_done[jobs:],
+        ):
+            assert not zeros.any()
         assert media.job_is_start[jobs:].all()
         assert (media.job_memory[jobs:] == -1).all()
         assert (media.job_next[jobs:] == -1).all()
@@ -494,6 +540,90 @@ def test_eval_spans_weigh_every_decision_to_the_natural_mix(tmp_path: Path) -> N
     assert drawn[0] / sum(drawn.values()) > 0.2
     counts = index.counts().double()
     assert total == pytest.approx(float(counts.sum()), rel=0.02)
+
+
+def test_a_spans_weight_inverts_its_strata_drawing_mass(tmp_path: Path) -> None:
+    episodes = [_episode(65, split=1)]
+    spans = EvalSpans(
+        EvalSpans.Config(spans=60, span_decisions=32),
+        indexes=[build_index(episodes)],
+        cache=_cache(tmp_path, episodes),
+        t_g=72,
+        s_max=4,
+        windows=1,
+    )
+    masses = {0: 32 * 64**-0.5, 32: 32 * 64**-0.5, 64: 1.0}
+    assert {s.first: s.weight for s in spans.drawn} == {
+        first: pytest.approx(sum(masses.values()) / (60 * mass))
+        for first, mass in masses.items()
+    }
+
+
+def test_eval_spans_score_every_drawn_target_whatever_the_segments_a_window_takes(
+    tmp_path: Path,
+) -> None:
+    episodes = [_episode(4, tag=t, split=1) for t in range(6)]
+    spans = EvalSpans(
+        EvalSpans.Config(spans=20, span_decisions=8),
+        indexes=[build_index(episodes)],
+        cache=_cache(tmp_path, episodes),
+        t_g=64,
+        s_max=2,
+        windows=3,
+    )
+    scored = 0.0
+    for index in range(len(spans)):
+        batch, _, weight = spans.micro_batch(index)
+        assert batch.kind.shape == (3, 64)
+        scored += float(weight[batch.kind == Kind.ACT].sum())
+    drawn = sum(span.weight * span.length for span in spans.drawn)
+    assert scored == pytest.approx(drawn)
+
+
+def test_a_span_follows_as_much_history_as_its_window_holds(tmp_path: Path) -> None:
+    episodes = [_episode(40, split=1)]
+    spans = EvalSpans(
+        EvalSpans.Config(spans=20, span_decisions=8),
+        indexes=[build_index(episodes)],
+        cache=_cache(tmp_path, episodes),
+        t_g=32,
+        s_max=1,
+        windows=1,
+    )
+    for index, span in enumerate(spans.drawn):
+        batch, _, _ = spans.micro_batch(index)
+        end = span.first + span.length
+        whole, cut = 1 + 2 * end, 2 * min(end - 1, 32 // 2)
+        positions = int((batch.kind != Kind.PAD).sum())
+        assert positions == (whole if whole <= 32 else cut)
+
+
+def test_a_span_may_fill_its_window_exactly(tmp_path: Path) -> None:
+    episodes = [_episode(8, split=1)]
+    spans = EvalSpans(
+        EvalSpans.Config(spans=1, span_decisions=8),
+        indexes=[build_index(episodes)],
+        cache=_cache(tmp_path, episodes),
+        t_g=17,
+        s_max=1,
+        windows=1,
+    )
+    batch, _, weight = spans.micro_batch(0)
+    assert batch.kind[0, 0] == Kind.START
+    assert (weight == 1).all()
+
+
+def test_spans_of_one_decision_are_drawn(tmp_path: Path) -> None:
+    episodes = [_episode(3, split=1)]
+    spans = EvalSpans(
+        EvalSpans.Config(spans=20, span_decisions=1),
+        indexes=[build_index(episodes)],
+        cache=_cache(tmp_path, episodes),
+        t_g=16,
+        s_max=4,
+        windows=1,
+    )
+    assert {(s.first, s.length) for s in spans.drawn} == {(0, 1), (1, 1), (2, 1)}
 
 
 def test_eval_spans_tile_each_episode_from_its_first_decision(tmp_path: Path) -> None:
@@ -597,8 +727,8 @@ def test_eval_spans_score_each_episodes_first_frame_in_its_first_span(
 
 @pytest.mark.parametrize(
     ("spans", "span_decisions", "reason"),
-    [(4, 16, "span_decisions"), (0, 8, "spans=0")],
-    ids=("longer-than-a-window", "no-spans"),
+    [(4, 16, "span_decisions"), (4, 0, "span_decisions=0"), (0, 8, "spans=0")],
+    ids=("longer-than-a-window", "empty", "no-spans"),
 )
 def test_eval_spans_reject_a_draw_that_cannot_be_scored(
     tmp_path: Path,
@@ -705,6 +835,58 @@ def test_training_split_scores_fixed_training_spans_then_validation_again(
         assert set(_packed(batch).cells[:, 0, 0].tolist()) <= {0, 9}
 
 
+def test_training_spans_are_drawn_from_every_training_episode(tmp_path: Path) -> None:
+    spans = EvalSpans.Config(spans=60, span_decisions=7)
+    stream = _stream(_corpus(tmp_path), train_spans=spans)
+    assert stream.train_spans is not None
+    lengths = {(0, 0): 40, (0, 1): 9, (1, 0): 30}
+    assert {(s.shard, s.episode, s.first) for s in stream.train_spans.drawn} == {
+        (*episode, first)
+        for episode, length in lengths.items()
+        for first in range(0, length, 7)
+    }
+
+
+def test_a_stream_checkpointed_before_it_serves_resumes_where_it_would_begin(
+    tmp_path: Path,
+) -> None:
+    root = _corpus(tmp_path)
+    fresh = _stream(root).state_dict()
+    assert fresh["batches"] == 0
+    stream = _stream(root)
+    stream.load_state_dict({**fresh, "batches": 5})
+    assert stream.state_dict()["batches"] == 5
+
+
+def test_a_stream_serves_the_smallest_geometry(tmp_path: Path) -> None:
+    stream = _stream(_corpus(tmp_path), windows=1, s_max=1, t_g=2, cached_decisions=1)
+    (batch,) = _take(stream, 1)
+    assert _packed(batch).kind.shape == (1, 2)
+
+
+def test_a_stream_serves_its_configured_device(tmp_path: Path) -> None:
+    assert _stream(_corpus(tmp_path), device="meta").device == torch.device("meta")
+
+
+@pytest.mark.parametrize("initialized", [False, True], ids=["alone", "rank-1-of-3"])
+def test_a_stream_splits_validation_spans_among_the_processs_ranks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    initialized: bool,
+) -> None:
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 3)
+    spans = EvalSpans.Config(spans=6, span_decisions=4)
+    stream = _stream(_corpus(tmp_path), validation=spans)
+    validation = stream.validation
+    assert isinstance(validation, EvalSpans)
+    expected = (1, 3) if initialized else (0, 1)
+    assert stream.rank == expected[0]
+    assert (validation.rank, validation.world) == expected
+
+
 def test_prefetch_thread_pins_on_the_consumers_gpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -730,7 +912,10 @@ def test_prefetch_thread_pins_on_the_consumers_gpu(
     ready: queue.Queue[_Item | BaseException | None] = queue.Queue()
     prefetch._fill(ready, threading.Event(), 0)
     assert current == [torch.device("cuda", 3)]
-    assert ready.qsize() == 2
+    item, end = ready.get_nowait(), ready.get_nowait()
+    assert isinstance(item, tuple)
+    assert isinstance(item[0], PackedBatch)
+    assert end is None
 
 
 @pytest.mark.parametrize(
@@ -764,11 +949,16 @@ def test_a_shard_holding_both_splits_is_refused(tmp_path: Path) -> None:
         _stream(tmp_path)
 
 
-def test_a_corpus_without_validation_shards_is_refused(tmp_path: Path) -> None:
-    train = tmp_path / "train" / "0" / "w0"
-    train.mkdir(parents=True)
-    line = write_shard(train, index=0, episodes=[_episode(4)], provenance={})
-    write_corpus(tmp_path / "corpora" / "tiny.json", entries=[(train, line)])
+@pytest.mark.parametrize("split", [0, 1], ids=["training-only", "validation-only"])
+def test_a_corpus_without_shards_of_both_splits_is_refused(
+    tmp_path: Path,
+    split: int,
+) -> None:
+    shards = tmp_path / "w0"
+    shards.mkdir()
+    episodes = [_episode(4, split=split)]
+    line = write_shard(shards, index=0, episodes=episodes, provenance={})
+    write_corpus(tmp_path / "corpora" / "tiny.json", entries=[(shards, line)])
     with pytest.raises(ValueError, match="needs training and validation shards"):
         _stream(tmp_path)
 
@@ -792,8 +982,15 @@ def test_a_split_of_replay_shards_is_served_by_replay_alone(
         with pytest.raises(ValueError, match="mixes frame and replay shards"):
             _stream(root)
         return
-    stream = _stream(root)
-    assert isinstance(stream.train_cache, ReplayCache)
+    stream = _stream(
+        root,
+        cached_decisions=50,
+        replay_block_decisions=8,
+        replay_cached_episodes=3,
+    )
+    cache = stream.train_cache
+    assert isinstance(cache, ReplayCache)
+    assert (cache.capacity, cache.block_decisions, cache.cached_episodes) == (50, 8, 3)
     assert isinstance(stream.eval_cache, EpisodeCache)
 
 

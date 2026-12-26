@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypedDict, cast
+from functools import partial
+from pathlib import Path
+from typing import TypedDict, cast
 from unittest import mock
 
+import hashlib
+import inspect
 import json
 import math
+import platform
 
 from configgle import Makeable, PartialConfig
-from treekle import json_loads
+from treekle import ReadError, json_loads
 
 import pytest
 import torch
 
 from priml.baselines.oscillator.adaptation import (
     LastObservation,
+    ObservedGeometry,
     ObservedNeuralForecast,
 )
 from priml.baselines.oscillator.hidden import HiddenData, HiddenDomain
@@ -25,6 +31,7 @@ from priml.baselines.oscillator.regime_benchmark import (
     RegimeBenchmark,
     RegimeCampaign,
     RegimeFamily,
+    RegimeReport,
     RegimeRun,
 )
 from priml.baselines.oscillator.regimes import (
@@ -32,14 +39,11 @@ from priml.baselines.oscillator.regimes import (
     EvaluatorEpisodes,
     Observation,
     ObservedWindows,
+    PositionObservation,
     RegimeData,
     RegimeDynamics,
 )
 from priml.testing.golden import assert_pprint_golden
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 class _Evidence(TypedDict):
@@ -117,6 +121,108 @@ def test_run_preserves_rng_and_threads_and_resume_keeps_evidence(
         study.run(tmp_path / "run")
 
 
+def test_each_fit_sees_both_splits_the_declared_threads_and_its_own_seed(
+    tmp_path: Path,
+) -> None:
+    cfg = _small_study()
+    cfg.threads = 2
+    seen: list[tuple[int, int, float, int, int]] = []
+    record = partial(_record_fit, seen=seen)
+    with (
+        mock.patch.object(LastObservation, "fit", side_effect=record),
+        pytest.raises(RuntimeError, match="failed"),
+    ):
+        cfg.make().run(tmp_path / "run")
+    assert seen == [(7, 3, 0.05, 2, 13), (7, 3, 0.05, 2, 17)]
+
+
+def _record_fit(
+    train: ObservedWindows,
+    *,
+    validation: ObservedWindows,
+    dynamics: RegimeDynamics,
+    seen: list[tuple[int, int, float, int, int]],
+) -> dict[str, int | float]:
+    seen.append(
+        (
+            len(train.media),
+            len(validation.media),
+            dynamics.config.step_size,
+            torch.get_num_threads(),
+            torch.initial_seed(),
+        ),
+    )
+    return {}
+
+
+def test_a_run_saves_its_report_protocol_and_provenance(tmp_path: Path) -> None:
+    study = _small_study().make()
+    directory = tmp_path / "nested" / "run"
+    report = study.run(directory)
+    assert json_loads((directory / "results.json").read_text(), RegimeReport) == report
+    protocol = study.config.pformat(hide_default_values=False)
+    assert (directory / "protocol.txt").read_text().rstrip() == protocol
+    manifest = report["manifest"]
+    sources = cast("dict[str, str]", manifest.pop("source_sha256"))
+    assert manifest == {
+        "config_sha256": hashlib.sha256(protocol.encode()).hexdigest(),
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "platform": platform.platform(),
+        "threads": 1,
+    }
+    source = Path(inspect.getfile(RegimeBenchmark)).read_bytes()
+    assert sources["priml/baselines/oscillator/regime_benchmark.py"] == (
+        hashlib.sha256(source).hexdigest()
+    )
+    assert (report["experiment"], report["phase"]) == ("small", "development")
+    assert (report["train_episodes"], report["validation_episodes"]) == (7, 3)
+
+
+def test_recorded_attempts_match_an_independent_evaluation(tmp_path: Path) -> None:
+    cfg = _small_study()
+    cfg.scoring_episodes = 5
+    study = cfg.make()
+    report = study.run(tmp_path / "run")
+    data = cfg.data.make()
+    train = data.sample(count=7, seed=cfg.train_seed)
+    scale = train.states[:5, 0, 0].std(correction=0)
+    assert report["scoring_variance"] == float(scale.square())
+    method = LastObservation.Config().make()
+    fit = method.fit(train.windows, validation=train.windows, dynamics=data.dynamics)
+    families = study.evaluate(method, data=data, scale=scale)
+    for run, seed in zip(report["runs"], (13, 17), strict=True):
+        assert 0 < run["elapsed_seconds"] < 60
+        assert run == {
+            "run_id": f"dlinear--{seed}",
+            "method": "dlinear",
+            "seed": seed,
+            "status": "complete",
+            "error": None,
+            "fit": fit,
+            "families": families,
+            "elapsed_seconds": run["elapsed_seconds"],
+        }
+
+
+def test_resume_fits_only_the_missing_attempts(tmp_path: Path) -> None:
+    study = _small_study().make()
+    study.run(tmp_path / "run")
+    kept = tmp_path / "run" / "dlinear--13.json"
+    before = kept.read_bytes()
+    (tmp_path / "run" / "dlinear--17.json").unlink()
+    with mock.patch.object(
+        LastObservation,
+        "fit",
+        autospec=True,
+        side_effect=LastObservation.fit,
+    ) as fit:
+        report = study.run(tmp_path / "run", resume=True)
+    assert fit.call_count == 1
+    assert kept.read_bytes() == before
+    assert [run["seed"] for run in report["runs"]] == [13, 17]
+
+
 def test_changed_manifest_and_unplanned_attempts_cannot_resume(tmp_path: Path) -> None:
     cfg = _small_study()
     cfg.make().run(tmp_path / "run")
@@ -146,6 +252,15 @@ def test_wrong_retained_identity_cannot_resume(tmp_path: Path) -> None:
     path.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="identity"):
         cfg.make().run(tmp_path / "run", resume=True)
+
+
+def test_a_truncated_retained_record_cannot_resume(tmp_path: Path) -> None:
+    study = _small_study().make()
+    study.run(tmp_path / "run")
+    path = tmp_path / "run" / "dlinear--13.json"
+    path.write_text('{"run_id": "dlinear--13"}')
+    with pytest.raises(ReadError, match="method"):
+        study.run(tmp_path / "run", resume=True)
 
 
 def test_failed_attempt_is_retained_and_never_gets_a_finite_score(
@@ -219,6 +334,7 @@ def test_nonfinite_fit_diagnostics_invalidate_the_attempt(tmp_path: Path) -> Non
 
 def test_position_scores_do_not_reward_an_extra_velocity_channel() -> None:
     cfg = _small_study()
+    cfg.development[0].domain = DynamicsDomain.Config(stiffness=(3.0, 4.0))
     study = cfg.make()
     data = cfg.data.make()
     windows = data.sample(count=3, seed=73).windows
@@ -243,6 +359,10 @@ def test_position_scores_do_not_reward_an_extra_velocity_channel() -> None:
     episode = data.sample(count=3, seed=family.seed, domain=family.domain)
     target = episode.states[:, cfg.data.seq_len :, 0]
     assert scores["zero_scaled_mse"] == (target / 2).square().mean(1).tolist()
+    last_position = episode.states[:, cfg.data.seq_len - 1, :1]
+    errors = ((last_position - target) / 2).square()
+    assert scores["scaled_mse"] == errors.mean(1).tolist()
+    assert scores["horizon_scaled_mse"] == errors.mean(0).tolist()
 
 
 def test_reference_continuation_must_match_targets() -> None:
@@ -328,6 +448,107 @@ def test_seed_average_and_paired_bootstrap_keep_episode_unit() -> None:
     ]
 
 
+def test_families_weigh_equally_and_intervals_resample_their_episodes() -> None:
+    cfg = _two_family_study()
+    records = _records(cfg)
+    for record in records:
+        narrow, wide = record["families"]["narrow"], record["families"]["wide"]
+        narrow["scaled_mse"], wide["scaled_mse"] = [1.0, 3.0], [5.0] * 3
+        narrow["zero_scaled_mse"], wide["zero_scaled_mse"] = [8.0, 0.0], [10.0] * 3
+    (row,) = cfg.make().summarize(records)
+    assert row == {
+        "method": "dlinear",
+        "status": "complete",
+        "scaled_mse": ((1 + 3) / 2 + 5) / 2,
+        "interval": [(1 + 5) / 2, (3 + 5) / 2],
+        "families": {"narrow": (1 + 3) / 2, "wide": 5},
+        "skill": {"narrow": 1 - 2 / 4, "wide": 1 - 5 / 10},
+        "independent_episodes": 2 + 3,
+        "model_seeds": 2,
+    }
+
+
+def _two_family_study() -> RegimeBenchmark.Config:
+    cfg = _small_study()
+    cfg.resamples = 400
+    cfg.development = [
+        RegimeFamily.Config(name="narrow", seed=1, episodes=2),
+        RegimeFamily.Config(name="wide", seed=2, episodes=3),
+    ]
+    return cfg
+
+
+def test_comparisons_pair_episodes_and_change_sign_with_their_direction() -> None:
+    cfg = _two_family_study()
+    control = ObservedRecipe.Config(name="control", method=LastObservation.Config())
+    cfg.recipes.append(control)
+    cfg.comparisons = [("control", "dlinear"), ("dlinear", "control")]
+    records = _records(cfg)
+    for record in records:
+        errors = [3.0, 3.0] if record["method"] == "control" else [1.0, 3.0]
+        record["families"]["narrow"]["scaled_mse"] = errors
+    ahead, behind = cfg.make().compare(records)
+    assert (ahead["method"], ahead["reference"]) == ("control", "dlinear")
+    assert ahead.get("scaled_mse_difference") == ((2 + 0) / 2 + 0) / 2
+    assert ahead.get("interval") == [0 / 2, 2 / 2]
+    assert behind.get("scaled_mse_difference") == -((2 + 0) / 2 + 0) / 2
+    assert behind.get("interval") == [-2 / 2, 0 / 2]
+
+
+def test_one_failed_seed_fails_only_its_own_method() -> None:
+    cfg = _small_study()
+    control = ObservedRecipe.Config(name="control", method=LastObservation.Config())
+    control.seeds = [19]
+    third = ObservedRecipe.Config(name="third", method=LastObservation.Config())
+    third.seeds = [23]
+    cfg.recipes += [control, third]
+    cfg.comparisons = [("dlinear", "control"), ("control", "third")]
+    records = _records(cfg)
+    records[1].update(status="failed", error="RuntimeError: fit failed", families={})
+    study = cfg.make()
+    failed, *others = study.summarize(records)
+    assert failed == {"method": "dlinear", "status": "failed", "scaled_mse": None}
+    assert [(row["method"], row["status"]) for row in others] == [
+        ("control", "complete"),
+        ("third", "complete"),
+    ]
+    lost, kept = study.compare(records)
+    assert lost == {"method": "dlinear", "reference": "control", "status": "failed"}
+    assert kept["status"] == "complete"
+
+
+def test_a_failed_attempt_does_not_excuse_later_tampering() -> None:
+    cfg = _small_study()
+    records = _records(cfg)
+    records[0].update(status="failed", error="RuntimeError: fit failed", families={})
+    records[1]["families"]["in_domain"]["scaled_mse"][0] = -1.0
+    with pytest.raises(ValueError, match="episode errors"):
+        cfg.make().summarize(records)
+
+
+def test_averages_keep_the_precision_of_the_recorded_errors() -> None:
+    cfg = _small_study()
+    records = _records(cfg)
+    for record in records:
+        record["families"]["in_domain"]["scaled_mse"] = [0.1] * 3
+    (row,) = cfg.make().summarize(records)
+    exact = pytest.approx(0.1, rel=1e-12)
+    assert row["scaled_mse"] == exact
+    assert row.get("interval") == [exact, exact]
+
+
+def test_perfect_instant_attempts_are_valid_evidence() -> None:
+    cfg = _small_study()
+    records = _records(cfg)
+    for record in records:
+        record["elapsed_seconds"] = 0.0
+        scores = record["families"]["in_domain"]
+        scores["scaled_mse"] = [0.0] * 3
+        scores["horizon_scaled_mse"] = [0.0] * 5
+    (row,) = cfg.make().summarize(records)
+    assert (row["scaled_mse"], row.get("skill")) == (0.0, {"in_domain": 1.0})
+
+
 @pytest.mark.parametrize(
     ("tamper", "message"),
     [
@@ -336,12 +557,15 @@ def test_seed_average_and_paired_bootstrap_keep_episode_unit() -> None:
         ("identity", "invalid identity"),
         ("status", "invalid identity"),
         ("elapsed", "invalid identity"),
+        ("negative_elapsed", "invalid identity"),
         ("families", "planned families"),
         ("horizon", "episode errors"),
         ("episodes", "episode errors"),
         ("zero", "episode errors"),
         ("negative", "episode errors"),
         ("nonfinite", "episode errors"),
+        ("nonfinite_horizon", "episode errors"),
+        ("negative_zero", "episode errors"),
         ("error", "planned families"),
     ],
 )
@@ -361,6 +585,12 @@ def test_summary_rejects_incomplete_or_tampered_evidence(
         records[0]["status"] = "unknown"
     elif tamper == "elapsed":
         records[0]["elapsed_seconds"] = math.inf
+    elif tamper == "negative_elapsed":
+        records[0]["elapsed_seconds"] = -0.5
+    elif tamper == "nonfinite_horizon":
+        records[0]["families"]["in_domain"]["horizon_scaled_mse"][-1] = math.nan
+    elif tamper == "negative_zero":
+        records[0]["families"]["in_domain"]["zero_scaled_mse"][-1] = -1.0
     elif tamper == "families":
         records[0]["families"]["extra"] = records[0]["families"]["in_domain"]
     elif tamper == "horizon":
@@ -381,24 +611,92 @@ def test_summary_rejects_incomplete_or_tampered_evidence(
 
 def test_campaign_runs_and_resumes_each_condition(tmp_path: Path) -> None:
     cfg = RegimeCampaign.Config(studies=[_small_study()])
+    first = cfg.make().run(tmp_path / "nested" / "campaign")
+    assert [report["experiment"] for report in first] == ["small"]
+    saved = (tmp_path / "nested" / "campaign" / "results.json").read_text()
+    assert json_loads(saved, list[RegimeReport]) == first
+    assert cfg.make().run(tmp_path / "nested" / "campaign", resume=True) == first
+
+
+def test_a_condition_added_to_a_campaign_starts_fresh_on_resume(tmp_path: Path) -> None:
+    cfg = RegimeCampaign.Config(studies=[_small_study()])
     first = cfg.make().run(tmp_path / "campaign")
-    assert cfg.make().run(tmp_path / "campaign", resume=True) == first
+    added = _small_study()
+    added.experiment_name = "added"
+    cfg.studies.append(added)
+    both = cfg.make().run(tmp_path / "campaign", resume=True)
+    assert both[0] == first[0]
+    assert [report["experiment"] for report in both] == ["small", "added"]
+
+
+def test_a_new_campaign_never_reuses_a_directory(tmp_path: Path) -> None:
+    with pytest.raises(FileExistsError):
+        RegimeCampaign.Config(studies=[_small_study()]).make().run(tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_campaign_conditions_need_distinct_names() -> None:
+    unnamed = _small_study()
+    unnamed.experiment_name = ""
     with pytest.raises(ValueError, match="distinct"):
         RegimeCampaign.Config().make()
-    cfg.studies *= 2
-    with pytest.raises(ValueError, match="distinct"):
-        cfg.make()
+    for studies in ([_small_study()] * 2, [_small_study(), unnamed]):
+        with pytest.raises(ValueError, match="distinct"):
+            RegimeCampaign.Config(studies=studies).make()
+
+
+def test_directories_default_to_the_configured_locations(tmp_path: Path) -> None:
+    study = _small_study()
+    study.working_dir = tmp_path / "study"
+    study.make().run()
+    assert (tmp_path / "study" / "results.json").is_file()
+    campaign = RegimeCampaign.Config(studies=[_small_study()])
+    campaign.working_dir = tmp_path / "campaign"
+    campaign.make().run()
+    assert (tmp_path / "campaign" / "small" / "results.json").is_file()
+
+
+def test_the_smallest_budgets_and_every_valid_stream_are_accepted() -> None:
+    cfg = _small_study()
+    cfg.train_episodes = cfg.validation_episodes = cfg.scoring_episodes = 1
+    cfg.resamples = cfg.threads = cfg.development[0].episodes = 1
+    cfg.train_seed, cfg.validation_seed = 0, 2**32 - 1
+    cfg.recipes[0].seeds = [0, 2**32 - 1]
+    cfg.make()
+    for seed in (0, 2**32 - 1):
+        assert RegimeFamily.Config(seed=seed, episodes=1).make().config.seed == seed
+
+
+def test_study_geometry_reaches_every_recipe_that_declares_it() -> None:
+    cfg = _small_study()
+    assert isinstance(cfg.data, RegimeData.Config)
+    cfg.data.observation = PositionObservation.Config()
+    neural = ObservedRecipe.Config(
+        name="neural",
+        method=ObservedNeuralForecast.Config(),
+    )
+    cfg.recipes.append(neural)
+    _, finalized = cfg.copy_tree().finalize().recipes
+    assert isinstance(finalized.method, ObservedGeometry)
+    method = finalized.method
+    assert (method.seq_len, method.pred_len, method.channels) == (11, 5, 1)
 
 
 @pytest.mark.parametrize(
     ("field", "value"),
     [
         ("train_episodes", 0),
+        ("validation_episodes", 0),
+        ("scoring_episodes", 0),
         ("resamples", 0),
+        ("threads", 0),
         ("scoring_episodes", 8),
         ("phase", "other"),
         ("phase", "audit"),
+        ("development", []),
         ("validation_seed", 1101),
+        ("train_seed", -1),
+        ("train_seed", 2**32),
     ],
 )
 def test_invalid_budgets_phases_and_streams_fail(field: str, value: object) -> None:
@@ -414,17 +712,66 @@ def test_invalid_recipe_family_and_comparison_declarations_fail() -> None:
     with pytest.raises(ValueError, match="distinct"):
         cfg.make()
     cfg = _small_study()
-    cfg.comparisons = [("missing", "dlinear")]
-    with pytest.raises(ValueError, match="comparisons"):
+    cfg.recipes = []
+    with pytest.raises(ValueError, match="distinct"):
         cfg.make()
-    with pytest.raises(ValueError, match="Recipes"):
-        ObservedRecipe.Config(seeds=[13, 13]).make()
-    with pytest.raises(ValueError, match="families"):
-        RegimeFamily.Config(episodes=0).make()
+    cfg = _small_study()
+    cfg.audit = [RegimeFamily.Config(seed=83)]
+    with pytest.raises(ValueError, match="names must be nonempty and distinct"):
+        cfg.make()
+    for method, reference in (
+        ("missing", "dlinear"),
+        ("dlinear", "missing"),
+        ("dlinear", "dlinear"),
+    ):
+        cfg = _small_study()
+        cfg.comparisons = [(method, reference)]
+        with pytest.raises(ValueError, match="comparisons"):
+            cfg.make()
     cfg = _small_study()
     assert isinstance(cfg.data, RegimeData.Config)
     cfg.data.observation = cast("Makeable[Observation]", PartialConfig(torch.clone))
     with pytest.raises(TypeError, match="declare its channels"):
+        cfg.make()
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        ObservedRecipe.Config(name="Upper"),
+        ObservedRecipe.Config(name="control", seeds=[]),
+        ObservedRecipe.Config(name="control", seeds=[13, 13]),
+        ObservedRecipe.Config(name="control", seeds=[-1]),
+        ObservedRecipe.Config(name="control", seeds=[2**32]),
+    ],
+)
+def test_a_study_refuses_an_invalid_recipe(recipe: ObservedRecipe.Config) -> None:
+    cfg = _small_study()
+    cfg.recipes.append(recipe)
+    with pytest.raises(ValueError, match="Recipes"):
+        cfg.make()
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        RegimeFamily.Config(name="Upper"),
+        RegimeFamily.Config(episodes=0),
+        RegimeFamily.Config(seed=-1),
+        RegimeFamily.Config(seed=2**32),
+    ],
+)
+def test_families_need_a_label_episodes_and_a_valid_seed(
+    family: RegimeFamily.Config,
+) -> None:
+    with pytest.raises(ValueError, match="families"):
+        family.make()
+
+
+def test_a_study_refuses_an_invalid_audit_family() -> None:
+    cfg = _small_study()
+    cfg.audit = [RegimeFamily.Config(name="fresh", seed=83, episodes=0)]
+    with pytest.raises(ValueError, match="families"):
         cfg.make()
 
 

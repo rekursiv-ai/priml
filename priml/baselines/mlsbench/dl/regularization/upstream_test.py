@@ -12,6 +12,7 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import pytest
 import torch
@@ -22,7 +23,9 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import Recording
 from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
+from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
@@ -181,10 +184,30 @@ def test_the_pristine_regularizer_raises_and_the_zero_variant_adds_nothing(
     assert torch.equal(zero, torch.tensor(0.0))
 
 
-def test_a_regularizer_that_returns_is_reported(tmp_path: Path) -> None:
+def test_the_zero_term_is_on_the_logits_device() -> None:
+    zero = upstream.no_regularization(
+        torch.nn.Linear(2, 3),
+        torch.ones(2, 3),
+        torch.ones(2, 3, device="meta"),
+        torch.zeros(2),
+        {},
+    )
+    assert zero.device.type == "meta"
+
+
+def test_a_regularizer_that_computes_from_all_it_is_given_is_reported(
+    tmp_path: Path,
+) -> None:
     root = clone(tmp_path)
     script = root / upstream.PRISTINE
-    script.write_text(script.read_text().replace("raise NotImplementedError(", "("))
+    body = REGULARIZATION.splitlines()[1]
+    computed = (
+        "    weights = sum(p.sum() for p in model.parameters())\n"
+        "    progress = config['epoch'] / config['total_epochs']\n"
+        "    loss = F.cross_entropy(outputs, targets) / config['num_classes']\n"
+        "    return weights + inputs.sum() + progress * loss"
+    )
+    script.write_text(script.read_text().replace(body, computed))
     assert not upstream.pristine_raises(root)
 
 
@@ -202,6 +225,16 @@ def test_main_is_traced_with_the_settings_arguments(tmp_path: Path) -> None:
     assert trace.settings["momentum"] == 0.8
     assert trace.settings["weight_decay"] == 5e-4
     assert len(trace.rates) == 200
+    assert {config["num_classes"] for config in trace.configs} == {100}
+
+
+def test_main_is_traced_with_the_classes_of_the_settings_dataset(
+    tmp_path: Path,
+) -> None:
+    root = clone(tmp_path)
+    argv = upstream.setting_argv(root, upstream.SETTING_SCRIPTS["mobilenetv2-fmnist"])
+    trace = upstream.trace_setting(scripts(root)["zero"], argv, classes=10)
+    assert {config["num_classes"] for config in trace.configs} == {10}
 
 
 def test_the_scripts_default_weight_decay_is_zero(tmp_path: Path) -> None:
@@ -245,6 +278,32 @@ def test_the_scripts_regularizer_is_called_with_its_own_argument_order() -> None
     assert seen == [(model, media, logits, label, config)]
 
 
+def batch_sum(
+    model: torch.nn.Module,
+    inputs: torch.Tensor,
+    outputs: torch.Tensor,
+    targets: torch.Tensor,
+    config: dict[str, int],
+) -> torch.Tensor:
+    """Return a term that reads the batch and the epoch."""
+    del model, outputs
+    return inputs.sum() + targets.sum() + config["epoch"]
+
+
+def test_lockstep_hands_the_scripts_regularizer_each_epochs_batch(
+    tmp_path: Path,
+) -> None:
+    root = clone(tmp_path)
+    script, trace = scripts(root)["zero"], traced(root)
+    with mock.patch.object(script, "compute_regularization", batch_sum):
+        record, _ = upstream.upstream_lockstep(script, "x", trace)
+    assert record["lockstep/x/regularization"].tolist() == [
+        (reference.fixed_media(epoch).sum() + reference.fixed_label(epoch).sum()).item()
+        + epoch
+        for epoch in range(reference.STEPS)
+    ]
+
+
 @pytest.mark.parametrize("name", ["zero", "confidence_penalty"])
 def test_lockstep_adds_the_term_to_cross_entropy(tmp_path: Path, name: str) -> None:
     root = clone(tmp_path)
@@ -252,7 +311,15 @@ def test_lockstep_adds_the_term_to_cross_entropy(tmp_path: Path, name: str) -> N
     trace = traced(root)
     record, states = upstream.upstream_lockstep(variants[name], name, trace)
     regularization = record[f"lockstep/{name}/regularization"]
-    assert record[f"lockstep/{name}/loss"].shape == (reference.STEPS,)
+    for index in range(reference.STEPS):
+        torch.testing.assert_close(
+            record[f"lockstep/{name}/loss"][index],
+            torch.nn.functional.cross_entropy(
+                record[f"lockstep/{name}/logits"][index],
+                reference.fixed_label(index),
+            )
+            + regularization[index],
+        )
     assert (regularization == 0).all() == (name == "zero")
     assert record[f"lockstep/{name}/context"].tolist() == [
         [reference.CLASSES, 0, reference.EPOCHS],
@@ -260,6 +327,35 @@ def test_lockstep_adds_the_term_to_cross_entropy(tmp_path: Path, name: str) -> N
     ]
     assert len(states) == reference.STEPS
     assert not torch.equal(states[0]["fc.weight"], states[1]["fc.weight"])
+
+
+def test_lockstep_trains_on_the_cpu_and_not_at_all_at_a_traced_rate_of_zero(
+    tmp_path: Path,
+) -> None:
+    script = scripts(clone(tmp_path))["zero"]
+    task = vision_upstream.narrowed(script, upstream.Script)
+    training = Recording(task.train_epoch)
+    trace = vision_upstream.MainTrace(
+        rates=[0.5, 0.0],
+        settings=dict.fromkeys(reference.HYPERPARAMETERS, 0.0) | {"lr": 0.5},
+    )
+    with mock.patch.object(script, "train_epoch", training):
+        _, states = upstream.upstream_lockstep(script, "zero", trace)
+    assert [args[4] for args, _ in training.calls] == [torch.device("cpu")] * 2
+    assert mismatches(states[0], states[1]) == []
+
+
+def test_a_settings_arch_is_the_network_that_is_built(tmp_path: Path) -> None:
+    root = clone(tmp_path)
+    script, trace = scripts(root)["zero"], traced(root)
+    building = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", building):
+        upstream.tiny_network(script, "vgg16bn")
+        upstream.upstream_lockstep(script, "zero", trace, arch="mobilenetv2")
+    assert building.calls == [
+        (("vgg16bn", reference.CLASSES), {}),
+        (("mobilenetv2", reference.CLASSES), {}),
+    ]
 
 
 def test_with_epochs_replaces_only_the_horizon() -> None:
@@ -298,7 +394,12 @@ def test_each_regularizer_runs_on_a_settings_tiny_network(tmp_path: Path) -> Non
     record = upstream.upstream_setting_regularizers(variants, "s", model)
     assert {k.split("/")[3] for k in record} == set(upstream.EDITED)
     assert all(k.startswith("settings/s/regularizer/") for k in record)
-    assert record["settings/s/regularizer/orthogonal_reg/parameters_grad"].abs().sum()
+    grads = record["settings/s/regularizer/orthogonal_reg/parameters_grad"]
+    assert grads.shape == (
+        len(PROBE_EPOCHS),
+        sum(p.numel() for p in model.parameters()),
+    )
+    assert grads.abs().sum()
     for name, value in model.state_dict().items():
         assert torch.equal(value, before[name]), name
 
@@ -318,7 +419,10 @@ def test_the_record_holds_every_regularizer_and_the_recipe(tmp_path: Path) -> No
     )
     assert record["schedule/lr"].shape == (200,)
     assert record["optimizer/settings"].shape == (len(reference.HYPERPARAMETERS),)
-    assert {"draws/exp000", "best/accuracy", "lockstep/zero/probe"} <= record.keys()
+    assert "lockstep/zero/probe" in record
+    assert record["draws/exp000"] is trace.draws
+    assert record["best/accuracy"].dtype == torch.float64
+    assert record["best/accuracy"].item() == trace.best
 
 
 if __name__ == "__main__":

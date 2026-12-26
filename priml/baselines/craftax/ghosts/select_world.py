@@ -75,7 +75,7 @@ def main() -> int:
     ranking = rank(played, evaluations=evaluations)
     for name, arm, _ in tiers:
         print(_table(name, arm=arm, played=played[name], evaluated=evaluations[name]))
-    print("| world | distance |\n| ---: | ---: |")
+    print("\n| world | distance |\n| ---: | ---: |")
     print("\n".join(f"| {seed} | {total:.4f} |" for seed, total in ranking))
     print(f"\nWorld {ranking[0][0]}. Written to {output}.")
     choice = Choice(

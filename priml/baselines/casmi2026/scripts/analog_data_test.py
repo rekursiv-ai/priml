@@ -105,11 +105,11 @@ def test_analog_writer_retains_all_rows_numeric_graphs_and_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _analog_boundary(monkeypatch)
-    request, output = tmp_path / "input.parquet", tmp_path / "analog"
+    request, output = tmp_path / "input.parquet", tmp_path / "nested" / "analog"
     values = ["input", "invalid", "input", "chain"]
     formulas = ["C2H5NO", None, "C2H5NO", "CH3N"]
     parquet.write_table(
-        Table.from_pydict({"smiles": values, "formula": formulas}),
+        Table.from_pydict({"sid": [0, 1, 2, 3], "smiles": values, "formula": formulas}),
         request,
     )
     analog_data.prepare_analog(request, output=output, version=IDENTITY_RDKIT)
@@ -175,6 +175,8 @@ def test_analog_writer_retains_all_rows_numeric_graphs_and_provenance(
     }
     with pytest.raises(FileExistsError):
         analog_data.prepare_analog(request, output=output, version=IDENTITY_RDKIT)
+    with pytest.raises(ValueError, match="aliases protected input"):
+        analog_data.prepare_analog(request, output=request, version=IDENTITY_RDKIT)
     parquet.write_table(Table.from_pydict({"smiles": [], "formula": []}), request)
     analog_data.prepare_analog(
         request,

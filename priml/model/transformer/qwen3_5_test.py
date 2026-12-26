@@ -25,7 +25,7 @@ from priml.model.attention.kvcache import alloc_layer_cache
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import DepthIndex, LayerCache
 from priml.model.generate import generate
-from priml.model.norm import CenteredRMSNorm, Qwen35RMSNormGated
+from priml.model.norm import CenteredRMSNorm, RMSNormGated
 from priml.model.special import TiedLinear
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import (
@@ -101,7 +101,7 @@ def test_from_hf_reads_float_fields_as_floats() -> None:
     assert isinstance(config.norm, CenteredRMSNorm.Config)
     assert isinstance(delta.norm1, CenteredRMSNorm.Config)
     assert isinstance(delta.attn, GatedDeltaNet.Config)
-    assert isinstance(delta.attn.norm, Qwen35RMSNormGated.Config)
+    assert isinstance(delta.attn.norm, RMSNormGated.Config)
     assert delta.attn.delta_rule is torch_delta_rule
     init = full.attn.init_weight
     assert isinstance(init, partial)
@@ -634,6 +634,17 @@ def test_local_load_preserves_source_dtype_and_non_text_policy(
         torch.equal(loaded.state_dict()[name], value.to(dtype=expected_dtype))
         for name, value in native_state.items()
     )
+
+
+def test_local_load_casts_every_weight_to_the_embeddings_dtype(tmp_path: Path) -> None:
+    config, state, _ = _local_checkpoint(source_dtype=torch.bfloat16)
+    state["model.norm.weight"] = state["model.norm.weight"].float()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(state, tmp_path / "pytorch_model.bin")
+
+    loaded = Qwen35.load(tmp_path)
+
+    assert {parameter.dtype for parameter in loaded.parameters()} == {torch.bfloat16}
 
 
 def test_local_load_keeps_strict_state_dict_coverage(tmp_path: Path) -> None:

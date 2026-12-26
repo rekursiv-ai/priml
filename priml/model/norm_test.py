@@ -25,9 +25,8 @@ from priml.model.norm import (
     GroupNorm2d,
     LayerNorm,
     LayerNorm2d,
-    Qwen35RMSNormGated,
-    QwenRMSNorm,
     RMSNorm,
+    RMSNormGated,
 )
 from priml.testing.bfb import assert_bfb_against_golden, fill_parameters
 from priml.testing.golden import assert_pprint_golden
@@ -88,16 +87,18 @@ def test_rmsnorm():
     assert cfg.channels_in == 64
 
 
-def test_qwen_rms_norm_traces_and_stays_on_its_input_device() -> None:
-    config = QwenRMSNorm.Config()
+def test_upcast_rms_norm_traces_and_stays_on_its_input_device() -> None:
+    config = RMSNorm.Config()
+    config.dtype_autocast = torch.float32
     config.channels_in = 3
     inputs = torch.randn(2, 4, 3, requires_grad=True)
     module = config.make()
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
 
 
-def test_unweighted_qwen_norm_keeps_dtype_and_dtype_default_epsilon() -> None:
-    config = QwenRMSNorm.Config()
+def test_unweighted_upcast_norm_keeps_dtype_and_dtype_default_epsilon() -> None:
+    config = RMSNorm.Config()
+    config.dtype_autocast = torch.float32
     config.channels_in = 5
     config.eps = None
     value = torch.ones(2, 3, 5, dtype=torch.float16)
@@ -108,17 +109,20 @@ def test_unweighted_qwen_norm_keeps_dtype_and_dtype_default_epsilon() -> None:
 
 
 @pytest.mark.parametrize("affine", argvalues=[False, True])
-def test_qwen_norm_rejects_an_incorrect_normalized_width(affine: bool) -> None:
-    config = QwenRMSNorm.Config()
+def test_upcast_norm_rejects_an_incorrect_normalized_width(affine: bool) -> None:
+    config = RMSNorm.Config()
+    config.dtype_autocast = torch.float32
     config.channels_in = 5
     config.elementwise_affine = affine
     with pytest.raises(RuntimeError, match="normalized_shape"):
         config.make()(torch.ones(2, 3, 7))
 
 
-def test_qwen_rms_norm_matches_the_formula_in_float32() -> None:
+def test_upcast_rms_norm_matches_the_formula_in_float32() -> None:
     eps = 0.1
-    norm = QwenRMSNorm.Config(5, elementwise_affine=True, eps=eps).make()
+    config = RMSNorm.Config(5, elementwise_affine=True, eps=eps)
+    config.dtype_autocast = torch.float32
+    norm = config.make()
     fill_parameters(norm)
     assert isinstance(norm.weight, nn.Parameter)
     x = torch.randn(2, 3, 5, generator=torch.Generator().manual_seed(4))
@@ -130,8 +134,10 @@ def test_qwen_rms_norm_matches_the_formula_in_float32() -> None:
     torch.testing.assert_close(norm(x), expected.float())
 
 
-def test_qwen_rms_norm_rounds_to_the_input_dtype_before_the_weight() -> None:
-    norm = QwenRMSNorm.Config(5, elementwise_affine=True).make()
+def test_upcast_rms_norm_rounds_to_the_input_dtype_before_the_weight() -> None:
+    config = RMSNorm.Config(5, elementwise_affine=True)
+    config.dtype_autocast = torch.float32
+    norm = config.make()
     x = torch.randn(2, 3, 5, generator=torch.Generator().manual_seed(5))
     out = norm(x.bfloat16())
     # The weight is one, so the output is the bf16-rounded normalized input.
@@ -283,8 +289,8 @@ def test_gated_centered_norm_is_the_centered_norm_times_the_float32_silu_gate() 
         gated(x)
 
 
-def test_gated_qwen_norm_scales_the_normalized_input_by_the_silu_gate() -> None:
-    norm = Qwen35RMSNormGated.Config(channels_in=3).make()
+def test_gated_norm_scales_the_normalized_input_by_the_silu_gate() -> None:
+    norm = RMSNormGated.Config(channels_in=3).make()
     nn.init.normal_(norm.weight)
     x, gate = torch.randn(2, 3), torch.randn(2, 3)
     expected = norm.weight * x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
@@ -296,15 +302,15 @@ def test_gated_qwen_norm_scales_the_normalized_input_by_the_silu_gate() -> None:
 
 
 @pytest.mark.parametrize("eps", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
-def test_gated_qwen_norm_rejects_nonpositive_or_nonfinite_eps(eps: float) -> None:
-    config = Qwen35RMSNormGated.Config(channels_in=3)
+def test_gated_norm_rejects_nonpositive_or_nonfinite_eps(eps: float) -> None:
+    config = RMSNormGated.Config(channels_in=3)
     config.eps = eps
     with pytest.raises(ValueError, match=r"^eps must be finite and positive\.$"):
         config.make()
 
 
-def test_gated_qwen_norm_traces_and_places() -> None:
-    config = Qwen35RMSNormGated.Config(channels_in=8)
+def test_gated_norm_traces_and_places() -> None:
+    config = RMSNormGated.Config(channels_in=8)
     x, gate = torch.randn(3, 8), torch.randn(3, 8)
     assert cost(config, x, keywords={"gate": gate}).params == 8
 

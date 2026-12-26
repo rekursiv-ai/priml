@@ -194,7 +194,7 @@ def read_range(url: str, *, byte_range: str) -> tuple[bytes, str]:
 
     """
     first, last = byte_range.removeprefix("bytes=").split("-")
-    maximum = int(last) - int(first) + 1 if first else int(last)
+    lower, upper = int(first or 0), int(last)
     try:
         with httpx.stream(
             "GET",
@@ -208,15 +208,8 @@ def read_range(url: str, *, byte_range: str) -> tuple[bytes, str]:
             if response.status_code != 206 or match is None:
                 raise RuntimeError("Archive server did not honor the bounded range.")
             start, end, total = (int(match[i]) for i in (1, 2, 3))
-            if (
-                end < start
-                or end >= total
-                or end - start + 1 > maximum
-                or (first and (start != int(first) or end != int(last)))
-                or (
-                    not first and (end != total - 1 or start != max(0, total - maximum))
-                )
-            ):
+            requested = (lower, upper) if first else (max(0, total - upper), total - 1)
+            if (start, end) != requested or start > end or end >= total:
                 raise RuntimeError("Archive range exceeds the requested bound.")
             payload = response.read()
             if len(payload) != end - start + 1:

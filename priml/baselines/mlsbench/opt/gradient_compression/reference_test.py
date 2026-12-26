@@ -71,6 +71,15 @@ def test_each_setting_schedule_and_optimizer_match_the_script(name: str) -> None
     )
 
 
+def test_the_fixed_images_are_exact_and_span_their_range() -> None:
+    images = reference.fixed_images32()
+    assert images.shape == reference.IMAGE_SHAPE
+    eighths = images * 8
+    assert torch.equal(eighths.unique(), torch.arange(-8.0, 9.0))
+    assert eighths.flatten()[:5].tolist() == [-8, -3, 2, 7, -5]
+    assert reference.fixed_test_images().dtype == torch.uint8
+
+
 @pytest.mark.compute_large_fixture
 @pytest.mark.parametrize("name", list(reference.SETTINGS))
 def test_each_setting_network_matches_the_script(name: str) -> None:
@@ -151,13 +160,17 @@ def test_lockstep_hands_back_the_state_after_every_update() -> None:
     assert record["lockstep/signsgd/loss"].shape == (reference.LOCKSTEP_EPOCHS,)
 
 
+def best_at(epochs: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Stand in for the best accuracy: the epochs it is taken over."""
+    return {"best/accuracy": epochs}
+
+
 def test_the_record_joins_every_component(tmp_path: Path) -> None:
     epochs = {"eval/epochs": torch.tensor([1, 2])}
-    best = Returning({"best/accuracy": torch.zeros(2)})
     sides = ScriptedSides(
         {
             reference.eval_epochs_record: Returning(epochs),
-            reference.best_record: best,
+            reference.best_record: best_at,
             reference.metric_record: Keyed("metric"),
             reference.transform_record: Keyed("transform"),
             reference.loader_record: Keyed("loader"),
@@ -168,8 +181,7 @@ def test_the_record_joins_every_component(tmp_path: Path) -> None:
         },
     )
     record = reference.port_record(tmp_path, sides=sides)
-    [((evaluated,), _)] = best.calls
-    assert evaluated is epochs["eval/epochs"]
+    assert record["best/accuracy"].tolist() == [1, 2]
     assert set(record) == {
         "eval/epochs",
         "best/accuracy",

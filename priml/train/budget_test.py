@@ -90,6 +90,17 @@ def test_provenance_records_the_host_and_installed_versions() -> None:
         provenance(packages=["not-an-installed-distribution"])
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_provenance_names_the_accelerator_a_run_used(
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "Fake GPU")
+    accelerator = provenance(packages=[])["accelerator"]
+    assert accelerator == ("Fake GPU" if available else "cpu")
+
+
 @pytest.mark.parametrize("seconds", [0, -1, -math.inf, math.nan])
 def test_reject_invalid_seconds(seconds: float) -> None:
     with pytest.raises(ValueError, match="positive"):
@@ -146,7 +157,9 @@ def test_training_reserve_and_inclusive_deadline() -> None:
         reserve_evaluation_sec=2,
         clock=clock,
     ).make()
-    clock.now += 8
+    clock.now += 7.5
+    assert runtime.training_seconds() == 0.5
+    clock.now += 0.5
     with pytest.raises(TimeoutError, match="training"):
         runtime.training_seconds()
     clock.now += 2
@@ -184,6 +197,7 @@ def test_publication_and_durable_seal_are_charged(
     fsync = os.fsync
 
     def slow_replace(source: str | Path, destination: str | Path) -> None:
+        assert Path(source).parent == Path(destination).parent
         replace(source, destination)
         clock.now += 3
 
@@ -241,7 +255,8 @@ def test_receipt_failure_preserves_workload_exception(
     with pytest.raises(ValueError, match="workload") as caught, runtime:
         raise error
     assert caught.value is error
-    assert any("publication unavailable" in note for note in error.__notes__)
+    [note] = error.__notes__
+    assert "publication unavailable" in note
     assert list(tmp_path.iterdir()) == []
 
 
@@ -280,7 +295,9 @@ def test_interruptible_deadline_interrupts_blocking_work(tmp_path: Path) -> None
         receipt_path=tmp_path / "receipt.json",
     ).make()
     before = signal.getsignal(signal.SIGALRM)
-    with pytest.raises(TimeoutError), runtime, runtime.interruptible():
+    exceeded = pytest.raises(TimeoutError, match="budget exceeded")
+    with exceeded, runtime, runtime.interruptible():
+        assert signal.getitimer(signal.ITIMER_REAL)[0] <= 0.005
         _pause_until_signalled()
     assert signal.getsignal(signal.SIGALRM) is before
     assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
@@ -355,7 +372,7 @@ def test_receipt_is_literal_and_file_then_directory_are_durable(
         original(fd)
 
     monkeypatch.setattr(os, "fsync", observed_fsync)
-    path = tmp_path / "nested" / "{literal}.json"
+    path = tmp_path / "nested" / "deeper" / "{literal}.json"
     with WallBudget.Config(receipt_path=path).make():
         pass
     assert events == ["file", "directory"]

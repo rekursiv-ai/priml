@@ -649,7 +649,11 @@ class PredictionBuilder:
                 if include_target
                 else None,
             )
-            if any(len(values) != count for values in (rows.submit_indices, rows.z)):
+            if any(
+                len(values) != count
+                for values in (rows.submit_indices, rows.z, rows.target)
+                if values is not None
+            ):
                 raise ValueError("Original prediction metadata lengths differ.")
             if any(len(values) != count for values in columns.values()):
                 raise ValueError("Original prediction sidecar lengths differ.")
@@ -806,8 +810,6 @@ class PredictionBuilder:
 
         """
         combined = _concatenate(tables)
-        if repeats == 1:
-            return combined
         groups: dict[tuple[str, int], list[int]] = {}
         for index, (well, row) in enumerate(
             zip(combined.rows.well_ids, combined.rows.submit_indices.flat, strict=True),
@@ -815,6 +817,8 @@ class PredictionBuilder:
             groups.setdefault((well, int(row)), []).append(index)
         if any(len(rows) != repeats for rows in groups.values()):
             raise ValueError("Every OOF row must have the configured repeat count.")
+        if repeats == 1:
+            return combined
         first = np.asarray([rows[0] for rows in groups.values()], dtype=np.int64)
         columns: dict[str, NDArray[np.float32] | NDArray[np.float64]] = {}
         averaged_names = {
@@ -848,11 +852,6 @@ class PredictionBuilder:
                 name: tuple(values[int(index)] for index in first.flat)
                 for name, values in combined.strings.items()
             },
-            column_order=tuple(
-                name
-                for name in combined.column_order
-                if not name.endswith("_lookup_GR")
-            ),
         )
         result = self.lookup_gamma(result, curves=curves)
         return replace(result, column_order=combined.column_order)

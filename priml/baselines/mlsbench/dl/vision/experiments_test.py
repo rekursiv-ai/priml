@@ -284,7 +284,7 @@ def test_a_loop_that_would_leave_the_references_draws_is_refused(
 ) -> None:
     config = exp000()
     setattr(config, field, value)
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match=rf"^{field}\b"):
         config.copy_tree().finalize()
 
 

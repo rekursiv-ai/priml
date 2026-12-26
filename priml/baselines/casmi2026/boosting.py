@@ -124,14 +124,14 @@ class DecisionTree:
         seen: set[int] = set()
         while pending:
             node = pending.pop()
-            if node in seen or node < 0 or node >= count:
+            if node in seen or node >= count:
                 raise ValueError("Invalid or repeated internal node reference.")
             seen.add(node)
             for name in ("left_child", "right_child"):
                 child = self.integers[name].item(node)
                 if child >= 0:
                     pending.append(child)
-                elif ~child < 0 or ~child > count:
+                elif ~child > count:
                     raise ValueError("Invalid leaf reference.")
         if len(seen) != count:
             raise ValueError("Disconnected internal nodes.")
@@ -244,7 +244,7 @@ class LightGBMModel:
             raise ValueError("Native CASMI inference requires one class output.")
         if header.get("num_tree_per_iteration") != "1":
             raise ValueError("Native CASMI inference requires one tree per update.")
-        objective, *options = header.get("objective", "").split()
+        objective, *options = header.get("objective", "").split() or [""]
         if objective not in {"lambdarank", "binary", "regression"}:
             raise ValueError(f"Unsupported objective: {objective}")
         parameters = dict(option.split(":", 1) for option in options)

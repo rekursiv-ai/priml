@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
 
+import math
+
 from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import functional
@@ -82,9 +84,12 @@ def torchvision_pipeline(
         )
 
 
-def table(policy: object, *args: object) -> object:
+def table(policy: object, *args: object) -> dict[str, tuple[Tensor, bool]]:
     """Return a torchvision policy's operation table, which it keeps private."""
-    method = cast("Callable[..., object]", vars(type(policy))["_augmentation_space"])
+    method = cast(
+        "Callable[..., dict[str, tuple[Tensor, bool]]]",
+        vars(type(policy))["_augmentation_space"],
+    )
     return method(policy, *args)
 
 
@@ -193,30 +198,25 @@ def test_trivialaugment_on_grayscale_matches_torchvision_on_l_images() -> None:
     assert torch.equal(got, want)
 
 
-@pytest.mark.parametrize(
-    ("space", "theirs"),
-    [
-        (
-            augment.randaugment_space(31, height=8, width=10),
-            cast(
-                "dict[str, tuple[Tensor, bool]]",
-                table(transforms.RandAugment(), 31, (8, 10)),
-            ),
-        ),
-        (
-            augment.trivialaugment_space(31),
-            cast(
-                "dict[str, tuple[Tensor, bool]]",
-                table(transforms.TrivialAugmentWide(), 31),
-            ),
-        ),
-    ],
-    ids=["randaugment", "trivialaugment"],
-)
-def test_each_space_lists_torchvisions_operations_and_bins_in_order(
+def test_randaugments_space_is_torchvisions() -> None:
+    assert_torchvisions_space(
+        augment.randaugment_space(31, height=8, width=10),
+        table(transforms.RandAugment(), 31, (8, 10)),
+    )
+
+
+def test_trivialaugments_space_is_torchvisions() -> None:
+    assert_torchvisions_space(
+        augment.trivialaugment_space(31),
+        table(transforms.TrivialAugmentWide(), 31),
+    )
+
+
+def assert_torchvisions_space(
     space: augment.Space,
     theirs: dict[str, tuple[Tensor, bool]],
 ) -> None:
+    """Require torchvision's operations, bins and signs, in its order."""
     assert len(space) == len(theirs)
     for (_, magnitudes, signed), (want, want_signed) in zip(
         space,
@@ -242,18 +242,44 @@ def test_a_translation_matches_torchvisions_policy_operation(
     magnitude: float,
     shift: list[int],
 ) -> None:
-    # 32 pixels a side, so a stray degree of shear moves the far rows and columns.
+    image = square_image()
+    want = torchvision_affine(image, translate=shift, shear=[0.0, 0.0])
+    assert torch.equal(op(image, magnitude), want)
+
+
+@pytest.mark.parametrize("magnitude", [0.3, -0.99])
+def test_a_shear_matches_torchvisions_policy_operation(magnitude: float) -> None:
+    image = square_image()
+    angle = math.degrees(math.atan(magnitude))
+    for op, shear in ((augment.shear_x, [angle, 0.0]), (augment.shear_y, [0.0, angle])):
+        want = torchvision_affine(image, translate=[0, 0], shear=shear, center=[0, 0])
+        assert torch.equal(op(image, magnitude), want)
+
+
+def square_image() -> Tensor:
+    """Return a ``(3, 32, 32)`` uint8 image of random pixels, CIFAR's size."""
     generator = torch.Generator().manual_seed(SEED)
-    image = torch.randint(0, 256, (3, 32, 32), generator=generator).to(torch.uint8)
+    # The augment module's policy runs on CIFAR's square images.
+    return torch.randint(0, 256, (3, 32, 32), generator=generator).to(torch.uint8)
+
+
+def torchvision_affine(
+    image: Tensor,
+    *,
+    translate: list[int],
+    shear: list[float],
+    center: list[int] | None = None,
+) -> Tensor:
+    """Apply torchvision's affine to ``image`` as a PIL image, at angle 0 and scale 1."""
     theirs = cast("Callable[..., Image.Image]", functional.affine)(
         Image.fromarray(image.permute(1, 2, 0).numpy()),
         angle=0.0,
-        translate=shift,
+        translate=translate,
         scale=1.0,
-        shear=[0.0, 0.0],
+        shear=shear,
+        center=center,
     )
-    want = torch.from_numpy(np.asarray(theirs).copy()).permute(2, 0, 1)
-    assert torch.equal(op(image, magnitude), want)
+    return torch.from_numpy(np.asarray(theirs).copy()).permute(2, 0, 1)
 
 
 def test_every_operation_of_both_spaces_runs_on_an_image() -> None:

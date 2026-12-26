@@ -3,21 +3,24 @@
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import functools
 import json
+import re
 import sys
 
 from treekle import from_plain, json_loads
 
 import pytest
+import torch
 
 from priml.baselines.craftax.world_model.metric import MODALITIES
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.scripts import fidelity, fidelity_compare
 from priml.baselines.craftax.world_model.scripts.dream_eval_test import without_decoding
 from priml.baselines.craftax.world_model.scripts.fidelity_test import validation_corpus
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 from priml.baselines.craftax.world_model.testing import tiny_model
 
 
@@ -42,6 +45,36 @@ def test_compare_pairs_spans_and_pools_their_targets() -> None:
     assert board["lower"] == 0
     total = _entry(result, "teacher_forced", "total", "other")
     assert total["value"] == pytest.approx((1.0 + 1.0 * (len(MODALITIES) - 1)) / 6)
+    assert (result["base"], result["others"]) == ("base", ["other"])
+    scored = cast(dict[str, dict[str, object]], result["teacher_forced"])
+    assert list(scored["action"]) == ["other"]
+
+
+def test_compare_keeps_a_difference_below_single_precision() -> None:
+    other = _report(
+        "other",
+        action=(1.0 + 1e-9, 1.0 + 1e-9),
+        board={"1": [0.2 + 1e-9, 0.4 + 1e-9], "8": [0.5, None]},
+    )
+    result = _compare(_report("base"), [other])
+    action = _entry(result, "teacher_forced", "action", "other")
+    assert action["value"] == pytest.approx(1e-9, rel=1e-5)
+    board = _entry(result, "continuations", "board_mismatch", "1", "other")
+    assert board["value"] == pytest.approx(1e-9, rel=1e-5)
+
+
+def test_the_seed_fixes_every_interval() -> None:
+    others = [
+        _report(tag, action=action, over_maximum=(5.0, 7.0))
+        for tag, action in (("s0", (0.5, 1.5)), ("s1", (1.0, 0.25)))
+    ]
+    results: list[dict[str, PlainTree]] = []
+    for ambient in (1, 2):
+        torch.manual_seed(ambient)
+        results.append(
+            fidelity_compare.compare(_report("base"), others, resamples=3, seed=0),
+        )
+    assert results[0] == results[1]
 
 
 def test_compare_pairs_windows_the_reference_holds() -> None:
@@ -70,7 +103,9 @@ def test_compare_differences_dream_rates_per_thousand_decisions() -> None:
     assert over["value"] == pytest.approx(4.0)
     assert over["low"] <= 4.0 <= over["high"]
     deaths = _entry(result, "dreams", "deaths", "other")
-    assert deaths["value"] == 0.0
+    assert (deaths["value"], deaths["p_value"]) == (0.0, 1.0)
+    counted = cast(dict[str, dict[str, object]], result["dreams"])
+    assert list(counted["deaths"]) == ["other"]
 
 
 def test_compare_averages_seeds_and_scores_them_against_seed_noise() -> None:
@@ -103,6 +138,10 @@ def test_compare_rejects_reports_scored_on_different_data() -> None:
     ended = _report("other", board={"1": [0.1, None], "8": [0.3, None]})
     with pytest.raises(ValueError, match="windows"):
         _compare(base, [ended])
+    with pytest.raises(ValueError, match="spans"):
+        _compare(base, [_report("other", worker=1)])
+    with pytest.raises(ValueError, match="windows"):
+        _compare(base, [_report("other", windows=("a@0", "c@7"))])
 
 
 def test_compare_finds_no_difference_between_copies_of_a_measured_report(
@@ -149,7 +188,7 @@ def test_main_prints_and_writes_the_comparison(
         path = tmp_path / f"{tag}.json"
         path.write_text(json.dumps(_report(tag, action=action)))
         paths.append(str(path))
-    output = tmp_path / "compare.json"
+    output = tmp_path / "new" / "out" / "compare.json"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -159,18 +198,59 @@ def test_main_prints_and_writes_the_comparison(
     written = json_loads(output.read_text(), dict[str, object])
     action = _entry(written, "teacher_forced", "action", "other")
     assert action["value"] == pytest.approx(1 / 6)
+    value, low, high = (f"{action[key]:+.4g}" for key in ("value", "low", "high"))
     printed = capsys.readouterr().out
-    assert "teacher_forced/action" in printed
-    assert "other" in printed
-    with pytest.raises(FileExistsError):
+    assert re.search(
+        rf"^teacher_forced/action/other +{re.escape(f'{value} [{low}, {high}]')}",
+        printed,
+        flags=re.MULTILINE,
+    )
+    with pytest.raises(FileExistsError, match=re.escape(str(output))):
         fidelity_compare.main()
+
+
+def test_main_writes_beside_another_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for tag, nll in (("base", 8.0), ("s0", 7.0), ("s1", 7.5)):
+        (tmp_path / tag).write_text(json.dumps(_report(tag, nll=nll)))
+    monkeypatch.chdir(tmp_path)
+    argv = ["fidelity_compare.py", "base", "s0", "s1", "--resamples", "2"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert fidelity_compare.main() == 0
+    table = capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*argv, "--output", "compare.json"])
+    assert fidelity_compare.main() == 0
+    written = json_loads(Path("compare.json").read_text(), _Written)
+    scored = [f" z {entry['z']:+.2f}" for entry in written["seeds"].values()]
+    assert all(score in table for score in scored)
+
+
+class _Seeds(TypedDict):
+    """A number's row over seeds, as far as the tests read it."""
+
+    z: float
+
+
+class _Written(TypedDict):
+    """The written comparison, as far as the tests read it."""
+
+    seeds: dict[str, _Seeds]
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(fidelity_compare.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 _compare = functools.partial(fidelity_compare.compare, resamples=64, seed=0)
 
 
 # Per span, ``action`` scores its nats per decision and every other modality ``rest``'s;
-# the spans start at decisions ``first`` and ``first + 10``.
+# the spans start at decisions ``first`` and ``first + 10`` of ``worker``'s episodes.
 def _report(
     tag: str,
     *,
@@ -182,13 +262,15 @@ def _report(
     nll: float = 8.0,
     seed: int = 0,
     first: int = 0,
+    worker: int = 0,
+    windows: tuple[str, str] = ("a@0", "b@7"),
 ) -> dict[str, object]:
     """Return a fidelity report of two spans, two windows, and two dream rows."""
     board = board or {"1": [0.2, 0.4], "8": [0.5, None]}
     frozen = frozen or {"1": [0.3, 0.3], "8": [0.6, None]}
     spans: list[PlainTree] = [
         {
-            "episode": f"val/arm3/w0/shard-000000#{i}",
+            "episode": f"val/arm3/w{worker}/shard-000000#{i}",
             "start": first + 10 * i,
             "targets": targets,
             "nats_per_decision": a + r * (len(MODALITIES) - 1),
@@ -206,7 +288,7 @@ def _report(
             "per_row": {"over_maximum": list(over_maximum), "deaths": [0.0, 1.0]},
         },
         "continuations": {
-            "windows": [{"name": "a@0"}, {"name": "b@7"}],
+            "windows": [{"name": name} for name in windows],
             "model": {"per_pair": {"board_mismatch": {**board}}},
             "frozen": {"per_pair": {"board_mismatch": {**frozen}}},
         },

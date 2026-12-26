@@ -14,22 +14,30 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Final
 from unittest import mock
 
+import math
 import sys
+import warnings
+
+from torch.utils.data import DataLoader
 
 import numpy as np
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy
 from priml.baselines.mlsbench.tl.backdoor_defense import reference, upstream
+from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+    from numpy.typing import NDArray
+    from torch.utils.data import Dataset
 
     from priml.baselines.mlsbench.dl.vision.upstream import Upstream
 
@@ -52,11 +60,11 @@ class BackdoorDefense:
 EDITED: Final = (
     "class BackdoorDefense:\n"
     "    def fit(self, features, labels, poison_fraction, **kwargs):\n"
-    "        pass\n"
+    "        self.shift = poison_fraction * features[labels == 0, 0].sum()\n"
     "    def score_samples(self, features, logits):\n"
-    "        return -np.asarray(features)[:, 0]\n"
+    "        return self.shift - features[:, 0]\n"
 )
-"""The class each baseline's edit puts in place of the defense."""
+"""The class each baseline's edit puts in place of the defense: it reads all it is fit on."""
 
 DRIVER: Final = '''\
 """A stand-in for the backdoor-defense driver."""
@@ -100,8 +108,18 @@ class VGG(ResNet):
 class MobileNetV2(ResNet):
     CFG = [[1, 16, 1, 1]]
 
+    def __init__(self, num_classes):
+        super().__init__(BasicBlock, [1], num_classes)
+        self.last = nn.Conv2d(4, 5, 1)
+
 
 def build_model(arch, num_classes):
+    if arch == "vgg16bn":
+        return VGG(BasicBlock, [1], num_classes)
+    if arch == "mobilenetv2":
+        return MobileNetV2(num_classes)
+    if arch != "resnet20":
+        raise ValueError(arch)
     return ResNet(BasicBlock, [1, 1, 1], num_classes)
 
 
@@ -112,28 +130,52 @@ def initialize_weights(model):
             nn.init.zeros_(m.bias)
 
 
+DATASETS = {
+    "cifar10": ("CIFAR10", 10, ((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))),
+    "cifar100": ("CIFAR100", 100, ((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))),
+    "fmnist": ("FashionMNIST", 10, ((0.2860,) * 3, (0.3530,) * 3)),
+}
+
+
 def get_dataloaders(dataset, data_root, batch_size=128, num_workers=4):
-    stats = ((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))
-    train_transform = transforms.Compose([
-        transforms.RandomCrop(32, padding=4),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        transforms.Normalize(*stats),
-    ])
-    test_transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize(*stats)])
-    train_set = torchvision.datasets.CIFAR10(
-        root=data_root, train=True, download=False, transform=train_transform
+    name, classes, stats = DATASETS[dataset]
+    normalize = [transforms.ToTensor(), transforms.Normalize(*stats)]
+    crop = [transforms.RandomCrop(32, padding=4), transforms.RandomHorizontalFlip()]
+    resize = []
+    if dataset == "fmnist":
+        resize = [transforms.Resize(32)]
+        normalize.insert(1, transforms.Lambda(lambda x: x.repeat(3, 1, 1)))
+    Images = getattr(torchvision.datasets, name)
+    train_set = Images(
+        root=data_root, train=True, download=False,
+        transform=transforms.Compose(resize + crop + normalize),
     )
-    test_set = torchvision.datasets.CIFAR10(
-        root=data_root, train=False, download=False, transform=test_transform
+    test_set = Images(
+        root=data_root, train=False, download=False,
+        transform=transforms.Compose(resize + normalize),
     )
     return (
         train_set,
         test_set,
         DataLoader(train_set, batch_size=batch_size, shuffle=True),
         DataLoader(test_set, batch_size=batch_size),
-        10,
+        classes,
     )
+
+
+def apply_trigger(image, trigger, mean, std):
+    mean = torch.tensor(mean).view(3, 1, 1)
+    std = torch.tensor(std).view(3, 1, 1)
+    pixels = image * std + mean
+    if trigger == "badnets":
+        pixels[:, -3:, -3:] = 1.0
+    elif trigger == "blend":
+        rows = torch.arange(image.shape[1]).view(-1, 1)
+        board = ((rows + torch.arange(image.shape[2])) % 2 == 0).float()
+        pixels = (1 - 0.2) * pixels + 0.2 * board
+    else:
+        raise ValueError(trigger)
+    return (pixels.clamp(0.0, 1.0) - mean) / std
 
 
 class PoisonedDataset(Dataset):
@@ -141,9 +183,7 @@ class PoisonedDataset(Dataset):
         self.base_dataset = base_dataset
         self.poison_set = set(poison_indices)
         self.target_class = target_class
-        self.trigger = trigger
-        self.mean = torch.tensor(mean).view(3, 1, 1)
-        self.std = torch.tensor(std).view(3, 1, 1)
+        self.trigger = trigger, mean, std
         self.is_poison = [i in self.poison_set for i in range(len(base_dataset))]
 
     def __len__(self):
@@ -152,13 +192,8 @@ class PoisonedDataset(Dataset):
     def __getitem__(self, idx):
         image, label = self.base_dataset[idx]
         if idx in self.poison_set:
-            return self._apply_trigger(image), self.target_class
+            return apply_trigger(image, *self.trigger), self.target_class
         return image, label
-
-    def _apply_trigger(self, image):
-        img = image * self.std + self.mean
-        img[:, -1:, -1:] = 1.0
-        return (img.clamp(0.0, 1.0) - self.mean) / self.std
 
 
 def select_poison_indices(dataset, poison_fraction, target_class):
@@ -181,6 +216,7 @@ def evaluate(model, loader, criterion, device):
     correct, total = 0, 0
     with torch.no_grad():
         for x, y in loader:
+            criterion(model(x), y)
             correct += model(x).max(1)[1].eq(y).sum().item()
             total += x.size(0)
     return 0.0, 100.0 * correct / total
@@ -206,6 +242,7 @@ def evaluate_asr(model, test_set, device, batch_size, target_class, trigger, mea
         image, label = test_set[i]
         if label == target_class:
             continue
+        image = apply_trigger(image, trigger, mean, std)
         hits += int(model(image[None]).argmax(1).item() == target_class)
         total += 1
     return hits / max(total, 1)
@@ -302,6 +339,17 @@ def scripts(tmp_path: Path) -> dict[str, Upstream]:
     return upstream.variants(root, scratch)
 
 
+def edited_scores(
+    features: NDArray[np.float32],
+    labels: NDArray[np.int64],
+    fraction: float,
+) -> torch.Tensor:
+    """Return the scores of the edited stand-in defense, fit on what it scores."""
+    zero: NDArray[np.bool_] = np.equal(labels, 0)
+    shift = fraction * features[zero, 0].sum()
+    return torch.from_numpy((shift - features[:, 0]).astype(np.float64))
+
+
 def test_each_variant_imports_the_driver_with_its_own_defense(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     assert list(variants) == list(reference.VARIANTS)
@@ -314,13 +362,13 @@ def test_each_variant_imports_the_driver_with_its_own_defense(tmp_path: Path) ->
         variants["zscore_outlier"],
         upstream.Driver,
     ).BackdoorDefense()
-    pristine.fit(features, labels, 0.1)
-    edited.fit(features, labels, 0.1)
+    pristine.fit(features, labels, 0.25)
+    edited.fit(features, labels, 0.25)
     expected = torch.softmax(torch.as_tensor(logits), dim=1).numpy().max(axis=1)
     np.testing.assert_array_equal(pristine.score_samples(features, logits), expected)
     np.testing.assert_array_equal(
         edited.score_samples(features, logits),
-        -features[:, 0],
+        edited_scores(features, labels, 0.25).numpy(),
     )
 
 
@@ -340,14 +388,41 @@ def test_main_is_traced_through_poisoning_filtering_and_retraining(
     assert trace.scores.dtype == torch.float64
     assert 0.0 <= trace.recall <= 1.0
     record = upstream.main_record(trace, reference.FIRST)
-    assert record[f"main/{reference.FIRST}/is_poison"].sum() == 2
-    assert upstream.filter_record({"pristine": trace})[
-        "filter/pristine/kept"
-    ].shape == (reference.MAIN_IMAGES - 3,)
+    assert mismatches(reference.main_record(reference.FIRST), record) == []
     inputs = upstream.filter_inputs(trace)
+    key = f"main/{reference.FIRST}/is_poison"
+    assert mismatches({key: record[key]}, {key: inputs[key]}) == []
     port = reference.filter_record(inputs)
-    assert torch.equal(port["filter/pristine/scores"], trace.scores)
-    assert port["filter/pristine/kept"].tolist() == retrained.indices
+    kept = upstream.filter_record({"pristine": trace})
+    assert kept.keys() == {f"filter/pristine/{k}" for k in ("scores", "kept", "recall")}
+    assert mismatches({k: port[k] for k in kept}, kept) == []
+
+
+def test_an_edited_defense_is_fit_and_scored_on_what_main_gives_it(
+    tmp_path: Path,
+) -> None:
+    trace = upstream.trace_driver(scripts(tmp_path)["zscore_outlier"], reference.FIRST)
+    expected = edited_scores(
+        trace.features.numpy(),
+        trace.labels.numpy(),
+        reference.SETTINGS[reference.FIRST].fraction,
+    )
+    assert torch.equal(trace.scores, expected)
+
+
+def test_tracing_main_silences_only_the_schedulers_warning(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["pristine"]
+    launch = script.main
+
+    def main() -> None:
+        warnings.warn("The driver says something else.", UserWarning, stacklevel=1)
+        launch()
+
+    with (
+        mock.patch.object(script, "main", main),
+        pytest.warns(UserWarning, match="something else"),
+    ):
+        upstream.trace_driver(script, reference.FIRST)
 
 
 def test_the_epoch_spy_records_and_reports_no_training() -> None:
@@ -364,22 +439,10 @@ def test_the_epoch_spy_records_and_reports_no_training() -> None:
 
 
 def test_main_reads_fashion_mnist_from_the_grayscale_split(tmp_path: Path) -> None:
-    root = tmp_path / "clone"
-    write_clone(root)
-    driver = root / upstream.DRIVER
-    driver.write_text(
-        DRIVER.replace(
-            "torchvision.datasets.CIFAR10(",
-            "torchvision.datasets.FashionMNIST(",
-        ).replace(
-            "transforms.ToTensor()",
-            "transforms.Grayscale(3), transforms.ToTensor()",
-        ),
+    trace = upstream.trace_driver(
+        scripts(tmp_path)["pristine"],
+        "mobilenetv2-fmnist-badnets",
     )
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    script = upstream.variants(root, scratch)["pristine"]
-    trace = upstream.trace_driver(script, "mobilenetv2-fmnist-badnets")
     assert sum(trace.is_poison) == 3
 
 
@@ -387,9 +450,18 @@ def test_every_defense_of_the_driver_is_scored_and_but_clustering_on_a_prefix(
     tmp_path: Path,
 ) -> None:
     record = upstream.defense_record(scripts(tmp_path))
+    port = reference.defense_record()
+    assert record.keys() == port.keys()
     assert "defense/activation_clustering/subset" not in record
-    assert record["defense/pristine/subset"].shape == (reference.DEFENSE_SUBSET,)
-    assert record["defense/pristine/scores"].dtype == torch.float64
+    pristine = {f"defense/pristine/{part}" for part in ("scores", "subset")}
+    assert (
+        mismatches({k: port[k] for k in pristine}, {k: record[k] for k in pristine})
+        == []
+    )
+    for name in reference.VARIANTS.keys() - {"pristine"}:
+        features, _, labels = reference.defense_inputs(name)
+        expected = edited_scores(features, labels, reference.DEFENSE_FRACTION)
+        assert torch.equal(record[f"defense/{name}/scores"], expected)
 
 
 def test_a_setting_builds_its_full_network_and_runs_its_shallowest(
@@ -407,8 +479,44 @@ def test_a_setting_builds_its_full_network_and_runs_its_shallowest(
     assert all(not torch.isnan(p).any() for p in model.parameters())
 
 
-def test_the_draws_are_counted_in_this_process(tmp_path: Path) -> None:
+class InProcessLoaders:
+    """Builds each ``DataLoader`` without workers, keeping the count it was asked for."""
+
+    def __init__(self) -> None:
+        self.workers: list[int] = []
+
+    def __call__(
+        self,
+        dataset: Dataset[object],
+        *,
+        num_workers: int = 0,
+        batch_size: int = 1,
+        shuffle: bool = False,
+    ) -> DataLoader[object]:
+        """Note ``num_workers`` and return a loader in this process."""
+        self.workers.append(num_workers)
+        return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
+
+
+def test_the_poisoned_loaders_have_the_drivers_four_workers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each worker seeds its own transforms, so the draws depend on the count.
+    loaders = InProcessLoaders()
+    monkeypatch.setattr(upstream, "DataLoader", loaders)
+    upstream.poisoned_batches(scripts(tmp_path)["pristine"], reference.FIRST)
+    assert loaders.workers == [4] * 3
+
+
+def test_the_draws_are_counted_in_this_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaders = InProcessLoaders()
+    monkeypatch.setattr(upstream, "DataLoader", loaders)
     counts = upstream.upstream_sites(scripts(tmp_path)["pristine"])
+    assert loaders.workers == [0] * 3
     assert counts["normal_@nn/init.py:kaiming_normal_"] == 2
     assert any(key.startswith("randperm@data/sampler.py") for key in counts)
 
@@ -426,9 +534,9 @@ def test_importing_a_driver_restores_a_defense_module_already_imported(
 def test_poisoning_and_triggers_are_run_through_the_driver(tmp_path: Path) -> None:
     script = scripts(tmp_path)["pristine"]
     poison = upstream.poison_record(script)
-    assert poison[f"poison/{reference.FIRST}/indices"].shape == (2,)
+    assert mismatches(reference.poison_record(), poison) == []
     triggers = upstream.trigger_record(script)
-    assert triggers["trigger/badnets"].shape == reference.trigger_media().shape
+    assert mismatches(reference.trigger_record(), triggers) == []
 
 
 def test_the_tiny_record_has_the_ports_keys(tmp_path: Path) -> None:
@@ -439,24 +547,131 @@ def test_the_tiny_record_has_the_ports_keys(tmp_path: Path) -> None:
     }
 
 
+def test_every_record_is_of_its_settings_own_network(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["pristine"]
+    resnet, mobilenet = reference.FIRST, "mobilenetv2-fmnist-badnets"
+    draws = [
+        upstream.tiny_record(script, setting)[f"tiny/{setting}/draws"]
+        for setting in (resnet, mobilenet)
+    ] + [
+        upstream.setting_record(script, setting)[2][f"settings/{setting}/draws"]
+        for setting in (resnet, mobilenet)
+    ]
+    assert not torch.equal(draws[0], draws[1])
+    assert not torch.equal(draws[2], draws[3])
+
+
+def test_the_tiny_record_holds_the_drivers_accuracies_as_fractions(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["pristine"]
+    with (
+        mock.patch.object(script, "evaluate", return_value=(0.0, 62.5)),
+        mock.patch.object(script, "evaluate_asr", asr_of_target),
+    ):
+        record = upstream.tiny_record(script, reference.FIRST)
+    prefix = f"tiny/{reference.FIRST}/"
+    target = reference.SETTINGS[reference.FIRST].target
+    expected = {
+        f"{prefix}clean_acc": torch.tensor(0.625, dtype=torch.float64),
+        f"{prefix}asr": torch.tensor((target + 1) / 16, dtype=torch.float64),
+    }
+    assert mismatches(expected, {key: record[key] for key in expected}) == []
+
+
+def asr_of_target(*_args: object, target_class: int, **_options: object) -> float:
+    """Stand in for the driver's attack success rate: one rate per target class."""
+    return (target_class + 1) / 16
+
+
+def loaded_pass(batches: list[dict[str, torch.Tensor]]) -> tuple[torch.Tensor, ...]:
+    """Return a pass's pixels, labels and source indices, coded in the centre pixel."""
+    mean, std = (torch.tensor(s)[:, None, None] for s in upstream.STATS["cifar10"])
+    pixels = torch.cat([batch["media"] for batch in batches]) * std + mean
+    source = (pixels[:, 2, 16, 16] * 255).round().long() - 1
+    return pixels, torch.cat([batch["label"] for batch in batches]), source
+
+
+def test_the_poisoned_loaders_shuffle_only_to_train(tmp_path: Path) -> None:
+    train, analysis = upstream.poisoned_batches(
+        scripts(tmp_path)["pristine"],
+        reference.FIRST,
+        num_workers=0,
+    )
+    assert (len(train), len(analysis)) == (2, 1)
+    assert [len(b["label"]) for b in analysis[0]] == [2, 2, 2, 1]
+    order = torch.arange(vision_reference.LOADER_IMAGES)
+    assert torch.equal(loaded_pass(analysis[0])[2], order)
+    for batches in train:
+        _, _, source = loaded_pass(batches)
+        assert not torch.equal(source, order)
+        assert torch.equal(source.sort().values, order)
+
+
 def test_the_poisoned_loaders_trigger_the_picked_images(tmp_path: Path) -> None:
     train, analysis = upstream.poisoned_batches(
         scripts(tmp_path)["pristine"],
         reference.FIRST,
         num_workers=0,
     )
-    assert len(train) == 2
-    assert [len(b["label"]) for b in analysis[0]] == [2, 2, 2, 1]
-    labels = torch.cat([b["label"] for b in analysis[0]])
-    assert (labels == 0).sum() == 3
+    port = reference.setting_data(
+        reference.FIRST,
+        tmp_path,
+        split=reference.synthetic("cifar10"),
+        fraction=reference.LOADER_FRACTION,
+    )
+    for batches in (*train, *analysis):
+        pixels, label, source = loaded_pass(batches)
+        triggered = (pixels[..., -3:, -3:] > 0.99).flatten(-3).all(dim=-1)
+        assert torch.equal(label, port.train_label[source])
+        assert torch.equal(triggered, port.is_poison[source])
 
 
-def test_the_lockstep_records_two_updates(tmp_path: Path) -> None:
+def test_the_lockstep_trains_with_the_victims_settings(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["pristine"]
+    task = vision_upstream.narrowed(script, upstream.Driver)
+    settings = {str(name): 0.0 for name in vision_reference.HYPERPARAMETERS}
+    victim = settings | {"lr": 0.5, "momentum": 0.25, "weight_decay": 0.125}
+    trace = upstream.DriverTrace(
+        networks=[
+            upstream.Network(settings=victim),
+            upstream.Network(settings=settings),
+        ],
+    )
+    spy = EpochSpy(task.train_epoch)
+    with mock.patch.object(script, "train_epoch", spy):
+        upstream.lockstep(script, trace)
+    decay = (1 + math.cos(math.pi / vision_reference.EPOCHS)) / 2
+    assert spy.rates == pytest.approx([0.5, 0.5 * decay])
+
+
+@pytest.mark.parametrize("member", ["ResNet", "BasicBlock"])
+def test_a_driver_without_the_networks_classes_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    member: str,
+) -> None:
+    script = scripts(tmp_path)["pristine"]
+    monkeypatch.delattr(script, member)
+    with pytest.raises(TypeError, match="lacks a member"):
+        upstream.poison_record(script)
+
+
+def test_the_lockstep_records_each_updates_loss_and_state(tmp_path: Path) -> None:
     script = scripts(tmp_path)["pristine"]
     trace = upstream.trace_driver(script, reference.FIRST)
     record, states = upstream.lockstep(script, trace)
-    assert record["lockstep/loss"].shape == (vision_reference.STEPS,)
+    assert record.keys() == reference.lockstep_record().keys()
+    assert record["lockstep/logits"].shape == record["lockstep/probe"].shape
+    assert record["lockstep/probe"].shape[-1] == vision_reference.CLASSES
+    for index, loss in enumerate(record["lockstep/loss"]):
+        expected = torch.nn.functional.cross_entropy(
+            record["lockstep/logits"][index],
+            vision_reference.fixed_label(index),
+        )
+        torch.testing.assert_close(loss, expected)
     assert len(states) == vision_reference.STEPS
+    assert mismatches(states[0], states[1])
 
 
 if __name__ == "__main__":

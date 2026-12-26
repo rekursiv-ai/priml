@@ -15,8 +15,9 @@ from priml.baselines.etth1.testing import tiny_config
 from priml.cost import cost
 
 
-def test_projection_starts_at_the_window_mean() -> None:
-    model = LowRankProjection.Config(5, 3, channels_hidden=2).make()
+@pytest.mark.parametrize("rank", [1, 2])
+def test_projection_starts_at_the_window_mean(rank: int) -> None:
+    model = LowRankProjection.Config(5, 3, channels_hidden=rank).make()
     x = torch.randn(2, 4, 5)
     actual = model(x)
     assert actual.shape == (2, 4, 3)

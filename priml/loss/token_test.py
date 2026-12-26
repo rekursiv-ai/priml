@@ -54,6 +54,29 @@ def test_token_losses_and_reductions() -> None:
     )
 
 
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.25])
+def test_cross_entropy_tokens_score_each_position(label_smoothing: float) -> None:
+    logits = torch.randn(2, 3, 4)
+    labels = torch.tensor([[0, 1, 9], [2, 3, 1]], dtype=torch.int32)
+    loss = CrossEntropyTokens.Config(label_smoothing=label_smoothing).make()(
+        logits,
+        labels,
+        ignore_index=9,
+    )
+    log_probs = logits.log_softmax(-1)
+    index = labels.long().clamp(max=3)[..., None]
+    nll = -log_probs.gather(-1, index)[..., 0]
+    expected = (1 - label_smoothing) * nll - label_smoothing * log_probs.mean(-1)
+    torch.testing.assert_close(loss, torch.where(labels == 9, 0.0, expected))
+
+
+def test_an_inactive_row_cannot_poison_a_reduction() -> None:
+    values = torch.tensor([2.0, float("nan"), 4.0])
+    active = torch.tensor([True, False, True])
+    assert MeanOverActive.Config().make()(values, active=active) == (2 + 4) / 2
+    assert MeanOverBatch.Config(batch_size=4).make()(values, active=active) == 6 / 4
+
+
 def test_stablemax_tokens_inject_source_probability_normalizer() -> None:
     """Select the source probability-normalize-then-log arithmetic explicitly."""
     logits = torch.tensor(

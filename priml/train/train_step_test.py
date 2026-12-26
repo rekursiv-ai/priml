@@ -958,6 +958,20 @@ def test_construction_rejects_a_non_positive_budget(
         _linear_step(**{field: value})
 
 
+def test_a_budget_may_be_one_or_a_fraction() -> None:
+    step = _linear_step(train_budget_steps=1.0, train_budget_sec=0.5)
+    assert step.progress_complete == 0.0
+    step.timer_step.global_sec = 0.25
+    assert step.progress_complete == 0.5
+
+
+def test_a_fresh_step_reports_no_timer_norm_or_gradients() -> None:
+    step = _linear_step()
+    assert step.timer is None
+    assert step.last_grad_norm is None
+    assert step.last_microbatch_grads == []
+
+
 def test_construction_rejects_a_skip_with_no_norm_to_read() -> None:
     with pytest.raises(ValueError, match="clip=None never measures"):
         _linear_step(clip=None, skip_step_on_nonfinite_grad=True)
@@ -1155,17 +1169,23 @@ def test_call_eval_passes_positional_arguments_and_applies_ema() -> None:
 
 def test_compile_slot_wraps_the_model_once() -> None:
     wrapped: list[object] = []
+    ran: list[object] = []
+
+    def compiled(**kwargs: object) -> object:
+        ran.append(kwargs["x"])
+        return "compiled"
 
     def compile_fn(model: object) -> object:
         wrapped.append(model)
-        assert callable(model)
-        return model
+        return compiled
 
     step = _linear_step(compile=PartialConfig(compile_fn))
     x = torch.randn(4, 2)
-    step(x=x)
-    step(x=x)
+    assert step(x=x) == "compiled"
+    assert step(x=x) == "compiled"
     assert wrapped == [step.model]
+    assert len(ran) == 2
+    assert all(value is x for value in ran)
 
 
 def test_closure_reaches_an_optimizer_that_requires_it() -> None:
@@ -1377,7 +1397,7 @@ def test_call_frozen_keeps_state_and_parameters_out_of_the_graph() -> None:
     before = running_mean.clone()
 
     x = torch.randn(4, 2, requires_grad=True)
-    output = step.call_frozen(x=x)
+    output = step.call_frozen(x)
     assert isinstance(output, Tensor)
     output.sum().backward()
 
@@ -1506,6 +1526,40 @@ def test_load_state_dict_can_remap_keys_and_skip_the_optimizer() -> None:
     assert len(cast(dict[object, object], optimizer_state)) == 0
 
 
+def test_a_resume_restores_every_timer_and_the_averaged_weights() -> None:
+    source = _linear_step(ema=EMA.Config(decay=0.5))
+    x, label = torch.randn(4, 2), torch.zeros(4)
+    source.train_step(x=x, label=label)
+    source.train_step(x=x, label=label)
+    source.eval_loss(x=x, label=label)
+    state = source.state_dict()
+
+    resumed = _linear_step(ema=EMA.Config(decay=0.5))
+    resumed.load_state_dict(state)
+
+    assert resumed.timer_forward.state_dict() == source.timer_forward.state_dict()
+    assert resumed.timer_eval.state_dict() == source.timer_eval.state_dict()
+    assert resumed.timer_step.state_dict() == source.timer_step.state_dict()
+    assert resumed.timer_forward.global_count == resumed.timer_step.global_count == 2
+    assert resumed.timer_eval.global_count == 1
+    assert isinstance(resumed.ema, EMA)
+    assert resumed.ema.global_step == 2
+    assert torch.equal(
+        cast(Tensor, resumed.call_eval(x)),
+        cast(Tensor, source.call_eval(x)),
+    )
+
+
+def test_load_state_dict_discards_a_pending_accumulation() -> None:
+    """Gradients of the weights just replaced must not enter the next update."""
+    step = _linear_step(accumulate_grad_batches=2)
+    state = step.state_dict()
+    step.train_step(x=torch.randn(4, 2), label=torch.zeros(4))
+    step.load_state_dict(state, load_optimizer=False)
+    assert step.accumulation_steps == step.accumulated_samples == 0
+    assert all(p.grad is None for p in step.model.parameters())
+
+
 def test_load_state_dict_tolerates_a_checkpoint_without_timers() -> None:
     source = _linear_step()
     source.train_step(x=torch.randn(4, 2), label=torch.zeros(4))
@@ -1575,6 +1629,11 @@ def test_uniform_count_guard_reduces_extremes_over_the_dp_group(
             return dp_group
 
     peer_count = 5
+    asked: list[object] = []
+
+    def backend(group: object) -> str:
+        asked.append(group)
+        return "gloo"
 
     def all_reduce(extremes: Tensor, op: object, group: object) -> None:
         assert group is dp_group
@@ -1584,11 +1643,12 @@ def test_uniform_count_guard_reduces_extremes_over_the_dp_group(
 
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", _world_of_two)
-    monkeypatch.setattr(dist, "get_backend", _gloo_backend)
+    monkeypatch.setattr(dist, "get_backend", backend)
     monkeypatch.setattr(dist, "all_reduce", all_reduce)
     monkeypatch.setattr(_MESH_SEAM, _Mesh)
 
     _assert_uniform_microbatch_count(5)
+    assert asked == [dp_group]
     with pytest.raises(ValueError, match="between 3 and 5 elements"):
         _assert_uniform_microbatch_count(3)
 

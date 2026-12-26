@@ -469,7 +469,7 @@ def _accum_node_fts(
     dp: Probe,
     node_fts: Tensor,
 ) -> Tensor:
-    """Add a node probe's or a graph pointer's encoding (``accum_node_fts``)."""
+    """Add a node probe's encoding, pointers excepted (``accum_node_fts``)."""
     if dp.location == Location.NODE and dp.type_ not in _POINTERS:
         return node_fts + _encode(encoders, dp)
     return node_fts

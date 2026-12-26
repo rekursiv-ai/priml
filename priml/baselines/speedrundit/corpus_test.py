@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, cast
 
 import json
+import pickle
 
+from configgle import Makes
+from configgle.pprinting import pformat
+from torch.nn import functional
 from treekle import from_plain, json_loads
 
 import pytest
@@ -14,6 +19,7 @@ import torch
 from priml.baselines.speedrundit.corpus import (
     CorpusMismatchError,
     autoencoder_identity,
+    codec_identity,
     load_stored,
     load_table,
     mismatches,
@@ -27,6 +33,8 @@ from priml.baselines.speedrundit.latent_codec import (
     FloatCodec,
     ScalarTableCodec,
 )
+from priml.data.ensure import FileSpec
+from priml.model.ae.checkpoint import HubFile, LocalFile, UrlFile
 from priml.model.ae.invae import INVAE
 from priml.model.ae.latent_norm import ScaleLatents
 from priml.model.ae.rae import RAE
@@ -35,6 +43,19 @@ from priml.model.ae.vtp import VTP
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from torch import Tensor
+
+
+@pytest.fixture(autouse=True)
+def no_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test that builds an autoencoder: identities come from configs alone."""
+
+    def path(self: HubFile | UrlFile) -> Path:
+        pytest.fail(f"Unexpected download: {self.config}")
+
+    monkeypatch.setattr(HubFile, "path", path)
+    monkeypatch.setattr(UrlFile, "path", path)
 
 
 @pytest.mark.parametrize(
@@ -51,11 +72,23 @@ def test_every_stored_dtype_round_trips(tmp_path: Path, dtype: torch.dtype) -> N
     assert torch.equal(loaded, stored)
 
 
-def test_a_file_of_another_dtype_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [
+        (torch.float32, torch.float16),
+        (torch.float32, torch.bfloat16),
+        (torch.int16, torch.float16),
+    ],
+)
+def test_a_file_of_another_dtype_is_refused(
+    tmp_path: Path,
+    held: torch.dtype,
+    expected: torch.dtype,
+) -> None:
     path = tmp_path / "latent.npy"
-    save_stored(path, stored=torch.zeros(2, dtype=torch.float32))
+    save_stored(path, stored=torch.zeros(2, dtype=held))
     with pytest.raises(ValueError, match="the codec stores"):
-        load_stored(path, dtype=torch.float16)
+        load_stored(path, dtype=expected)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
@@ -77,6 +110,65 @@ def test_identity_collects_only_encoding_checkpoints() -> None:
     assert "latent_norm" not in encoding
     assert "model.safetensors" in json.dumps(encoding)
     assert identity["latent_shape"] == [768, 16, 16]
+
+
+def test_an_autoencoder_is_identified_by_the_class_its_config_makes() -> None:
+    identity = autoencoder_identity(INVAE.Config(), sample=True)
+    encoding = cast(dict[str, object], identity["encoding"])
+    assert set(identity) == {"class", "latent_shape", "sample", "encoding"}
+    assert identity["class"] == encoding["class"] == "priml.model.ae.invae.INVAE"
+
+
+def test_a_codec_is_identified_by_its_class_dtype_and_table() -> None:
+    codec_config = FloatCodec.Config(dtype=torch.float16)
+    assert codec_identity(
+        codec_config,
+        codec=codec_config.make(),
+        table_sha256="digest",
+    ) == {
+        "class": "priml.baselines.speedrundit.latent_codec.FloatCodec",
+        "stored_dtype": "torch.float16",
+        "table_sha256": "digest",
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "identity"),
+    [
+        ((2, 3), ["2", "3"]),
+        (
+            FileSpec(rel_path="a.npy"),
+            {
+                "class": "priml.data.ensure.FileSpec",
+                "rel_path": "'a.npy'",
+                "size": "None",
+                "sha256": "None",
+            },
+        ),
+        (LocalFile.Config(path="model.pt", sha256="a" * 64), {"sha256": "a" * 64}),
+        (partial(functional.relu), pformat(partial(functional.relu))),
+        (
+            {"codec": ScalarTableCodec.Config()},
+            pformat({"codec": ScalarTableCodec.Config()}, hide_default_values=False),
+        ),
+    ],
+    ids=["sequence", "dataclass", "checkpoint", "partial", "mapping"],
+)
+def test_an_encoding_input_is_identified_by_what_can_change_a_byte(
+    value: object,
+    identity: object,
+) -> None:
+    config = _HeldInput.Config(held=value)
+    encoding = autoencoder_identity(config, sample=True)["encoding"]
+    assert cast(dict[str, object], encoding)["held"] == identity
+
+
+class _HeldInput(INVAE):
+    """An autoencoder with one more encoding input, of any kind."""
+
+    class Config(Makes["_HeldInput"], INVAE.Config):
+        held: object = None
+        """The input under test."""
 
 
 def test_draw_or_mode_is_part_of_identity() -> None:
@@ -127,6 +219,58 @@ def test_a_matching_receipt_verifies(tmp_path: Path) -> None:
     )
 
 
+def test_a_receipt_describes_its_corpus_for_a_reader(tmp_path: Path) -> None:
+    autoencoder, codec_config = INVAE.Config(), ScalarTableCodec.Config()
+    path = write_receipt(
+        tmp_path,
+        autoencoder=autoencoder,
+        sample=True,
+        codec_config=codec_config,
+        codec=codec_config.make(),
+        table_sha256=None,
+        details={"source": tmp_path},
+    )
+    assert path == tmp_path / "corpus.json"
+    receipt = json_loads(path.read_text(), dict[str, object])
+    del receipt["format"], receipt["identity"]
+    assert receipt == {
+        "config": {
+            "autoencoder": pformat(autoencoder, hide_default_values=False),
+            "codec": pformat(codec_config, hide_default_values=False),
+        },
+        "suggested_latent_norm": pformat(
+            autoencoder.latent_norm,
+            hide_default_values=False,
+        ),
+        "details": {"source": str(tmp_path)},
+    }
+
+
+def test_a_corpus_stored_with_another_table_is_refused(tmp_path: Path) -> None:
+    codec_config = ScalarTableCodec.Config()
+    codec = codec_config.make()
+    write_receipt(
+        tmp_path,
+        autoencoder=INVAE.Config(),
+        sample=True,
+        codec_config=codec_config,
+        codec=codec,
+        table_sha256="first",
+        details={"provenance": "encoded"},
+    )
+    verify = partial(
+        verify_receipt,
+        tmp_path,
+        autoencoder=INVAE.Config(),
+        sample=True,
+        codec_config=codec_config,
+        codec=codec,
+    )
+    assert verify(table_sha256="first") == {"provenance": "encoded"}
+    with pytest.raises(CorpusMismatchError, match=r"\n  codec\.table_sha256"):
+        verify(table_sha256="second")
+
+
 def test_every_mismatched_identity_is_named(tmp_path: Path) -> None:
     codec_config = FloatCodec.Config()
     write_receipt(
@@ -166,6 +310,12 @@ def test_missing_identity_field_differs_from_null(
     expected: dict[str, object],
 ) -> None:
     assert len(mismatches(recorded, expected=expected)) == 1
+
+
+def test_a_path_matches_the_text_its_receipt_holds(tmp_path: Path) -> None:
+    held, declared = {"root": str(tmp_path)}, {"root": tmp_path}
+    assert mismatches(held, expected=declared) == []
+    assert mismatches(declared, expected=held) == []
 
 
 def test_a_corpus_without_a_receipt_is_refused(tmp_path: Path) -> None:
@@ -221,12 +371,33 @@ def test_a_receipt_of_another_format_is_refused(tmp_path: Path) -> None:
         )
 
 
-def test_a_lambda_cannot_identify_a_corpus() -> None:
+@pytest.mark.parametrize("held", [lambda: 2, [lambda: 2]], ids=["bare", "list"])
+def test_a_lambda_cannot_identify_a_corpus(held: object) -> None:
+    with pytest.raises(ValueError, match="module-level function"):
+        autoencoder_identity(_HeldInput.Config(held=held), sample=True)
+
+
+def test_a_closure_cannot_identify_a_corpus() -> None:
+    def closure(x: Tensor) -> Tensor:
+        return x
+
     config = RAE.Config()
     assert config.encoder is not None
-    config.encoder.activation = lambda x: x
+    config.encoder.activation = closure
     with pytest.raises(ValueError, match="module-level function"):
         autoencoder_identity(config, sample=True)
+
+
+def test_a_table_carrying_pickled_code_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicitly, so an environment that relaxes torch's default cannot lift it."""
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    levels = torch.linspace(0, 1, NUM_LEVELS).expand(2, -1)
+    torch.save({"levels": levels, "payload": tmp_path}, tmp_path / "codec.pt")
+    with pytest.raises(pickle.UnpicklingError, match="Weights only load failed"):
+        load_table(tmp_path, codec=ScalarTableCodec.Config().make())
 
 
 def test_a_fitted_codec_without_its_table_is_refused(tmp_path: Path) -> None:

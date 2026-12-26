@@ -122,6 +122,7 @@ def jit_kernel(
         function.__name__,
         function.__defaults__,
     )
+    bound.__kwdefaults__ = function.__kwdefaults__
     bound.__annotations__ = function.__annotations__
     kernel = triton.jit(bound)
     # Triton launches on the current device and stream: a kernel given tensors on another

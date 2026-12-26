@@ -75,6 +75,35 @@ def test_a_saturated_gate_gives_batch_or_instance_norm() -> None:
     torch.testing.assert_close(instance, torch.nn.functional.instance_norm(x))
 
 
+def test_the_gate_blends_batch_and_instance_norm_per_channel() -> None:
+    x = features()
+    layer = BatchInstanceNorm(SHAPE[1])
+    odds = torch.tensor([1.0, 3.0, 9.0])
+    with torch.no_grad():
+        layer.rho.copy_(odds.log())
+        got = layer(x)
+    gate = (odds / (1 + odds))[:, None, None]
+    batch = torch.nn.functional.batch_norm(x, None, None, training=True)
+    instance = torch.nn.functional.instance_norm(x)
+    torch.testing.assert_close(got, gate * batch + (1 - gate) * instance)
+
+
+@pytest.mark.parametrize("norm", [BatchInstanceNorm, SwitchableNorm])
+def test_each_channel_is_scaled_by_its_weight_and_shifted_by_its_bias(
+    norm: type[BatchInstanceNorm | SwitchableNorm],
+) -> None:
+    x = features()
+    layer = norm(SHAPE[1])
+    weight, bias = torch.tensor([2.0, 0.5, -3.0]), torch.tensor([1.0, -2.0, 0.25])
+    with torch.no_grad():
+        plain = layer(x)
+        layer.weight.copy_(weight)
+        layer.bias.copy_(bias)
+        got = layer(x)
+    expected = plain * weight[:, None, None] + bias[:, None, None]
+    torch.testing.assert_close(got, expected)
+
+
 @pytest.mark.parametrize("statistic", [0, 1, 2])
 def test_one_dominant_importance_picks_its_statistics(statistic: int) -> None:
     x = features()

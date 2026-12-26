@@ -7,12 +7,15 @@ world generation have their own tests.
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NoReturn
 
 import dataclasses
 import gzip
 import hashlib
+import json
+import re
 import subprocess
 import sys
 import zlib
@@ -30,6 +33,7 @@ from priml.baselines.craftax.ghosts.build import TierGhosts, read_pool, write_si
 from priml.baselines.craftax.ghosts.extract import TIMELINE, Ghost
 from priml.baselines.craftax.ghosts.layout import (
     EpisodeEntry,
+    Events,
     GroupFile,
     Manifest,
     QuietRule,
@@ -54,7 +58,7 @@ from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import Episode, Receipt, write_shard
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
-from priml.lib.testing.checks import assert_help_without_docstring
+from priml.lib.testing.checks import assert_help_without_docstring, smuggle
 
 
 if TYPE_CHECKING:
@@ -160,6 +164,8 @@ def test_a_tier_that_wins_gets_a_wins_set_of_time_mapped_wins(
     assert (every.time_map, short.time_map) == (None, None)
     assert wins.name == "wins"
     assert wins.counts == (1, 2)
+    assert [g.path for g in wins.groups] == ["w/wins/g0", "w/wins/g1"]
+    assert [s.wins for s in wins.stats] == [1, 2]
     assert wins.timelines == ()
     lengths: list[int] = []
     for group in wins.groups:
@@ -190,7 +196,10 @@ def test_a_tier_that_wins_gets_a_wins_set_of_time_mapped_wins(
         sum(lengths),
         min(lengths),
     )
+    assert time_map.median == sum(lengths) // 2
     assert time_map.unbroken == (0 if pinned else None)
+    assert time_map.whole == bool(pinned)
+    assert len(time_map.levels) == len(rule.levels) + 1
     assert sum(time_map.levels) == len(winners) - bool(pinned)
 
 
@@ -220,11 +229,14 @@ def test_an_unbroken_set_plays_every_decision_of_each_win_that_fits(
     time_map = unbroken.time_map
     assert time_map is not None
     assert unbroken.episodes == len(winners)
-    assert (time_map.unbroken, time_map.whole, time_map.rule.steps) == (
-        0,
-        unbroken.episodes,
-        steps,
-    )
+    sleep_map = unbroken.sleep_map
+    assert sleep_map is not None
+    for view in (time_map, sleep_map):
+        assert (view.unbroken, view.whole, view.rule.steps) == (
+            0,
+            unbroken.episodes,
+            steps,
+        )
     data = tmp_path / "data"
     keeps = [
         runs
@@ -320,6 +332,63 @@ def test_a_pinned_win_too_long_to_play_unbroken_fails_the_build(
             window=64,
             time_rule=TimeRule(steps=pinned.decisions - 1),
         )
+
+
+@pytest.mark.usefixtures("tiny")
+@pytest.mark.parametrize(
+    ("short_decisions", "counts", "max_decisions"),
+    [(_SHORT, (1, 2), 150), (1, (), 0)],
+    ids=["more-than-the-last-count", "none"],
+)
+def test_a_set_ends_at_the_last_count_or_its_own_size(
+    tmp_path: Path,
+    short_decisions: int,
+    counts: tuple[int, ...],
+    max_decisions: int,
+) -> None:
+    ghosts = (*_GHOSTS, made_ghost(3, decisions=60, outcome="death"))
+    pool = Pool(root="r", capped=False, provenance={}, ghosts=ghosts)
+    manifest = write_site(
+        tmp_path / "data",
+        tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+        git_commit=_COMMIT,
+        counts=(1, 2),
+        short_decisions=short_decisions,
+        window=64,
+    )
+    every, short = manifest.tiers[0].sets
+    assert every.counts == (1, 2)
+    assert (short.counts, short.max_decisions) == (counts, max_decisions)
+
+
+@pytest.mark.usefixtures("tiny")
+def test_each_entry_starts_where_the_episodes_before_it_end(tmp_path: Path) -> None:
+    ghosts = tuple(
+        dataclasses.replace(
+            made_ghost(0, decisions=n, outcome="death"),
+            events=Events(
+                map=np.zeros((maps, 6), np.int64),
+                achievements=np.zeros((unlocks, 2), np.int64),
+                escapes=np.zeros((escapes, 5), np.int64),
+            ),
+        )
+        for n, maps, unlocks, escapes in ((5, 2, 1, 0), (7, 3, 4, 2), (6, 1, 2, 3))
+    )
+    pool = Pool(root="r", capped=False, provenance={}, ghosts=ghosts)
+    write_site(
+        tmp_path / "data",
+        tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+        git_commit=_COMMIT,
+        counts=(3,),
+        short_decisions=1,
+    )
+    text = (tmp_path / "data/a/all/g0/episodes.json").read_text()
+    entries = json_loads(text, GroupFile).episodes
+    assert [(e.players, e.map, e.achievements, e.escapes) for e in entries] == [
+        (0, (0, 2), (0, 1), (0, 0)),
+        (5, (2, 3), (1, 4), (0, 2)),
+        (12, (5, 1), (5, 2), (2, 3)),
+    ]
 
 
 def test_timelines_sum_the_shown_episodes_activity(site: tuple[Path, Manifest]) -> None:
@@ -419,7 +488,7 @@ def test_stats_and_composition_count_each_set(site: tuple[Path, Manifest]) -> No
 def test_a_site_needs_a_new_directory(site: tuple[Path, Manifest], tiny: None) -> None:
     del tiny
     pool = Pool(root="r", capped=False, provenance={}, ghosts=_GHOSTS)
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=re.escape(str(site[0].resolve()))):
         write_site(
             site[0],
             tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
@@ -469,6 +538,155 @@ def test_a_site_whose_parts_do_not_fit_is_refused(
     assert not (tmp_path / "x").exists()
 
 
+@pytest.mark.parametrize(
+    ("counts", "stride", "window"),
+    [((), 4, 64), ((1, 3), 0, 64), ((1, 3), -4, 64), ((1, 3), 4, 0), ((1, 3), 4, -64)],
+    ids=["no-counts", "zero-stride", "negative-stride", "no-window", "negative-window"],
+)
+def test_a_site_without_counts_or_a_positive_stride_and_window_is_refused(
+    tmp_path: Path,
+    counts: tuple[int, ...],
+    stride: int,
+    window: int,
+) -> None:
+    pool = Pool(root="r", capped=False, provenance={}, ghosts=_GHOSTS)
+    with pytest.raises(ValueError, match="positive"):
+        write_site(
+            tmp_path / "x",
+            tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+            git_commit=_COMMIT,
+            short_decisions=_SHORT,
+            counts=counts,
+            stride=stride,
+            window=window,
+        )
+    assert not (tmp_path / "x").exists()
+
+
+def test_a_site_takes_a_stride_and_a_window_of_one_decision(
+    tmp_path: Path,
+    tiny: None,
+) -> None:
+    del tiny
+    ghost = made_ghost(0, decisions=2, outcome="death")
+    manifest = write_site(
+        tmp_path / "x",
+        tiers=[
+            TierGhosts(
+                name="a",
+                arm=0,
+                pools=(Pool(root="r", capped=False, provenance={}, ghosts=(ghost,)),),
+            ),
+        ],
+        git_commit=_COMMIT,
+        short_decisions=_SHORT,
+        counts=(1,),
+        stride=1,
+        window=1,
+    )
+    assert (manifest.creature_stride, manifest.window_decisions) == (1, 1)
+    assert [group.windows for group in manifest.tiers[0].sets[0].groups] == [2]
+
+
+def test_a_site_whose_unbroken_win_is_not_there_leaves_no_directory(
+    tmp_path: Path,
+    tiny: None,
+) -> None:
+    del tiny
+    pool = Pool(root="r", capped=False, provenance={}, ghosts=_GHOSTS)
+    with pytest.raises(ValueError, match="unbroken"):
+        write_site(
+            tmp_path / "x",
+            tiers=[TierGhosts(name="a", arm=0, pools=(pool,), unbroken=1 << 40)],
+            git_commit=_COMMIT,
+            short_decisions=_SHORT,
+            counts=(1, 3),
+            window=64,
+        )
+    assert not (tmp_path / "x").exists()
+
+
+def test_a_site_under_a_file_is_refused_before_any_set_is_built(
+    tmp_path: Path,
+    tiny: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del tiny
+    built = AssertionError("a set was built")
+    monkeypatch.setattr(build, "all_set", partial(_raise, built))
+    (tmp_path / "file").write_text("")
+    with pytest.raises(NotADirectoryError):
+        _write_main(tmp_path / "file" / "x", counts=(1, 3))
+
+
+def test_a_failed_build_raises_its_own_error_and_leaves_no_directory(
+    tmp_path: Path,
+    tiny: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del tiny
+    broken = ValueError("a broken set")
+    monkeypatch.setattr(build, "all_set", partial(_raise, broken))
+    with pytest.raises(ValueError, match="broken") as raised:
+        _write_main(tmp_path / "x", counts=(1, 3))
+    assert raised.value is broken
+    assert not (tmp_path / "x").exists()
+
+
+def test_a_failed_build_keeps_a_directory_something_was_written_to(
+    tmp_path: Path,
+    tiny: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del tiny
+    note = tmp_path / "x" / "note"
+    monkeypatch.setattr(build, "all_set", partial(_write_and_raise, note))
+    with pytest.raises(ValueError, match="broken"):
+        _write_main(tmp_path / "x", counts=(1, 3))
+    assert note.exists()
+
+
+def test_an_empty_directory_already_there_is_refused_and_kept(
+    tmp_path: Path,
+    tiny: None,
+) -> None:
+    del tiny
+    with pytest.raises(FileExistsError):
+        _write_main(tmp_path, counts=(1, 3))
+    assert tmp_path.is_dir()
+
+
+def test_a_site_takes_its_counts_as_an_array(tmp_path: Path, tiny: None) -> None:
+    del tiny
+    counts = smuggle(np.array([1, 3]), list[int])
+    assert _write_main(tmp_path / "x", counts=counts).counts == (1, 3)
+
+
+def _raise(error: Exception, *args: object, **kwargs: object) -> NoReturn:
+    """Stand in for a set's rule: raise ``error``."""
+    del args, kwargs
+    raise error
+
+
+def _write_and_raise(note: Path, *args: object, **kwargs: object) -> NoReturn:
+    """Stand in for a set's rule: write ``note``, then fail."""
+    note.write_text("kept")
+    _raise(ValueError("a broken set"), *args, **kwargs)
+
+
+def _write_main(out: Path, *, counts: Sequence[int]) -> Manifest:
+    """Write the main capture's site to ``out``."""
+    pool = Pool(root="r", capped=False, provenance={}, ghosts=_GHOSTS)
+    return write_site(
+        out,
+        tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+        git_commit=_COMMIT,
+        short_decisions=_SHORT,
+        counts=counts,
+        window=64,
+    )
+
+
 def test_a_site_is_built_at_the_edges_of_what_fits_into_a_new_nested_directory(
     tmp_path: Path,
 ) -> None:
@@ -513,7 +731,8 @@ def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_a_capture_merges_both_splits_by_ordinal(archive: Path) -> None:
     pool = read_pool(archive, arm=1, capped=True, workers=2)
-    assert (pool.provenance, pool.capped) == ({"checkpoint": "c"}, True)
+    assert (pool.root, pool.capped) == (str(archive), True)
+    assert pool.provenance == {"checkpoint": "c"}
     assert [g.ordinal for g in pool.ghosts] == [0, 1, 2]
     assert [g.players for g in pool.ghosts] == [
         bytes([g.ordinal + 1]) * g.decisions for g in _GHOSTS
@@ -524,22 +743,44 @@ def test_a_capture_merges_both_splits_by_ordinal(archive: Path) -> None:
         read_pool(archive, arm=1, capped=False, workers=2, worlds=(_WORLD + 1,))
 
 
+@pytest.mark.parametrize(
+    "claim",
+    [{"death": 0}, {"timeout": 1}, {"death": 0, "timeout": 1}, {"return": 99.0}],
+)
 def test_a_summary_that_disagrees_with_the_replay_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    claim: dict[str, float],
 ) -> None:
     monkeypatch.setattr(build, "extract", _extracted)
-    directory = shard_directory(tmp_path, split=TRAIN, arm=0, worker=0)
-    directory.mkdir(parents=True)
-    claimed = dataclasses.replace(_GHOSTS[0], outcome="timeout")
-    write_shard(
-        directory,
-        index=0,
-        episodes=[_episode(claimed, split=TRAIN)],
-        provenance={},
-    )
+    _publish_claim(tmp_path, claim)
     with pytest.raises(ValueError, match="its summary says"):
         read_pool(tmp_path, arm=0, capped=False, workers=1)
+
+
+def test_a_win_need_not_end_as_its_summary_says(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(build, "extract", _won)
+    _publish_claim(tmp_path, {"return": 99.0})
+    (ghost,) = read_pool(tmp_path, arm=0, capped=False, workers=1).ghosts
+    assert ghost.outcome == "win"
+
+
+def _won(record: Record, *, ordinal: int, stride: int) -> Ghost:
+    """Stand in for ``extract``: :func:`_extracted`'s ghost, won."""
+    ghost = _extracted(record, ordinal=ordinal, stride=stride)
+    return dataclasses.replace(ghost, outcome="win")
+
+
+def _publish_claim(root: Path, claim: dict[str, float]) -> None:
+    """Publish the first main ghost's episode as arm 0, its summary changed by ``claim``."""
+    directory = shard_directory(root, split=TRAIN, arm=0, worker=0)
+    directory.mkdir(parents=True)
+    episode = _episode(_GHOSTS[0], split=TRAIN)
+    claimed = dataclasses.replace(episode, summary={**episode.summary, **claim})
+    write_shard(directory, index=0, episodes=[claimed], provenance={})
 
 
 def test_the_command_line_builds_a_site(
@@ -590,67 +831,82 @@ def test_the_command_line_hands_each_flag_to_the_build(
     monkeypatch: pytest.MonkeyPatch,
     unbroken_set: bool,
 ) -> None:
-    reads: list[tuple[Path, int, bool, int, tuple[int, ...]]] = []
-    builds: list[tuple[Path, list[TierGhosts], str, int, object, object, object]] = []
-
-    def read(
-        root: Path,
-        *,
-        arm: int,
-        capped: bool,
-        workers: int,
-        worlds: Sequence[int],
-    ) -> Pool:
-        reads.append((root, arm, capped, workers, tuple(worlds)))
-        return Pool(root=str(root), capped=capped, provenance={}, ghosts=_GHOSTS)
-
-    def write(
-        out: Path,
-        *,
-        tiers: Sequence[TierGhosts],
-        git_commit: str,
-        short_decisions: int,
-        counts: Sequence[int],
-        time_rule: TimeRule,
-        whole_wins: tuple[int, int] | None,
-    ) -> Manifest:
-        builds.append(
-            (
-                out,
-                list(tiers),
-                git_commit,
-                short_decisions,
-                counts,
-                time_rule,
-                whole_wins,
-            ),
-        )
-        return site[1]
-
-    monkeypatch.setattr(build, "read_pool", read)
-    monkeypatch.setattr(build, "write_site", write)
-    monkeypatch.setattr(build, "checkout_commit", lambda: _COMMIT)
     argv = [
-        *("build.py", "R", "O", "--tier", "a=1", "--tier", "b=2", "--extra", "E"),
+        *("R", "O", "--tier", "a=1", "--tier", "b=2", "--extra", "E"),
         *("--capped", "C", "--counts", "2,3", "--short-decisions", "77"),
         *("--win-steps", "55", "--unbroken", "b=9", "--workers", "3", "--world", "15"),
         *(("--unbroken-set", "4:66") if unbroken_set else ()),
     ]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert build.main() == 0
+    reads, built = _main_calls(monkeypatch, argv, manifest=site[1])
+    captures = (("R", False), ("E", False), ("C", True))
     assert reads == [
-        (Path(root), arm, capped, 3, (15,))
+        {"root": Path(root), "arm": arm, "capped": capped, "workers": 3, "worlds": [15]}
         for arm in (1, 2)
-        for root, capped in (("R", False), ("E", False), ("C", True))
+        for root, capped in captures
     ]
-    ((out, tiers, commit, short, counts, rule, whole),) = builds
-    assert [(t.name, t.arm, len(t.pools), t.unbroken) for t in tiers] == [
-        ("a", 1, 3, None),
-        ("b", 2, 3, 9),
-    ]
-    assert (out, commit, short, counts) == (Path("O"), _COMMIT, 77, (2, 3))
-    assert rule == TimeRule(steps=55)
-    assert whole == ((4, 66) if unbroken_set else None)
+    pools = tuple(
+        Pool(root=str(Path(root)), capped=capped, provenance={}, ghosts=())
+        for root, capped in captures
+    )
+    assert built == {
+        "out": Path("O"),
+        "tiers": [
+            TierGhosts(name="a", arm=1, pools=pools),
+            TierGhosts(name="b", arm=2, pools=pools, unbroken=9),
+        ],
+        "counts": (2, 3),
+        "short_decisions": 77,
+        "time_rule": TimeRule(steps=55),
+        "whole_wins": (4, 66) if unbroken_set else None,
+        "git_commit": _COMMIT,
+    }
+
+
+def test_the_command_line_defaults_to_the_sites_counts_and_budgets(
+    site: tuple[Path, Manifest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    argv = ["R", "O", "--tier", "a=1"]
+    reads, built = _main_calls(monkeypatch, argv, manifest=site[1])
+    assert [(read["workers"], read["worlds"]) for read in reads] == [(8, [])]
+    assert (built["counts"], built["short_decisions"]) == (
+        (100, 250, 500, 1000),
+        10_000,
+    )
+    assert (built["time_rule"], built["whole_wins"]) == (TimeRule(), None)
+
+
+def test_the_command_line_needs_a_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["build.py", "R", "O"])
+    with pytest.raises(SystemExit):
+        build.main()
+
+
+def _main_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    *,
+    manifest: Manifest,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Run the command line; return the captures it reads and the site it builds."""
+    reads: list[dict[str, object]] = []
+    builds: list[dict[str, object]] = []
+
+    def read(root: Path, *, capped: bool, **options: object) -> Pool:
+        reads.append({"root": root, "capped": capped, **options})
+        return Pool(root=str(root), capped=capped, provenance={}, ghosts=())
+
+    def write(out: Path, **options: object) -> Manifest:
+        builds.append({"out": out, **options})
+        return manifest
+
+    monkeypatch.setattr(build, "read_pool", read)
+    monkeypatch.setattr(build, "write_site", write)
+    monkeypatch.setattr(build, "checkout_commit", lambda: _COMMIT)
+    monkeypatch.setattr(sys, "argv", ["build.py", *argv])
+    assert build.main() == 0
+    (built,) = builds
+    return reads, built
 
 
 def test_the_command_lines_help_is_the_module_docstring_past_its_shell_lines(
@@ -736,7 +992,10 @@ def _episode(ghost: Ghost, *, split: int) -> Episode:
 
 def _check_group(directory: Path, first: int) -> tuple[EpisodeEntry, ...]:
     """Check one group's files against its ghosts; return its entries."""
-    entries = json_loads((directory / "episodes.json").read_text(), GroupFile).episodes
+    text = (directory / "episodes.json").read_text()
+    group = json_loads(text, GroupFile)
+    assert text == (json.dumps(dataclasses.asdict(group), separators=(",", ":")) + "\n")
+    entries = group.episodes
     players = gzip.decompress((directory / "players.bin.gz").read_bytes())
     events = read_events(gzip.decompress((directory / "events.bin.gz").read_bytes()))
     windows = [

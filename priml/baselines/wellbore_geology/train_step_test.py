@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 from torch import Tensor, nn
 
@@ -215,8 +216,34 @@ def test_prediction_device_and_precision_boundary_retains_complete_bins(
         assert transfers[id(batches[0][name])] == [
             ((torch.device(device),), {"non_blocking": device == "cuda"}),
         ]
-    live = step.call_eval(batch["media"])
-    assert isinstance(live, tuple)
+    for parameter in model.parameters():
+        assert torch.device(device) in [args[0] for args, _ in transfers[id(parameter)]]
+
+
+def test_prediction_releases_its_model_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step = probe_recipe().step.make()
+    batches = probe_batches()[:1]
+    release = Mock()
+    monkeypatch.setattr(nn.Module, "cpu", release)
+    step.predict(batches, model=step.model)
+    release.assert_not_called()
+    step.predict(batches, model=step.model, move_cpu=True)
+    release.assert_called_once_with()
+
+
+def test_prediction_without_a_model_reads_the_averaged_shadow() -> None:
+    step = probe_recipe().step.make()
+    batches = probe_batches()[:1]
+    with torch.no_grad():
+        for parameter in step.model.parameters():
+            parameter.zero_()
+    prediction, _ = step.predict(batches, move_cpu=True)
+    with torch.no_grad(), step.ema.apply_to(step.model):
+        shadow, _ = step.model(cast("Batch", batches[0])["media"])
+    assert np.array_equal(prediction, shadow.numpy())
+    assert prediction.any()
 
 
 def test_model_constructor_stays_cpu_before_runtime_placement(

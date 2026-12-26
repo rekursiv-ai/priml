@@ -263,8 +263,7 @@ def test_cell_traces_and_places_its_forward(
         torch.randn(6, 5, requires_grad=input_requires_grad),
         torch.randn(6, 7, requires_grad=state_requires_grad),
     )
-    module = config.make()
-    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs).params == 3 * 7 * (5 + 7) + (2 * 3 * 7 if bias else 0)
 
 
 @pytest.mark.parametrize(

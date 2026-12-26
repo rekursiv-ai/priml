@@ -918,20 +918,64 @@ def test_mixup_cutmix_reads_media_tensor_by_default() -> None:
     assert result["label"].shape == (2, 2)
 
 
-def test_mixup_cutmix_accepts_list_labels_when_mixing(
+@pytest.mark.parametrize(
+    "labels",
+    [
+        [0, 1],
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0, 1], dtype=torch.uint8),
+    ],
+    ids=["list", "int32", "uint8"],
+)
+def test_mixup_cutmix_mixes_labels_of_any_integer_type(
     monkeypatch: pytest.MonkeyPatch,
+    labels: Tensor | list[int],
 ) -> None:
     monkeypatch.setattr(torch, "randperm", _swap_pair)
-    batch: dict[str, object] = {
+    monkeypatch.setattr(random, "betavariate", _constant_draw(0.75))
+    batch: MixupCutmix.Input = {
         "media_tensor": torch.zeros(2, 3, 4, 5),
+        "label": labels,
+    }
+    config = MixupCutmix.Config(num_classes=2, label_smoothing=0.0, switch_prob=0.0)
+
+    _, label = _mixed(next(iter(config.make()(iter([batch])))))
+
+    assert torch.equal(label, torch.tensor([[0.75, 0.25], [0.25, 0.75]]))
+
+
+@pytest.mark.gpu_torch_cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("switch_prob", [0.0, 1.0], ids=["mixup", "cutmix"])
+def test_mixup_cutmix_mixes_host_labels_with_cuda_images(switch_prob: float) -> None:
+    batch: MixupCutmix.Input = {
+        "media_tensor": torch.zeros(2, 3, 4, 5, device="cuda"),
         "label": [0, 1],
     }
-    processor = MixupCutmix.Config(num_classes=2, label_smoothing=0.0, prob=1.0).make()
+    config = MixupCutmix.Config(num_classes=4, switch_prob=switch_prob)
 
-    result = next(iter(processor(iter([batch]))))
+    image, label = _mixed(next(iter(config.make()(iter([batch])))))
 
-    assert isinstance(result["label"], Tensor)
-    assert result["label"].shape == (2, 2)
+    assert (image.device.type, label.device.type) == ("cuda", "cpu")
+    torch.testing.assert_close(label.sum(dim=-1), torch.ones(2))
+
+
+@pytest.mark.parametrize("switch_prob", [0.0, 1.0], ids=["mixup", "cutmix"])
+def test_mixup_cutmix_leaves_targets_where_the_labels_are(switch_prob: float) -> None:
+    batch = _mixup_batch()
+    batch["label"] = torch.tensor([0, 1], device="meta")
+    config = MixupCutmix.Config(num_classes=4, switch_prob=switch_prob)
+
+    image, label = _mixed(next(iter(config.make()(iter([batch])))))
+
+    assert (image.device.type, label.device.type) == ("cpu", "meta")
+
+
+def test_mixup_cutmix_refuses_a_missing_label() -> None:
+    batch = _mixup_batch()
+    batch["label"] = [0, None]
+    with pytest.raises(TypeError):
+        next(iter(MixupCutmix.Config().make()(iter([batch]))))
 
 
 @pytest.mark.parametrize(

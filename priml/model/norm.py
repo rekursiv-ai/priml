@@ -45,6 +45,13 @@ class RMSNorm(nn.Module):
         dtype: torch.dtype | None = None
         """Data type for parameters."""
 
+        dtype_autocast: torch.dtype | None = None
+        """Dtype the input is normalized in; None leaves it to torch's kernel.
+
+        The normalized input is rounded to the input's dtype before the weight scales
+        it, where the kernel rounds once, after the scale. Hugging Face spells the norm
+        of Llama, Qwen and others so, in float32."""
+
         @override
         def finalize(self) -> Self:
             infer_same_width(self)
@@ -54,6 +61,7 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.normalized_shape = (config.channels_in,)
         self.eps = config.eps
+        self.dtype_autocast = config.dtype_autocast
         self.elementwise_affine = config.elementwise_affine
         self.weight: nn.Parameter | None
         if config.elementwise_affine:
@@ -76,42 +84,33 @@ class RMSNorm(nn.Module):
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
-        # CUDA autocast runs rms_norm in float32 from torch 2.15 on and returns
-        # float32; a normed query or key then reaches a custom attention op
-        # (FA4) beside a half-precision value, which autocast never casts.
-        return functional.rms_norm(
-            input,
-            self.normalized_shape,
-            self.weight,
-            self.eps,
-        ).type_as(input)
-
-
-class QwenRMSNorm(RMSNorm):
-    """Preserve Qwen's float32 operation boundaries with Priml's RMS parameters."""
-
-    class Config(Makes["QwenRMSNorm"], RMSNorm.Config):
-        """The existing RMSNorm fields and parameter layout."""
-
-    @override
-    def forward(self, input: Tensor, **kwargs: object) -> Tensor:
-        del kwargs
+        if self.dtype_autocast is None:
+            # CUDA autocast runs rms_norm in float32 from torch 2.15 on and returns
+            # float32; a normed query or key then reaches a custom attention op
+            # (FA4) beside a half-precision value, which autocast never casts.
+            return functional.rms_norm(
+                input,
+                self.normalized_shape,
+                self.weight,
+                self.eps,
+            ).type_as(input)
         if input.shape[-1:] != self.normalized_shape:
             raise RuntimeError(
                 f"Input width {input.shape[-1]} differs from normalized_shape "
                 f"{self.normalized_shape}.",
             )
-        value = input.float()
+        # Not ``rms_norm`` of the cast input: its CUDA kernel rounds otherwise in float32.
+        value = input.to(self.dtype_autocast)
         eps = torch.finfo(input.dtype).eps if self.eps is None else self.eps
         inverse_rms = torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + eps)
         normalized = (value * inverse_rms).to(input.dtype)
         return normalized if self.weight is None else self.weight * normalized
 
 
-class Qwen35RMSNormGated(nn.Module):
-    """Normalize per value head, then apply the Qwen3.5 fp32 SiLU gate."""
+class RMSNormGated(nn.Module):
+    """Normalize per value head, then scale by the float32 SiLU of a gate."""
 
-    class Config(Fig["Qwen35RMSNormGated"]):
+    class Config(Fig["RMSNormGated"]):
         channels_in: int = -1
         """Per-head value width, inherited from the attention layer."""
 

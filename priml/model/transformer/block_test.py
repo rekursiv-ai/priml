@@ -196,6 +196,8 @@ def test_an_uncached_call_sends_no_cache_to_a_mixer_without_one(
     output = _stream(model, x, marker="forwarded")
 
     torch.testing.assert_close(output, 4 * x + 24)
+    output = _stream(model, x, residual=x, marker="forwarded")
+    torch.testing.assert_close(output, 8 * x + 24)
 
 
 @pytest.mark.parametrize("prenorm", [True, False])

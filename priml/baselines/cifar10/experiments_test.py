@@ -25,8 +25,7 @@ if TYPE_CHECKING:
 
     from _typeshed import DataclassInstance
 
-from configgle import InlineConfig
-from treekle.absent import ABSENT
+from configgle import InlineConfig, PartialConfig
 
 from priml.baselines.cifar10 import experiments
 from priml.baselines.cifar10.data import Cifar10Data
@@ -41,8 +40,11 @@ from priml.baselines.cifar10.experiments import (
 )
 from priml.baselines.cifar10.model import ConvBlock, ResNet, SpeedNet
 from priml.baselines.cifar10.train_step import Cifar10TrainStep
+from priml.math.schedules import polynomial
 from priml.metrics.topk import TopK
-from priml.optimizers import CompositeOptimizer
+from priml.optimizers import CompositeOptimizer, Muon
+from priml.optimizers.muon import adjust_lr_conv_heuristic
+from priml.optimizers.parameter_filter import complement, excluding
 from priml.runtime import SingleProcess
 from priml.testing.experiments import ExperimentFactory
 from priml.testing.golden import assert_pprint_golden
@@ -244,41 +246,55 @@ def test_exp000_reports_top1_accuracy() -> None:
 def test_exp001_changes_only_the_architecture_and_budget() -> None:
     # The budget moves with the architecture: SpeedNet exists to reach
     # accuracy in far fewer epochs, so running it for exp000's 30 would not
-    # be the same experiment. ``>=`` because swapping the model Config class
-    # also reports every field the two classes do not share.
-    assert _deltas(exp000(), exp001()) >= {
-        "experiment_name",
-        "step.model",
-        "step.total_train_steps",
-        "max_steps",
-    }
-    assert not _deltas(exp000(), exp001()) & {
-        "step.optimizer",
-        "step.schedule",
-        "step.label_smoothing",
-        "step.use_tta",
-        "step.translate_pad",
-        "seed",
-    }
+    # be the same experiment.
+    expected = exp000()
+    expected.experiment_name = "exp001"
+    expected.step.model = SpeedNet.Config(channels_in=3, channels_out=10)
+    expected.max_steps = expected.step.total_train_steps = 8 * 97
+    assert _flatten(exp001()) == _flatten(expected)
 
 
 def test_exp002_changes_only_the_optimizer() -> None:
     # The schedule shape moves with the optimizer: Muon's published recipe
     # anneals polynomially, so the two are one change, not two.
-    assert _deltas(exp001(), exp002()) == {
-        "experiment_name",
-        "step.optimizer.optimizers",
-        "step.optimizer.select",
-        "step.schedule",
-    }
+    expected = exp001()
+    expected.experiment_name = "exp002"
+    on_muon = excluding(Muon.eligible_tensor, "head")
+    sgd = PartialConfig(torch.optim.SGD, lr=0.67, momentum=0.85, nesterov=True)
+    muon = Muon.Config(lr=0.24, momentum=0.6, nesterov=True, ns_steps=3)
+    muon.weight_decay = 0.0125
+    muon.adjust_lr_fn = adjust_lr_conv_heuristic
+    expected.step.optimizer = CompositeOptimizer.Config(
+        optimizers=[sgd, muon],
+        select=[complement(on_muon), on_muon],
+    )
+    expected.step.schedule = PartialConfig(polynomial, power=1.2)
+    assert _flatten(exp002()) == _flatten(expected)
 
 
 def test_exp003_changes_only_evaluation() -> None:
-    assert _deltas(exp002(), exp003()) == {"experiment_name", "step.use_tta"}
+    expected = exp002()
+    expected.experiment_name = "exp003"
+    expected.step.use_tta = True
+    assert _flatten(exp003()) == _flatten(expected)
 
 
 def test_exp004_changes_only_initialization() -> None:
-    assert _deltas(exp003(), exp004()) == {"experiment_name", "step.model.init_conv"}
+    expected = exp003()
+    expected.experiment_name = "exp004"
+    assert isinstance(expected.step.model, SpeedNet.Config)
+    expected.step.model.init_conv = torch.nn.init.dirac_
+    assert _flatten(exp004()) == _flatten(expected)
+
+
+def test_smoke_changes_only_the_budget_and_network_size() -> None:
+    expected = exp000()
+    expected.experiment_name = "exp_smoke"
+    expected.max_steps = expected.step.total_train_steps = 97
+    assert isinstance(expected.step.model, ResNet.Config)
+    expected.step.model.channels_hidden = (4, 8)
+    expected.step.model.blocks_per_stage = 1
+    assert _flatten(exp_smoke()) == _flatten(expected)
 
 
 def test_forks_do_not_mutate_their_parent() -> None:
@@ -313,20 +329,6 @@ def test_each_fork_names_its_parent_in_the_first_line() -> None:
     ):
         summary = (child.__doc__ or "").splitlines()[0]
         assert parent.__name__ in summary, child.__name__
-
-
-# A field holding a nested Config is descended into, so a change buried in
-# ``step.model`` is reported at the leaf that actually moved -- unless the two sides
-# hold DIFFERENT Config classes, in which case the swap itself is the single change and
-# its fields are not comparable.
-def _deltas(parent: Cifar10TrainLoop, child: Cifar10TrainLoop) -> set[str]:
-    """Return the dotted names of the fields that differ between two configs."""
-    flat_parent, flat_child = _flatten(parent), _flatten(child)
-    return {
-        name
-        for name in flat_parent.keys() | flat_child.keys()
-        if flat_parent.get(name, ABSENT) != flat_child.get(name, ABSENT)
-    }
 
 
 def _flatten(config: DataclassInstance, prefix: str = "") -> dict[str, object]:

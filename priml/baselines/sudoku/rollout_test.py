@@ -85,9 +85,10 @@ def test_checkpoint_rollout_needs_steps_and_persistence_rejects_drift() -> None:
         predictions=rollout.predictions.clone(),
     )
     unstable.predictions[0, 0, 0] = 3
-    assert torch.isneginf(
-        learned_persistence_scores(unstable, require_prediction_stability=True)[0],
-    )
+    assert learned_persistence_scores(
+        unstable,
+        require_prediction_stability=True,
+    ).tolist() == [float("-inf"), 2.0]
 
 
 def test_segmented_rollout_continues_confident_rows_past_q8() -> None:
@@ -507,6 +508,123 @@ def test_persistent_rollout_scores_the_weakest_checkpoint() -> None:
     )
     assert torch.equal(logits, checkpoint.logits)
     assert torch.equal(scores, checkpoint.q_scores.min(dim=1).values)
+
+
+def test_family_rollout_feeds_back_decoded_grids_and_probes_step_eight() -> None:
+    model = _StepClock()
+    identifiers = torch.tensor([4, 7])
+    out, q_halt8 = family_rollout(
+        cast("latent_recursion.LatentRecursion", model),
+        _boards(),
+        step_kwargs={"puzzle_identifiers": identifiers},
+        max_steps=10,
+    )
+    assert torch.equal(torch.stack(model.feedback), _clamped_feedback(10))
+    assert all(ids is identifiers for ids in model.identifiers)
+    assert q_halt8.tolist() == [8, 108]
+    assert out["q_halt"].tolist() == [10, 110]
+
+
+@pytest.mark.parametrize("checkpoints", [(2,), (1, 3, 4), (1, 5)])
+def test_checkpoint_rollout_keeps_each_checkpoint_in_order(
+    checkpoints: tuple[int, ...],
+) -> None:
+    model = _StepClock()
+    rollout = learned_checkpoint_rollout_rows(
+        cast("latent_recursion.LatentRecursion", model),
+        {},
+        5,
+        _boards(),
+        torch.arange(2),
+        checkpoints=checkpoints,
+    )
+    assert torch.equal(torch.stack(model.feedback), _clamped_feedback(5))
+    assert rollout.q_scores.tolist() == [
+        list(checkpoints),
+        [100 + step for step in checkpoints],
+    ]
+    assert rollout.predictions.tolist() == [[[step] * 3 for step in checkpoints]] * 2
+    assert torch.equal(rollout.logits.argmax(dim=-1), torch.full((2, 3), 5))
+
+
+@pytest.mark.parametrize(
+    ("stability", "expected"),
+    [(False, [2.0, 102.0]), (True, [float("-inf")] * 2)],
+)
+def test_persistent_rollout_gathers_rows_and_rejects_drift_on_request(
+    stability: bool,
+    expected: list[float],
+) -> None:
+    model = _StepClock()
+    _, scores = learned_persistent_rollout_rows(
+        cast("latent_recursion.LatentRecursion", model),
+        {"puzzle_identifiers": torch.tensor([7, 8, 9])},
+        3,
+        _boards(),
+        torch.tensor([2, 0]),
+        checkpoints=(2, 3),
+        require_prediction_stability=stability,
+    )
+    assert scores.tolist() == expected
+    assert [cast("Tensor", ids).tolist() for ids in model.identifiers] == [[9, 7]] * 3
+
+
+def test_segmented_rollout_at_the_split_returns_every_rows_last_step() -> None:
+    logits, scores = segmented_rollout_rows(
+        cast("latent_recursion.LatentRecursion", _StepClock()),
+        {},
+        8,
+        _boards(),
+        torch.arange(2),
+        continue_threshold=50.0,
+        early_exit_at_q8=True,
+    )
+    assert scores.tolist() == [8, 108]
+    assert torch.equal(logits.argmax(dim=-1), torch.full((2, 3), 8))
+
+
+def _boards() -> Tensor:
+    """Return two boards whose givens are the tokens from 2 to 10."""
+    return torch.tensor([[2, 10, 1], [11, 0, 5]])
+
+
+def _clamped_feedback(steps: int) -> Tensor:
+    """Return each step's feedback: the boards, then decoded grids under the givens."""
+    decoded = [torch.tensor([[2, 10, t], [t, t, 5]]) for t in range(1, steps)]
+    return torch.stack([_boards(), *decoded])
+
+
+class _StepClock:
+    """A model decoding step ``t`` to token ``t`` with halt logit ``t + 100 * row``."""
+
+    device = torch.device("cpu")
+
+    def __init__(self) -> None:
+        self.feedback: list[Tensor] = []
+        self.identifiers: list[Tensor | None] = []
+
+    def init_z(self, batch_size: int) -> tuple[Tensor, Tensor]:
+        return torch.zeros(batch_size, 1), 100.0 * torch.arange(batch_size)[:, None]
+
+    def act_step(
+        self,
+        input_ids: Tensor,
+        z_slow: Tensor,
+        z_fast: Tensor,
+        *,
+        puzzle_identifiers: Tensor | None = None,
+        feedback_ids: Tensor,
+    ) -> dict[str, Tensor]:
+        self.feedback.append(feedback_ids)
+        self.identifiers.append(puzzle_identifiers)
+        z_slow, z_fast = z_slow + 1, z_fast + 1
+        step = z_slow.long().unsqueeze(-1).expand(*input_ids.shape, 1)
+        return {
+            "logits": torch.zeros(*input_ids.shape, 16).scatter(2, step, 1.0),
+            "q_halt": z_fast[:, 0],
+            "z_slow": z_slow,
+            "z_fast": z_fast,
+        }
 
 
 if __name__ == "__main__":

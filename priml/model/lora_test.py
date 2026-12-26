@@ -353,6 +353,11 @@ def test_frozen_updates_start_at_nothing_and_are_not_trained() -> None:
         FrozenLora.Config(rank=0, channels_in=CHANNELS_IN).make()
 
 
+def test_a_frozen_update_may_have_rank_one() -> None:
+    config = FrozenLora.Config(rank=1, channels_in=CHANNELS_IN, segments=[*SEGMENTS])
+    assert config.make().delta().shape == (sum(SEGMENTS), CHANNELS_IN)
+
+
 def test_lora_linear_fills_the_fused_projection_slots() -> None:
     attention = Attention.Config(CHANNELS_IN * 2, num_heads=2, num_heads_kv=1)
     attention.proj_qkv = LoraLinear.Config()

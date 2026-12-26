@@ -70,6 +70,49 @@ def remap_state_dict(
     return mapped
 
 
+def fuse_heads(
+    state: Mapping[str, Tensor],
+    *,
+    layers: tuple[str, ...],
+    fused: str,
+    heads: int,
+) -> dict[str, Tensor]:
+    """Stack separate projections into one ``EnsembleLinear``, a member per head.
+
+    Args:
+      state: Checkpoint state.
+      layers: Name components of the separate layers, in the order to stack them,
+        e.g. ``("q_proj", "k_proj", "v_proj")``.
+      fused: Name component that replaces them, e.g. ``"proj_qkv"``.
+      heads: Heads in each separate layer.
+
+    Returns:
+      mapped: The state with each group's weights as ``[len(layers) * heads,
+        channels_head, channels_in]`` and its biases as ``[len(layers) * heads,
+        channels_head]``; every other tensor is unchanged.
+
+    Raises:
+      KeyError: A group lacks one of its layers.
+
+    """
+    mapped: dict[str, Tensor] = {}
+    for name, value in state.items():
+        parts = name.split(".")
+        found = [layer for layer in layers if layer in parts]
+        if not found:
+            mapped[name] = value
+        elif found[0] == layers[0]:
+            index = parts.index(layers[0])
+            prefix, suffix = parts[:index], parts[index + 1 :]
+            mapped[".".join((*prefix, fused, *suffix))] = torch.cat(
+                [
+                    state[".".join((*prefix, layer, *suffix))].unflatten(0, (heads, -1))
+                    for layer in layers
+                ],
+            )
+    return mapped
+
+
 def checkpoint_model[ModuleT: nn.Module](
     config: Makeable[ModuleT],
     state: Mapping[str, Tensor],

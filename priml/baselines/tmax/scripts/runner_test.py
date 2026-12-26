@@ -219,11 +219,10 @@ def test_checkpoint_probe_accepts_the_same_inventory_on_every_node(
     tmp_path: Path,
 ) -> None:
     checkpoint = _staged_checkpoint(tmp_path)
-    expected = runner._checkpoint_inventory(str(checkpoint))
-    assert expected is not None
-    ray = _probe_ray(
-        [{"Alive": True, "NodeManagerAddress": "10.0.0.1"}],
-        lambda _node: expected,
+    ray = FakeRay(
+        live_nodes=[{"Alive": True, "NodeManagerAddress": "10.0.0.1"}],
+        tasks=_probe_task,
+        resolve=lambda ref: runner._checkpoint_inventory(cast("_NodeRef", ref).path),
     )
     runner._require_checkpoint_on_ray_nodes(checkpoint, ray)
 
@@ -420,34 +419,32 @@ def test_serialization_refuses_missing_behavior_logprobs() -> None:
 def test_mocked_orchestration_collects_and_shards_updates(tmp_path: Path) -> None:
     # The fixed-corpus loop collects each update and appends its shard.
     session = testing.session(_api())
-    calls: list[int] = []
+    config = RunnerConfig(
+        output_dir=tmp_path,
+        run_name="mock",
+        num_updates=2,
+        start_step=3,
+        num_prompts=1,
+        samples_per_prompt=2,
+    )
+    calls: list[tuple[object, object, int]] = []
 
     def collect(
         session: CollectionSession,
         config: RunnerConfig,
         step: int,
     ) -> tuple[_FakeBatch, _FakeResult, list[float]]:
-        del session, config
-        calls.append(step)
+        calls.append((session, config, step))
         return _batch(), _result(), [-0.5, 0.5]
 
-    paths = run_updates(
-        RunnerConfig(
-            output_dir=tmp_path,
-            run_name="mock",
-            num_updates=2,
-            num_prompts=1,
-            samples_per_prompt=2,
-        ),
-        session,
-        collect_update=collect,
-    )
+    paths = run_updates(config, session, collect_update=collect)
 
-    assert calls == [0, 1]
+    assert [step for _, _, step in calls] == [3, 4]
+    assert all(call[0] is session and call[1] is config for call in calls)
     assert paths == [tmp_path / "mock_rollouts_000000.jsonl"] * 2
     lines = paths[0].read_text(encoding="utf-8").splitlines()
     assert len(lines) == 4
-    assert json.loads(lines[2])["step"] == 1
+    assert json.loads(lines[2])["step"] == 4
     assert json.loads(lines[2])["tool_mask"] == [1, 0]
 
 
@@ -763,16 +760,19 @@ def test_prime_prompts_fills_the_configured_inflight_window() -> None:
     ]
 
 
-def test_run_primes_collects_and_closes_its_ray_runtime(
+@pytest.mark.parametrize("started_ray", [False, True])
+def test_run_primes_collects_and_closes_only_its_own_ray_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    started_ray: bool,
 ) -> None:
     events: list[str] = []
     paths = [tmp_path / "rollouts.jsonl"]
     ray = FakeRay(events=events)
     api = _api(ray=ray)
     session = testing.session(api)
-    session.started_ray = True
+    session.started_ray = started_ray
 
     def build(config: RunnerConfig, api: UpstreamApi) -> CollectionSession:
         del config, api
@@ -793,7 +793,8 @@ def test_run_primes_collects_and_closes_its_ray_runtime(
     monkeypatch.setattr(runner, "run_updates", collect)
 
     assert run(RunnerConfig(output_dir=tmp_path), api) == paths
-    assert events == ["build", "prime", "collect", "shutdown"]
+    closed = ["shutdown"] if started_ray else []
+    assert events == ["build", "prime", "collect", *closed]
 
 
 def test_run_resolves_paths_before_loading_upstream(
@@ -838,23 +839,79 @@ def test_runner_cli_resolves_defaults_under_base_dir(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    captured: list[RunnerConfig] = []
-
-    def run(config: RunnerConfig) -> list[Path]:
-        captured.append(config)
-        return [tmp_path / "shard.jsonl"]
-
-    monkeypatch.setattr(runner, "run", run)
-    monkeypatch.setattr("sys.argv", ["runner", "--base-dir", str(tmp_path)])
-
-    assert runner.main() == 0
-    assert capsys.readouterr().out == f"{tmp_path / 'shard.jsonl'}\n"
-    assert len(captured) == 1
-    config = captured[0]
+    config = _main_config(monkeypatch, f"--base-dir={tmp_path}")
+    assert capsys.readouterr().out == "/shard.jsonl\n"
     assert config.working_dir == tmp_path / "runs/tmax/exp000"
     assert config.checkpoint == tmp_path / "models/Qwen3.5-4B"
     assert config.output_dir == tmp_path / "runs/tmax/exp000/rollouts"
     assert config.upstream_root == tmp_path / "datasets/tmax/upstream/tmax"
+    assert config == RunnerConfig(base_dir=tmp_path).finalize()
+
+
+def _main_config(monkeypatch: pytest.MonkeyPatch, *flags: str) -> RunnerConfig:
+    """Run the CLI with collection stubbed; return the config it collected with."""
+    captured: list[RunnerConfig] = []
+
+    def run(config: RunnerConfig) -> list[Path]:
+        captured.append(config)
+        return [Path("/shard.jsonl")]
+
+    monkeypatch.setattr(runner, "run", run)
+    monkeypatch.setattr("sys.argv", ["runner", *flags])
+    assert runner.main() == 0
+    [config] = captured
+    return config
+
+
+def test_runner_cli_reads_beneath_scratch_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _main_config(monkeypatch)
+    assert config == RunnerConfig(base_dir=Path("/opt/scratch")).finalize()
+
+
+def test_runner_cli_flags_reach_the_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _main_config(
+        monkeypatch,
+        f"--base-dir={tmp_path}",
+        "--working-dir=/work",
+        "--checkpoint=/checkpoint",
+        "--output-dir=/out",
+        "--upstream-root=/upstream",
+        "--run-name=name",
+        "--dataset-repo=org/repo",
+        "--dataset-path=/rows.parquet",
+        "--task-data-dir=/tasks",
+        "--dataset-split=validation",
+        "--num-updates=2",
+        "--start-step=3",
+        "--num-prompts=4",
+        "--samples-per-prompt=5",
+        "--seed=6",
+        "--system-prompt-override-file=/prompt.txt",
+    )
+    expected = RunnerConfig(
+        base_dir=tmp_path,
+        working_dir=Path("/work"),
+        checkpoint=Path("/checkpoint"),
+        output_dir=Path("/out"),
+        upstream_root=Path("/upstream"),
+        run_name="name",
+        dataset_repo="org/repo",
+        dataset_path=Path("/rows.parquet"),
+        task_data_dir=Path("/tasks"),
+        dataset_split="validation",
+        num_updates=2,
+        start_step=3,
+        num_prompts=4,
+        samples_per_prompt=5,
+        seed=6,
+        system_prompt_override_file=Path("/prompt.txt"),
+    )
+    assert config == expected.finalize()
 
 
 def test_session_refuses_missing_pinned_dataset_assets(tmp_path: Path) -> None:
@@ -960,7 +1017,96 @@ def test_collection_reports_to_the_session_actor_manager() -> None:
     )
     assert seen == [session.actor_manager]
     assert age_limits == [3]
+    assert [record["step"] for record in records] == [5, 5]
     assert [record["advantage"] for record in records] == [-0.5, 0.5]
+
+
+def test_collected_advantages_center_each_group_in_float32() -> None:
+    groups = np.asarray([[0.1, 0.4], [0.7, 0.2]], dtype=np.float32)
+    batch = _batch()
+    batch.scores = [0.1, 0.4, 0.7, 0.2]
+    _, _, advantages = collect_update(
+        _queued_session([(0, batch)]),
+        RunnerConfig(num_prompts=1, samples_per_prompt=2),
+        0,
+        max_result_age_steps=None,
+    )
+    centered = groups - groups.mean(axis=1, keepdims=True)
+    assert advantages == centered.flatten().tolist()
+
+
+def test_collection_skips_results_past_the_age_limit() -> None:
+    stale, fresh = _batch(), _batch()
+    batch, _, _ = collect_update(
+        _queued_session([(1, stale), (2, fresh)]),
+        RunnerConfig(num_prompts=1, samples_per_prompt=2),
+        5,
+        max_result_age_steps=3,
+    )
+    assert batch is fresh
+
+
+def test_collection_queues_a_prompt_for_each_result_it_consumes() -> None:
+    session = _queued_session([(0, _batch()), (0, _batch())])
+    collect_update(
+        session,
+        RunnerConfig(num_prompts=2, samples_per_prompt=2),
+        0,
+        max_result_age_steps=None,
+    )
+    assert session.prompt_queue == ["prompt-0", "prompt-1"]
+
+
+def _queued_session(results: list[tuple[int, _FakeBatch]]) -> CollectionSession:
+    """Return a session whose queue holds ``(policy step, batch)`` results."""
+    api = _api(
+        upstream_modules=_FakeUpstream(
+            accumulate_inference_batches=_accumulate,
+            compute_group_advantages=_group_advantages,
+        ),
+    )
+    loader = FakeLoader(f"prompt-{index}" for index in range(len(results)))
+    session = testing.session(api, loader=loader)
+    session.inference_queue = results
+    session.prompt_queue = list[object]()
+    return session
+
+
+def _accumulate(
+    inference_queue: list[tuple[int, _FakeBatch]],
+    generation_config: object,
+    *,
+    num_prompts: int,
+    training_step: int,
+    max_result_age_steps: int | None,
+    replenish_prompts: bool,
+    iter_dataloader: FakeLoader,
+    **kwargs: object,
+) -> tuple[_FakeResult, _FakeBatch, None, None]:
+    """Consume queued results as TMax does, and return the last one kept."""
+    del generation_config
+    prompt_queue = cast("list[object]", kwargs["param_prompt_Q"])
+    kept: list[_FakeBatch] = []
+    while len(kept) < num_prompts:
+        policy_step, batch = inference_queue.pop(0)
+        if replenish_prompts:
+            prompt_queue.append(next(iter_dataloader))
+        age = training_step - policy_step
+        if max_result_age_steps is None or age <= max_result_age_steps:
+            kept.append(batch)
+    return _result(), kept[-1], None, None
+
+
+def _group_advantages(
+    *,
+    scores: np.ndarray,
+    num_samples_per_prompt: int,
+    advantage_normalization_type: str,
+) -> np.ndarray:
+    """Center each prompt's scores, the one normalization TMax's recipe uses."""
+    assert advantage_normalization_type == "centered"
+    groups = scores.reshape(-1, num_samples_per_prompt)
+    return (groups - groups.mean(axis=1, keepdims=True)).reshape(-1)
 
 
 class _Settable:
@@ -1100,7 +1246,13 @@ def test_build_session_wires_upstream_with_the_released_settings(
 ) -> None:
     monkeypatch.setattr(runner, "_require_checkpoint_on_ray_nodes", _skip_probe)
     fake = _BuildUpstream()
-    config = _staged(tmp_path)
+    config = dataclasses.replace(
+        _staged(tmp_path),
+        temperature=0.5,
+        top_p=0.25,
+        response_length=20,
+        seed=8,
+    )
     session = build_session(
         config,
         testing.upstream_api(
@@ -1115,9 +1267,15 @@ def test_build_session_wires_upstream_with_the_released_settings(
     assert session.actor_manager == ("actor", "ActorManagerClass")
     streaming = cast("_Settable", fake.calls["streaming"])
     assert streaming.stop_strings == ["<stop>", "</tool>"]
-    sampling = cast("dict[str, object]", fake.calls["SamplingConfig"])
-    assert sampling["n"] == 4
-    assert sampling["logprobs"] == 1
+    assert fake.calls["SamplingConfig"] == {
+        "temperature": 0.5,
+        "top_p": 0.25,
+        "max_tokens": 20,
+        "n": 4,
+        "stop": ["<stop>", "</tool>"],
+        "seed": 8,
+        "logprobs": 1,
+    }
     engine_kwargs = cast("tuple[object, dict[str, object]]", fake.calls["engines"])[1]
     assert engine_kwargs["mask_tool_use"] is True
     assert engine_kwargs["prompt_queue"] == ("queue", 10)
@@ -1181,9 +1339,13 @@ def test_a_ray_context_exposing_get_runtime_env_is_read(
     assert runner._initialized_runtime_env(ray) == expected
 
 
-def test_a_checkpoint_missing_on_the_driver_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["absent", "."], ids=["absent", "empty"])
+def test_a_checkpoint_missing_on_the_driver_is_refused(
+    tmp_path: Path,
+    name: str,
+) -> None:
     with pytest.raises(FileNotFoundError, match="missing or empty on the driver"):
-        runner._require_checkpoint_on_ray_nodes(tmp_path / "absent", FakeRay())
+        runner._require_checkpoint_on_ray_nodes(tmp_path / name, FakeRay())
 
 
 def test_a_cluster_without_live_nodes_is_refused(tmp_path: Path) -> None:
@@ -1236,11 +1398,23 @@ def test_a_system_prompt_override_resolves_under_base_dir(tmp_path: Path) -> Non
             "lengths must be positive",
         ),
         (
+            dataclasses.replace(RunnerConfig(), response_length=0),
+            "lengths must be positive",
+        ),
+        (
+            dataclasses.replace(RunnerConfig(), per_turn_max_tokens=0),
+            "per-turn length and max_steps must be positive",
+        ),
+        (
             dataclasses.replace(RunnerConfig(), max_steps=0),
             "max_steps must be positive",
         ),
         (
             dataclasses.replace(RunnerConfig(), num_engines=0),
+            "Engine counts must be positive",
+        ),
+        (
+            dataclasses.replace(RunnerConfig(), tensor_parallel_size=0),
             "Engine counts must be positive",
         ),
         (
@@ -1268,6 +1442,25 @@ def test_a_system_prompt_override_resolves_under_base_dir(tmp_path: Path) -> Non
 def test_invalid_runner_settings_are_refused(config: RunnerConfig, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         config.make()
+
+
+@pytest.mark.parametrize("active_sampling", [False, True])
+def test_the_smallest_runner_settings_are_accepted(*, active_sampling: bool) -> None:
+    config = RunnerConfig(
+        num_updates=1,
+        num_prompts=1,
+        samples_per_prompt=2,
+        max_prompt_tokens=1,
+        response_length=1,
+        per_turn_max_tokens=1,
+        max_steps=1,
+        num_engines=1,
+        tensor_parallel_size=1,
+        pool_size=1,
+        active_sampling=active_sampling,
+        async_steps=2 if active_sampling else 1,
+    )
+    assert config.make().config == config.finalize()
 
 
 # -- upstream import ----------------------------------------------------------
@@ -1325,19 +1518,26 @@ def test_upstream_import_binds_every_pinned_module(
 # -- collection ---------------------------------------------------------------
 
 
-def test_collection_refuses_an_empty_retained_batch() -> None:
-    session = testing.session(testing.upstream_api(_NoRollouts()))
-    with pytest.raises(RuntimeError, match="no retained rollouts at training step 3"):
-        collect_update(session, RunnerConfig(), 3, max_result_age_steps=None)
-
-
-class _NoRollouts:
-    def accumulate_inference_batches(
-        self,
+@pytest.mark.parametrize(
+    ("result", "batch"),
+    [(None, None), (_result(), None), (None, _batch())],
+    ids=["neither", "result", "batch"],
+)
+def test_collection_refuses_an_empty_retained_batch(
+    result: _FakeResult | None,
+    batch: _FakeBatch | None,
+) -> None:
+    def accumulate(
         *_args: object,
         **_kwargs: object,
-    ) -> tuple[None, None, None, None]:
-        return None, None, None, None
+    ) -> tuple[_FakeResult | None, _FakeBatch | None, None, None]:
+        return result, batch, None, None
+
+    session = testing.session(
+        _api(upstream_modules=_FakeUpstream(accumulate_inference_batches=accumulate)),
+    )
+    with pytest.raises(RuntimeError, match="no retained rollouts at training step 3"):
+        collect_update(session, RunnerConfig(), 3, max_result_age_steps=None)
 
 
 @dataclass(kw_only=True, slots=True)

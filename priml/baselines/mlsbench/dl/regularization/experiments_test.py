@@ -148,18 +148,24 @@ def test_exp008_is_the_mobilenetv2_fmnist_setting() -> None:
     assert changed_fields(expected, exp008()) == set()
 
 
+def test_exp004_warms_up_for_five_epochs() -> None:
+    schedule = exp004().step.schedule
+    assert isinstance(schedule, PartialConfig)
+    assert schedule.deferred_call()[2] == {"warmup_epochs": 5}
+
+
 @pytest.mark.parametrize(
-    ("factory", "takes_every_conv"),
-    [(exp007, False), (exp011, True)],
-    ids=["exp007", "exp011"],
+    ("factory", "skipped"),
+    [(exp003, "shortcut"), (exp007, ""), (exp011, None)],
+    ids=["exp003", "exp007", "exp011"],
 )
 def test_orthogonal_selects_as_the_scripts_conv_name_filter_does(
     factory: ExperimentFactory[VisionTrainLoop],
     *,
-    takes_every_conv: bool,
+    skipped: str | None,
     tmp_path: Path,
 ) -> None:
-    """The script takes 4-D weights named ``conv``: none of VGG's, all of MobileNetV2's."""
+    """The script names every 4-D weight ``conv`` but VGG's and ResNet's projections."""
     step = shrink(factory(), directory=tmp_path).step
     assert isinstance(step, RegularizedTrainStep.Config)
     reg = step.regularization
@@ -175,17 +181,23 @@ def test_orthogonal_selects_as_the_scripts_conv_name_filter_does(
         if isinstance(module, torch.nn.Conv2d)
     }
     assert convs
-    assert taken == (convs if takes_every_conv else set())
+    assert taken == {name for name in convs if skipped is None or skipped not in name}
 
 
 @pytest.mark.parametrize(
     ("factory", "settings"),
     [
-        (exp001, {"block_size": 3, "strength": 1e-4, "delay": 0.2}),
-        (exp002, {"beta": 0.1, "eps": 1e-8}),
-        (exp003, {"strength": 1e-4}),
+        *(
+            (factory, {"block_size": 3, "strength": 1e-4, "delay": 0.2})
+            for factory in (exp001, exp005, exp009)
+        ),
+        *(
+            (factory, {"beta": 0.1, "eps": 1e-8})
+            for factory in (exp002, exp006, exp010)
+        ),
+        *((factory, {"strength": 1e-4}) for factory in (exp003, exp007, exp011)),
     ],
-    ids=["exp001", "exp002", "exp003"],
+    ids=[f"exp{n:03d}" for n in (1, 5, 9, 2, 6, 10, 3, 7, 11)],
 )
 def test_a_fork_takes_its_baselines_settings(
     factory: ExperimentFactory[VisionTrainLoop],

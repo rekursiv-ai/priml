@@ -229,16 +229,14 @@ class SpatialAugmentation:
             raise ValueError(f"tag needs scale >= 1 and offsets >= 0; got {tag}.")
         if max(*grid.shape) > side:
             raise ValueError(f"grid shape exceeds max_grid={side}: grid={grid.shape}.")
+        if pad_r + grid.shape[0] * scale > side or pad_c + grid.shape[1] * scale > side:
+            raise ValueError(f"tag {tag} places the grid outside max_grid={side}.")
         if scale != 1:
             grid = cast(
                 np.ndarray[tuple[int, ...], np.dtype[np.uint8]],
                 scale_grid(grid, scale),
             )
         nrow, ncol = grid.shape
-        if nrow > side or ncol > side:
-            raise ValueError(f"tag {tag} places the grid outside max_grid={side}.")
-        if pad_r + nrow > side or pad_c + ncol > side:
-            raise ValueError(f"tag {tag} places the grid outside max_grid={side}.")
         padded = np.pad(
             grid + self.spec.vocab_color_offset,
             ((pad_r, side - pad_r - nrow), (pad_c, side - pad_c - ncol)),

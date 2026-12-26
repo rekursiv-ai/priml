@@ -18,8 +18,11 @@ from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 from unittest import mock
 
 import functools
+import importlib
 import inspect
+import sys
 import types
+import warnings
 
 from torch.utils.data import DataLoader
 from torchvision.transforms.functional import pil_to_tensor
@@ -30,7 +33,12 @@ import torch
 from priml.baselines.mlsbench.dl.vision import reference, upstream
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
 from priml.baselines.mlsbench.dl.vision.model import ResNet
-from priml.testing.golden import mismatches, read_tensors, write_tensors
+from priml.testing.golden import (
+    mismatches,
+    read_tensors,
+    rng_fingerprint,
+    write_tensors,
+)
 
 
 if TYPE_CHECKING:
@@ -70,6 +78,9 @@ class ResNet(nn.Module):
     def __init__(self, block, num_blocks, num_classes=10):
         super().__init__()
         self.conv = nn.Conv2d(3, 4, 3, padding=1)
+        self.stages = nn.ModuleList(
+            nn.ModuleList(block() for _ in range(count)) for count in num_blocks
+        )
         self.fc = nn.Linear(4, num_classes)
 
     def forward(self, x):
@@ -159,6 +170,8 @@ class MobileNetV2(nn.Module):
 
 
 def build_model(arch, num_classes):
+    if arch is None:
+        raise ValueError(arch)
     return ResNet(BasicBlock, [1, 1, 1], num_classes)
 
 
@@ -419,15 +432,16 @@ def script(tmp_path: Path) -> upstream.Upstream:
 
 
 class RecordingLoaders:
-    """Forwards to a script's ``get_dataloaders`` and keeps each ``num_workers``.
+    """Forwards to a script's ``get_dataloaders``, keeping each count and dataset.
 
-    The stand-in builds its loaders without workers, so the count a run asks
-    for is visible only here.
+    The stand-in builds its loaders without workers, so the ``num_workers`` a
+    run asks for is visible only here.
     """
 
     def __init__(self, script: upstream.Upstream) -> None:
         self.get_dataloaders = script.get_dataloaders
         self.workers: list[int] = []
+        self.datasets: list[str] = []
 
     def __call__(
         self,
@@ -441,8 +455,9 @@ class RecordingLoaders:
         DataLoader[tuple[Tensor, Tensor]],
         int,
     ]:
-        """Note ``num_workers`` and return the script's loaders."""
+        """Note ``num_workers`` and ``dataset`` and return the script's loaders."""
         self.workers.append(num_workers)
+        self.datasets.append(dataset)
         return self.get_dataloaders(
             dataset,
             data_root,
@@ -451,16 +466,54 @@ class RecordingLoaders:
         )
 
 
-def requested_workers(
+def requested_loaders(
     run: Callable[[upstream.Upstream], object],
     tmp_path: Path,
-) -> list[int]:
-    """Return the ``num_workers`` of each loader ``run`` asks the stand-in for."""
+) -> RecordingLoaders:
+    """Return a record of each loader ``run`` asks the stand-in for."""
     pristine = script(tmp_path)
     recording = RecordingLoaders(pristine)
     with mock.patch.object(pristine, "get_dataloaders", recording):
         run(pristine)
-    return recording.workers
+    return recording
+
+
+def test_an_imported_script_names_its_own_file(tmp_path: Path) -> None:
+    path = clone(tmp_path) / upstream.PRISTINE
+    imported = upstream.load_script(path)
+    assert isinstance(imported, types.ModuleType)
+    assert imported.__file__ == str(path)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_a_module_is_importable_by_name_only_inside_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    present: bool,
+) -> None:
+    held, given = types.ModuleType("custom"), types.ModuleType("custom")
+    if present:
+        monkeypatch.setitem(sys.modules, "custom", held)
+    with upstream.importable_module("custom", given):
+        assert importlib.import_module("custom") is given
+    assert sys.modules.get("custom") is (held if present else None)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_the_module_name_is_restored_when_the_block_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    present: bool,
+) -> None:
+    held = types.ModuleType("custom")
+    if present:
+        monkeypatch.setitem(sys.modules, "custom", held)
+    with (
+        pytest.raises(ImportError, match="broken"),
+        upstream.importable_module("custom", types.ModuleType("custom")),
+    ):
+        raise ImportError("broken")
+    assert sys.modules.get("custom") is (held if present else None)
 
 
 def test_an_edit_replaces_exactly_the_lines_it_names(tmp_path: Path) -> None:
@@ -530,10 +583,69 @@ def test_the_reference_sees_a_cpu_only_machine() -> None:
         assert not torch.accelerator.is_available()
 
 
+class Launchable(Protocol):
+    """A task's script, as :func:`launched_flags` uses it."""
+
+    def main(self) -> None:
+        """Run the whole script."""
+
+
+def launched_flags[S: Launchable](
+    pristine: S,
+    run: Callable[[S], object],
+) -> list[dict[str, str]]:
+    """Return the command-line flags of each launch ``run`` makes of a script's ``main``."""
+    flags: list[dict[str, str]] = []
+    launch = pristine.main
+
+    def main() -> None:
+        flags.append(dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True)))
+        launch()
+
+    with mock.patch.object(pristine, "main", main):
+        run(pristine)
+    return flags
+
+
+def test_main_is_launched_at_the_scored_setting_by_default(tmp_path: Path) -> None:
+    assert launched_flags(script(tmp_path), upstream.trace_main) == [
+        {
+            "--arch": "resnet56",
+            "--dataset": "cifar100",
+            "--epochs": "200",
+            "--seed": str(reference.SEED),
+        },
+    ]
+
+
+def test_tracing_main_silences_only_the_schedulers_warning(tmp_path: Path) -> None:
+    pristine = script(tmp_path)
+    launch = pristine.main
+
+    def main() -> None:
+        warnings.warn("The script says something else.", UserWarning, stacklevel=1)
+        launch()
+
+    with (
+        mock.patch.object(pristine, "main", main),
+        pytest.warns(UserWarning, match="something else"),
+    ):
+        upstream.trace_main(pristine)
+
+
+def test_a_script_that_tells_its_loss_nothing_is_traced_with_empty_configs(
+    tmp_path: Path,
+) -> None:
+    path = clone(tmp_path) / upstream.PRISTINE
+    path.write_text(SCRIPT.replace("optimizer, None, config)", "optimizer, None)"))
+    trace = upstream.trace_main(upstream.load_script(path))
+    assert trace.configs == [{}] * 200
+
+
 def test_main_is_traced_for_every_epoch(tmp_path: Path) -> None:
     trace = upstream.trace_main(script(tmp_path))
     assert len(trace.rates) == len(trace.configs) == 200
-    assert trace.rates[0] == 0.1
+    assert trace.rates[0] == trace.settings["lr"] == 0.1
     assert torch.equal(
         torch.tensor(trace.rates, dtype=torch.float64),
         reference.schedule_record()["schedule/lr"],
@@ -626,13 +738,24 @@ def test_batches_come_from_loaders_with_the_scripts_own_worker_count(
     )
     with mock.patch.object(pristine, "get_dataloaders", recording):
         upstream.upstream_batches(pristine)
-    assert recording.workers == [workers]
+        upstream.upstream_batches(pristine, num_workers=0)
+    assert recording.workers == [workers, 0]
 
 
-def test_draws_are_counted_with_the_loaders_in_this_process(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("run", "dataset"),
+    [(upstream.upstream_sites, "cifar100"), (upstream.upstream_fmnist_sites, "fmnist")],
+)
+def test_draws_are_counted_with_the_loaders_in_this_process(
+    tmp_path: Path,
+    run: Callable[[upstream.Upstream], object],
+    dataset: str,
+) -> None:
     # A worker process's draws never reach the counter, so the pipelines'
     # loaders and the counted passes both run without workers.
-    assert requested_workers(upstream.upstream_sites, tmp_path) == [0, 0]
+    recording = requested_loaders(run, tmp_path)
+    assert recording.workers == [0, 0]
+    assert recording.datasets == [dataset] * 2
 
 
 def test_pipelines_normalize_two_fixed_images(tmp_path: Path) -> None:
@@ -658,6 +781,9 @@ def test_the_record_has_every_key_the_goldens_hold(tmp_path: Path) -> None:
     }
     assert record.keys() == stored
     assert record["schedule/lr"].shape == (200,)
+    assert torch.equal(record["draws/exp000"], trace.draws)
+    assert record["best/accuracy"].dtype == torch.float64
+    assert record["best/accuracy"].item() == trace.best
 
 
 def test_the_stand_in_draws_from_the_samplers_it_uses(tmp_path: Path) -> None:
@@ -689,7 +815,7 @@ def test_the_fmnist_loaders_serve_the_grayscale_split_resized_into_three_channel
 def test_the_fmnist_pipelines_and_their_draws_are_seen(tmp_path: Path) -> None:
     pristine = script(tmp_path)
     record = upstream.upstream_fmnist_pipelines(pristine)
-    assert record["transform/fmnist/test"].shape == (2, 3, 32, 32)
+    assert mismatches(reference.fmnist_transform_record(), record) == []
     counts = upstream.upstream_fmnist_sites(pristine)
     assert counts["randint@transforms/transforms.py:get_params"] == 2 * (
         reference.LOADER_PASSES * reference.LOADER_IMAGES + 2
@@ -712,6 +838,18 @@ def test_the_tiny_model_patches_the_architecture_table_only_while_building(
         "conv.weight",
         "conv.bias",
     ]
+    assert isinstance(upstream.initialized_tiny(pristine, "vgg16bn"), pristine.VGG)
+
+
+def test_the_tiny_resnet_has_one_basic_block_per_stage(tmp_path: Path) -> None:
+    pristine = script(tmp_path)
+    model = upstream.tiny_model(pristine, "resnet56", reference.CLASSES)
+    blocks = [
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, pristine.BasicBlock)
+    ]
+    assert blocks == [f"stages.{stage}.0" for stage in range(3)]
 
 
 @pytest.mark.parametrize(
@@ -789,6 +927,37 @@ def test_a_setting_is_traced_at_its_arch_dataset_and_classes(tmp_path: Path) -> 
     )
 
 
+def test_a_setting_is_launched_with_its_own_arch_and_dataset(tmp_path: Path) -> None:
+    (flags,) = launched_flags(
+        script(tmp_path),
+        lambda pristine: upstream.upstream_setting(
+            pristine,
+            "mobilenetv2-fmnist",
+            key="task",
+        ),
+    )
+    assert (flags["--arch"], flags["--dataset"]) == ("mobilenetv2", "fmnist")
+
+
+def test_a_setting_records_the_network_its_builder_gives(tmp_path: Path) -> None:
+    _, record = upstream.upstream_setting(
+        script(tmp_path),
+        "mobilenetv2-fmnist",
+        key="task",
+        build=built_at_arch,
+    )
+    with reference.seeded(len("mobilenetv2")):
+        draws = rng_fingerprint()
+    assert torch.equal(record["settings/task/draws"], draws)
+
+
+def built_at_arch(pristine: upstream.Upstream, arch: str) -> torch.nn.Module:
+    """Build the tiny network and leave the generator seeded by its arch's name."""
+    model = upstream.initialized_tiny(pristine, arch)
+    torch.manual_seed(len(arch))
+    return model
+
+
 def test_narrowed_widths_shrinks_each_hardcoded_width_while_building(
     tmp_path: Path,
 ) -> None:
@@ -840,8 +1009,9 @@ def test_a_forked_loader_forks_only_a_loader_with_workers() -> None:
         return DataLoader(dataset)
 
     forked = upstream.ForkedLoader(loader)
-    forked(cast("Dataset[tuple[Tensor, Tensor]]", []), batch_size=2, num_workers=4)
-    forked(cast("Dataset[tuple[Tensor, Tensor]]", []), shuffle=True)
+    images = cast("Dataset[tuple[Tensor, Tensor]]", [])
+    assert forked(images, batch_size=2, num_workers=4).dataset is images
+    assert forked(images, shuffle=True).dataset is images
     assert built == [
         {
             "batch_size": 2,
@@ -884,17 +1054,23 @@ def test_the_criterion_spy_is_cross_entropy_and_keeps_what_it_saw() -> None:
     assert spy.losses[0].requires_grad is False
 
 
-def test_sgd_takes_each_setting_main_was_traced_with() -> None:
+@pytest.mark.parametrize(("dampening", "nesterov"), [(0.0, True), (0.75, False)])
+def test_sgd_takes_each_setting_main_was_traced_with(
+    dampening: float,
+    *,
+    nesterov: bool,
+) -> None:
     weight = torch.nn.Parameter(torch.zeros(2))
     settings = {
         "lr": 0.5,
         "momentum": 0.25,
-        "dampening": 0.0,
+        "dampening": dampening,
         "weight_decay": 0.125,
-        "nesterov": 1.0,
+        "nesterov": float(nesterov),
     }
     (group,) = upstream.sgd([weight], settings).param_groups
-    assert {name: group[name] for name in settings} == settings | {"nesterov": True}
+    assert {name: group[name] for name in settings} == settings
+    assert group["nesterov"] is nesterov
     assert group["params"] == [weight]
 
 
@@ -949,28 +1125,38 @@ def test_train_updates_trains_on_the_given_media_in_order() -> None:
 
 
 def test_setting_lockstep_runs_each_variant_on_each_settings_network() -> None:
-    scripts = {name: cast("upstream.Upstream", object()) for name in ("a", "b")}
-    trace = upstream.MainTrace()
-    run = mock.Mock(side_effect=[({}, [{"i": torch.tensor(i)}]) for i in range(4)])
+    scripts = {
+        name: cast("upstream.Upstream", SimpleNamespace(name=name))
+        for name in ("a", "b")
+    }
     settings = ["vgg16bn-cifar100", "mobilenetv2-fmnist"]
-    lockstep = upstream.setting_lockstep(run, scripts, settings, trace)
-    assert [(key, int(states[0]["i"])) for key, (_, states) in lockstep.items()] == [
-        (f"{setting}/{name}", index)
-        for index, (setting, name) in enumerate(
-            (setting, name) for setting in settings for name in scripts
-        )
-    ]
-    assert run.call_args_list == [
-        mock.call(
-            script,
-            name,
-            trace,
-            arch=reference.SETTINGS[setting].arch,
-            prefix=f"settings/{setting}/lockstep/{name}/",
-        )
-        for setting in settings
-        for name, script in scripts.items()
-    ]
+    lockstep = upstream.setting_lockstep(
+        named_lockstep,
+        scripts,
+        settings,
+        upstream.MainTrace(best=0.5),
+    )
+    assert list(lockstep) == [f"{s}/{name}" for s in settings for name in scripts]
+    for setting in settings:
+        arch = reference.SETTINGS[setting].arch
+        for name, script in scripts.items():
+            record, states = lockstep[f"{setting}/{name}"]
+            prefix = f"settings/{setting}/lockstep/{name}/"
+            assert list(record) == [f"{prefix}{name} of {script} at 0.5 on {arch}"]
+            assert [list(state) for state in states] == [list(record)]
+
+
+def named_lockstep(
+    script: upstream.Upstream,
+    name: str,
+    trace: upstream.MainTrace,
+    *,
+    arch: str,
+    prefix: str,
+) -> upstream.Lockstep:
+    """Stand in for a task's lockstep: a value and a state, both named by its inputs."""
+    key = f"{prefix}{name} of {script} at {trace.best} on {arch}"
+    return {key: torch.zeros(2)}, [{key: torch.zeros(2)}]
 
 
 def test_recipe_keys_the_rates_and_every_compared_setting() -> None:

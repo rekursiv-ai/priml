@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 
 from priml.baselines.clrs.algorithms import graphs_paths
 from priml.baselines.clrs.algorithms.sorting_test import render, render_ties
 from priml.testing.golden import assert_text_golden
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from priml.baselines.clrs.probing import Probes
 
 
 @pytest.mark.parametrize(
@@ -48,6 +56,19 @@ def test_kruskal_follows_both_trees_to_their_roots() -> None:
     for u, v in [(0, 1), (2, 4), (2, 3), (1, 2)]:
         expected[u, v] = expected[v, u] = 1
     assert np.array_equal(in_mst.data[0, ...], expected)
+
+
+@pytest.mark.parametrize("algorithm", [graphs_paths.dijkstra, graphs_paths.mst_prim])
+def test_the_queue_yields_the_nearest_node_however_close_the_next(
+    algorithm: Callable[..., Probes],
+) -> None:
+    # The algorithms of graphs_paths take a square adjacency matrix.
+    a = np.zeros((3, 3))
+    a[0, 1] = a[1, 0] = 0.5 + 1e-9
+    a[0, 2] = a[2, 0] = 0.5
+    _, _, hints = algorithm(a, s=0).split_stages()
+    u = next(h for h in hints if h.name == "u").data[:, 0].argmax(-1)
+    assert u.tolist() == [0, 0, 2, 1]
 
 
 if __name__ == "__main__":

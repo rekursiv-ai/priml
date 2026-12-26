@@ -1164,6 +1164,14 @@ def test_exp004_fine_tunes_exp003s_final_run_for_the_boss_fight() -> None:
     # A tenth of the parent's peak, as the arm's command wrote it.
     assert parent_optimizer.lr == 0.001182217733003199
     assert optimizer.lr == 0.0001182217733003199
+    schedule = config.step.schedule
+    assert isinstance(schedule, ProgressSchedule.Config)
+    curve = schedule.curve.make()
+    assert [float(curve(progress)) for progress in (0.0, 0.5, 1.0)] == [1.0] * 3
+    windows = config.step.learner
+    assert isinstance(windows, AgentWindows.Config)
+    assert isinstance(windows.objective, TritonPPO.Config)
+    assert windows.objective.discount == 0.9998
     transitions = config.step.env.num_envs * config.step.rollout.horizon
     assert (config.max_steps, config.max_steps * transitions) == (5_722, 2_999_975_936)
 

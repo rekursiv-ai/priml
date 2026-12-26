@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import NoReturn, cast
 from urllib import request
@@ -41,17 +42,6 @@ def _must_not_call(*args: object, **kwargs: object) -> NoReturn:
     pytest.fail("must not be called")
 
 
-def _no_stage(directory: Path) -> None:
-    """Stub a network-backed stage in CLI orchestration tests."""
-    del directory
-
-
-def _manifest_path(checkpoint: Path, rollout: Path, **_kwargs: object) -> Path:
-    """Stub manifest creation in CLI orchestration tests."""
-    del checkpoint
-    return rollout / prepare_data.MANIFEST_NAME
-
-
 def test_defaults_are_the_paths_exp000_uses(tmp_path: Path) -> None:
     """The preparer and exp000 resolve these paths independently.
 
@@ -72,67 +62,74 @@ def test_main_stages_the_requested_directories(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Stage the checkpoint, rollouts, and upstream in the requested paths."""
-    checkpoints = tmp_path / "checkpoints"
+    """Existing assets are verified first; the manifest is written last."""
+    checkpoint = tmp_path / "checkpoints"
     rollouts = tmp_path / "rollouts"
+    dataset = tmp_path / "dataset"
     upstream_dir = tmp_path / "upstream"
-    staged: list[tuple[str, Path]] = []
-
-    def record_checkpoint(directory: Path) -> None:
-        staged.append(("checkpoint", directory))
-
-    def record_rollouts(directory: Path) -> None:
-        staged.append(("rollouts", directory))
-
-    def record_upstream(directory: Path) -> None:
-        staged.append(("upstream", directory))
-
-    monkeypatch.setattr(prepare_data, "_stage_checkpoint", record_checkpoint)
-    monkeypatch.setattr(prepare_data, "_stage_rollouts", record_rollouts)
-    monkeypatch.setattr(prepare_data, "_stage_dataset", _no_stage)
-    monkeypatch.setattr(prepare_data, "_stage_upstream", record_upstream)
-    monkeypatch.setattr(prepare_data, "_write_manifest", _manifest_path)
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "prepare_data",
-            "--checkpoint-dir",
-            str(checkpoints),
-            "--rollouts-dir",
-            str(rollouts),
-            "--upstream-dir",
-            str(upstream_dir),
-        ],
+    manifest = tmp_path / "manifest.json"
+    calls = _run_main(
+        monkeypatch,
+        f"--checkpoint-dir={checkpoint}",
+        f"--rollouts-dir={rollouts}",
+        f"--dataset-dir={dataset}",
+        f"--upstream-dir={upstream_dir}",
+        f"--manifest-path={manifest}",
     )
-    assert prepare_data.main() == 0
-    assert staged == [
-        ("checkpoint", checkpoints),
+    assert calls == [
+        ("verify", manifest, checkpoint, rollouts, dataset),
+        ("checkpoint", checkpoint),
         ("rollouts", rollouts),
+        ("dataset", dataset),
         ("upstream", upstream_dir),
+        ("manifest", checkpoint, rollouts, dataset, upstream_dir, manifest),
     ]
 
 
-def test_main_falls_back_to_the_default_directories(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Use exp000's default directories when no paths are given."""
-    staged: list[tuple[str, Path]] = []
+def _run_main(monkeypatch: pytest.MonkeyPatch, *flags: str) -> list[tuple[object, ...]]:
+    """Run the CLI with every stage stubbed; return the stages in call order."""
+    calls: list[tuple[object, ...]] = []
 
-    def record_checkpoint(directory: Path) -> None:
-        staged.append(("checkpoint", directory))
+    def record(stage: str, *paths: Path, **named: Path | None) -> Path:
+        calls.append((stage, *paths, *named.values()))
+        return Path("/manifest.json")
 
-    def record_rollouts(directory: Path) -> None:
-        staged.append(("rollouts", directory))
-
-    monkeypatch.setattr(prepare_data, "_stage_checkpoint", record_checkpoint)
-    monkeypatch.setattr(prepare_data, "_stage_rollouts", record_rollouts)
-    monkeypatch.setattr(prepare_data, "_stage_dataset", _no_stage)
-    monkeypatch.setattr(prepare_data, "_stage_upstream", _no_stage)
-    monkeypatch.setattr(prepare_data, "_write_manifest", _manifest_path)
-    monkeypatch.setattr("sys.argv", ["prepare_data"])
+    for stage in ("checkpoint", "rollouts", "dataset", "upstream"):
+        monkeypatch.setattr(prepare_data, f"_stage_{stage}", partial(record, stage))
+    monkeypatch.setattr(
+        prepare_data,
+        "_verify_staged_assets",
+        partial(record, "verify"),
+    )
+    monkeypatch.setattr(prepare_data, "_write_manifest", partial(record, "manifest"))
+    monkeypatch.setattr("sys.argv", ["prepare_data", *flags])
     assert prepare_data.main() == 0
-    checkpoints, rollouts = prepare_data.default_directories()
-    assert staged == [("checkpoint", checkpoints), ("rollouts", rollouts)]
+    return calls
+
+
+@pytest.mark.parametrize("rebased", [False, True])
+def test_main_falls_back_to_the_default_directories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rebased: bool,
+) -> None:
+    """Every omitted path is exp000's own, beneath the chosen base directory."""
+    base = tmp_path if rebased else Path("/opt/scratch")
+    calls = _run_main(monkeypatch, *([f"--base-dir={base}"] if rebased else []))
+    checkpoint = base / "models/Qwen3.5-4B"
+    rollouts = base / "datasets/tmax/rollouts/published"
+    dataset = base / "datasets/tmax/tmax-15k-open-instruct"
+    upstream_dir = base / "datasets/tmax/upstream/tmax"
+    manifest = rollouts / prepare_data.MANIFEST_NAME
+    assert calls == [
+        ("verify", manifest, checkpoint, rollouts, dataset),
+        ("checkpoint", checkpoint),
+        ("rollouts", rollouts),
+        ("dataset", dataset),
+        ("upstream", upstream_dir),
+        ("manifest", checkpoint, rollouts, dataset, upstream_dir, None),
+    ]
 
 
 def test_a_staged_checkpoint_is_left_alone(
@@ -158,7 +155,7 @@ def test_the_checkpoint_is_fetched_at_the_pinned_revision(
     fetched: list[tuple[str, str]] = []
 
     def repo_files(repo: str, *, revision: str) -> list[str]:
-        del repo
+        assert repo == prepare_data.CHECKPOINT_REPO
         assert revision == prepare_data.CHECKPOINT_REVISION
         return ["config.json", "model.safetensors"]
 
@@ -191,11 +188,18 @@ def test_a_staged_shard_is_left_alone(
     prepare_data._stage_rollouts(tmp_path)
 
 
+@pytest.mark.parametrize("missing", ["parquet", "archive", "both"])
 def test_the_dataset_is_fetched_at_its_pinned_revision(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    missing: str,
 ) -> None:
-    """Fetch the parquet and task archive from the pinned revision."""
+    """Fetch the parquet and task archive whenever either is missing."""
+    if missing == "archive":
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "train-00000-of-00001.parquet").write_bytes(b"rows")
+    if missing == "parquet":
+        (tmp_path / "task-data.tar.gz").write_bytes(b"tasks")
     fetched: list[tuple[str, str, Path]] = []
     extracted: list[tuple[Path, Path]] = []
 
@@ -241,6 +245,21 @@ def test_the_dataset_is_fetched_at_its_pinned_revision(
     assert extracted == [
         (tmp_path / "task-data.tar.gz", tmp_path / prepare_data.TASK_DATA_DIRNAME),
     ]
+
+
+def test_downloaded_task_data_is_extracted_without_refetching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "train-00000-of-00001.parquet").write_bytes(b"rows")
+    (tmp_path / "instruction.md").write_text("fix it", encoding="utf-8")
+    with tarfile.open(tmp_path / "task-data.tar.gz", "w:gz") as tar:
+        tar.add(tmp_path / "instruction.md", arcname="task-1/instruction.md")
+    monkeypatch.setattr(prepare_data, "list_repo_files", _must_not_call)
+    prepare_data._stage_dataset(tmp_path)
+    tasks = tmp_path / prepare_data.TASK_DATA_DIRNAME
+    assert (tasks / "task-1" / "instruction.md").read_text() == "fix it"
 
 
 def test_task_data_is_extracted_to_upstreams_layout(tmp_path: Path) -> None:
@@ -397,10 +416,14 @@ def test_manifest_records_all_staged_files_and_source_pins(tmp_path: Path) -> No
     checkpoint.mkdir()
     rollouts.mkdir()
     (checkpoint / "config.json").write_text("{}")
-    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    (checkpoint / "weights").mkdir()
+    (checkpoint / "weights" / "model.safetensors").write_bytes(b"weights")
     (rollouts / prepare_data.SHARD_NAME).write_text("{}\n")
 
+    first = prepare_data._write_manifest(checkpoint, rollouts).read_bytes()
     manifest = prepare_data._write_manifest(checkpoint, rollouts)
+    assert manifest == rollouts / prepare_data.MANIFEST_NAME
+    assert manifest.read_bytes() == first
     payload = json_loads(manifest.read_text(encoding="utf-8"), dict[str, object])
     dataset = cast(dict[str, object], payload["dataset"])
 
@@ -411,9 +434,7 @@ def test_manifest_records_all_staged_files_and_source_pins(tmp_path: Path) -> No
         "checkpoint/config.json": hashlib.sha256(
             (checkpoint / "config.json").read_bytes(),
         ).hexdigest(),
-        "checkpoint/model.safetensors": hashlib.sha256(
-            (checkpoint / "model.safetensors").read_bytes(),
-        ).hexdigest(),
+        "checkpoint/weights/model.safetensors": hashlib.sha256(b"weights").hexdigest(),
         f"rollouts/{prepare_data.SHARD_NAME}": hashlib.sha256(
             (rollouts / prepare_data.SHARD_NAME).read_bytes(),
         ).hexdigest(),
@@ -446,6 +467,21 @@ def test_manifest_records_the_upstream_pin_without_hashing_it(tmp_path: Path) ->
     assert not any(name.startswith("upstream/") for name in files)
 
 
+def test_a_manifest_beside_its_assets_still_verifies(tmp_path: Path) -> None:
+    checkpoint, rollouts = tmp_path / "checkpoint", tmp_path / "rollouts"
+    checkpoint.mkdir()
+    rollouts.mkdir()
+    (rollouts / prepare_data.SHARD_NAME).write_text("{}\n")
+    manifest = prepare_data._write_manifest(checkpoint, rollouts)
+    assert manifest.parent == rollouts
+    prepare_data._verify_staged_assets(
+        manifest,
+        checkpoint,
+        rollouts,
+        tmp_path / "dataset",
+    )
+
+
 def test_a_staged_asset_that_drifted_from_its_manifest_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -467,16 +503,16 @@ def test_a_staged_asset_that_drifted_from_its_manifest_is_refused(
         checkpoint,
         rollouts,
         dataset_dir=dataset,
-        path=tmp_path / prepare_data.MANIFEST_NAME,
+        path=tmp_path / "manifests" / "tmax" / prepare_data.MANIFEST_NAME,
     )
 
     prepare_data._verify_staged_assets(manifest, checkpoint, rollouts, dataset)
 
     (rollouts / prepare_data.SHARD_NAME).write_text("tampered\n")
-    with pytest.raises(ValueError, match="no longer match"):
+    with pytest.raises(ValueError, match="Staged rollouts assets no longer match"):
         prepare_data._verify_staged_assets(manifest, checkpoint, rollouts, dataset)
     (checkpoint / "config.json").unlink()
-    with pytest.raises(ValueError, match="no longer match"):
+    with pytest.raises(ValueError, match="Staged checkpoint assets no longer match"):
         prepare_data._verify_staged_assets(manifest, checkpoint, rollouts, dataset)
 
 
@@ -490,15 +526,17 @@ def test_verification_passes_silently_without_a_manifest(tmp_path: Path) -> None
     )
 
 
+@pytest.mark.parametrize("label", ["checkpoint", "rollouts", "dataset"])
 def test_verification_refuses_existing_assets_without_a_manifest(
     tmp_path: Path,
+    label: str,
 ) -> None:
     """Reject existing assets that have no manifest."""
     checkpoint = tmp_path / "checkpoint"
-    checkpoint.mkdir()
-    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / label).mkdir()
+    (tmp_path / label / "config.json").write_text("{}", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="without a prior manifest"):
+    with pytest.raises(ValueError, match=rf"without a prior manifest: .*{label}"):
         prepare_data._verify_staged_assets(
             tmp_path / prepare_data.MANIFEST_NAME,
             checkpoint,
@@ -529,7 +567,7 @@ def test_verification_refuses_a_manifest_with_different_source_pins(
     dataset_payload["revision"] = "different"
     manifest.write_text(json.dumps(payload), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="different source pins"):
+    with pytest.raises(ValueError, match=r"different source pins: \['dataset"):
         prepare_data._verify_staged_assets(manifest, checkpoint, rollouts, dataset)
 
 
@@ -631,6 +669,19 @@ def test_a_manifest_with_a_malformed_file_map_is_refused(
         )
 
 
+def test_a_manifest_without_files_vouches_for_none(tmp_path: Path) -> None:
+    payload = _pinned_manifest(files={})
+    del payload["files"]
+    manifest = _manifest(tmp_path, payload)
+    checkpoint = tmp_path / "checkpoint"
+    directories = (checkpoint, tmp_path / "rollouts", tmp_path / "dataset")
+    prepare_data._verify_staged_assets(manifest, *directories)
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="checkpoint file inventory"):
+        prepare_data._verify_staged_assets(manifest, *directories)
+
+
 def test_a_manifest_that_cannot_be_opened_is_refused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -651,14 +702,19 @@ def test_a_manifest_that_cannot_be_opened_is_refused(
         )
 
 
-def test_a_corrupt_cached_archive_is_replaced(
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_missing_or_corrupt_cached_archive_is_downloaded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    cached: bool,
 ) -> None:
-    directory = tmp_path / "rollouts"
+    directory = tmp_path / "datasets" / "rollouts" / "published"
     archive = prepare_data._archive_path(directory)
-    archive.parent.mkdir()
-    archive.write_bytes(b"corrupt")
+    if cached:
+        directory.mkdir(parents=True)
+        archive.parent.mkdir()
+        archive.write_bytes(b"corrupt")
     good = tmp_path / "good.tar.zst"
     _write_zstd_tar(good, {"rollouts/part.jsonl": '{"prompt": "ls"}\n'})
     downloads: list[str] = []

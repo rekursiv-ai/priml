@@ -77,6 +77,15 @@ def test_update_stays_within_one_quantization_step() -> None:
     assert cache.seen == 5
 
 
+def test_a_unit_peak_row_keeps_its_smaller_values() -> None:
+    row = (torch.tensor([6.0, 2.0, -1.0, 0.0]) / 6).expand(2, _NUM_HEADS, 5, 4)
+
+    k_all, v_all = _cache().update(row, row)
+
+    torch.testing.assert_close(k_all, row)
+    torch.testing.assert_close(v_all, row)
+
+
 def test_update_answers_in_the_incoming_dtype() -> None:
     cache = _cache()
     k = torch.randn(2, _NUM_HEADS, 5, _CHANNELS_HEAD_CACHE, dtype=torch.bfloat16)

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import partial
+from pathlib import Path
 
+import hashlib
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -12,11 +15,14 @@ from treekle import json_loads
 
 import pytest
 
+from priml.baselines.motor_imagery.experiments import exp000
 from priml.baselines.motor_imagery.scripts.prepare_data import main, stage_archive
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
+@pytest.fixture(autouse=True)
+def no_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test that starts the Kaggle command without a stand-in."""
+    monkeypatch.setattr(subprocess, "run", _refuse_download)
 
 
 def write_archive(path: Path) -> None:
@@ -32,11 +38,16 @@ def write_archive(path: Path) -> None:
 def test_staging_records_raw_files_without_preprocessing(tmp_path: Path) -> None:
     archive = tmp_path / "input.zip"
     write_archive(archive)
-    output = tmp_path / "raw"
+    output = tmp_path / "fresh" / "raw"
     stage_archive(archive, directory=output)
     manifest = json_loads((output / "manifest.json").read_text(), dict[str, str])
-    assert len(manifest) == 2
-    assert all(len(digest) == 64 for digest in manifest.values())
+    assert manifest == {
+        name: hashlib.sha256((output / name).read_bytes()).hexdigest()
+        for name in (
+            "Cross participant test set/S008_test_001_eeg.csv",
+            "Training set/S002-001_eeg.csv",
+        )
+    }
     assert (
         output / "Training set/S002-001_eeg.csv"
     ).read_text() == "Fz,Marker_val\n0,rest\n"
@@ -84,6 +95,35 @@ def test_cli_prints_full_config_without_data(
     assert "max_epochs=18" in capsys.readouterr().out
 
 
+def test_defaults_stage_where_training_reads_and_keep_the_archive_apart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        f"{main.__module__}.validated_output_path",
+        partial(_beneath, tmp_path),
+    )
+    monkeypatch.setattr(subprocess, "run", _download_archive)
+    monkeypatch.setattr(sys, "argv", ["prepare_data"])
+    assert main() == 0
+    trained_on = Path(exp000().finalized().validation.dataset.working_dir)
+    assert (_beneath(tmp_path, trained_on) / "manifest.json").is_file()
+    (archive,) = tmp_path.rglob("*.zip")
+    assert archive.is_relative_to(_beneath(tmp_path, Path("/opt/scratch/caches")))
+
+
+def _beneath(root: Path, path: Path) -> Path:
+    """Return ``path`` moved under ``root``, unless it is there already."""
+    return path if path.is_relative_to(root) else root / path.relative_to("/")
+
+
+def _download_archive(argv: list[str], *, check: bool) -> None:
+    """Write the competition's archive where the command's ``-c`` and ``-p`` say."""
+    assert check
+    *_, competition, _, directory = argv
+    write_archive(Path(directory) / f"{competition}.zip")
+
+
 def test_cli_stages_an_explicit_archive_without_downloading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -94,7 +134,6 @@ def test_cli_stages_an_explicit_archive_without_downloading(
         staged.append((archive, directory))
 
     monkeypatch.setattr(f"{main.__module__}.stage_archive", stage)
-    monkeypatch.setattr(subprocess, name="run", value=_refuse_download)
     archive = tmp_path / "input.zip"
     monkeypatch.setattr(
         sys,
@@ -105,6 +144,8 @@ def test_cli_stages_an_explicit_archive_without_downloading(
             str(archive),
             "--directory",
             str(tmp_path / "raw"),
+            "--download-directory",
+            str(tmp_path / "cache"),
         ],
     )
     assert main() == 0
@@ -117,17 +158,39 @@ def test_cli_refuses_an_existing_stage_before_any_download(
 ) -> None:
     output = tmp_path / "raw"
     output.mkdir()
-    monkeypatch.setattr(sys, "argv", ["prepare_data", "--directory", str(output)])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prepare_data",
+            "--directory",
+            str(output),
+            "--download-directory",
+            str(tmp_path / "cache"),
+        ],
+    )
     with pytest.raises(FileExistsError, match="Refusing to merge"):
         main()
 
 
+@pytest.mark.parametrize(
+    ("installed", "command"),
+    [({"kaggle": "/tools/kaggle"}, "/tools/kaggle"), ({}, "kaggle")],
+    ids=["found", "missing"],
+)
+@pytest.mark.parametrize("reused", [False, True], ids=["new_cache", "reused_cache"])
 def test_cli_download_uses_existing_auth_without_accepting_terms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    installed: dict[str, str],
+    command: str,
+    reused: bool,
 ) -> None:
     output = tmp_path / "raw"
-    cache = tmp_path / "cache"
+    cache = tmp_path / "fresh" / "cache"
+    if reused:
+        cache.mkdir(parents=True)
+    monkeypatch.setattr(shutil, "which", installed.get)
     downloads: list[list[str]] = []
     staged: list[tuple[Path, Path]] = []
 
@@ -153,7 +216,9 @@ def test_cli_download_uses_existing_auth_without_accepting_terms(
     )
     assert main() == 0
     (argv,) = downloads
-    assert argv[1:] == [
+    assert cache.is_dir()
+    assert argv == [
+        command,
         "competitions",
         "download",
         "-c",

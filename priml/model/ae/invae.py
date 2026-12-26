@@ -16,9 +16,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import field
-from typing import TYPE_CHECKING, Final, Self, cast, override
-
-import re
+from typing import TYPE_CHECKING, Final, Self, override
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
@@ -36,8 +34,12 @@ from priml.model.ae.checkpoint import (
 )
 from priml.model.ae.distribution import DiagonalGaussian
 from priml.model.ae.latent_norm import LatentNormalizer, ScaleLatents
+from priml.model.attention.attention import Attention
+from priml.model.attention.kernel import SdpaNaive
 from priml.model.conv import Conv2d
 from priml.model.norm import GroupNorm2d
+from priml.model.resnet import PreActResNetBlock
+from priml.model.state_dict import fuse_heads
 
 
 if TYPE_CHECKING:
@@ -107,19 +109,25 @@ class Encoder(nn.Module):
         widths, groups, eps = config.channels_hidden, config.num_groups, config.eps
         self.conv_in = Conv2d.Config(config.channels_in, widths[0], bias=True).make()
         self.down_blocks: nn.ModuleList[_Stage] = nn.ModuleList()
+        resnet = PreActResNetBlock.Config()
+        resnet.norm1 = GroupNorm2d.Config(
+            num_groups=groups,
+            eps=eps,
+            elementwise_affine=True,
+        )
+        resnet.norm2 = resnet.norm1.copy_tree()
         width_in = widths[0]
         for stage, (width, attends) in enumerate(
             zip(widths, config.attention, strict=True),
         ):
             level = _Stage()
             for _ in range(config.blocks_per_stage):
-                level.resnets.append(
-                    _Resnet(width_in, width, num_groups=groups, eps=eps),
-                )
+                resnet.channels_in, resnet.channels_out = width_in, width
+                level.resnets.append(resnet.make())
                 width_in = width
                 if attends:
                     level.attentions.append(
-                        _Attention(width, num_groups=groups, eps=eps),
+                        _GridAttention(width, num_groups=groups, eps=eps),
                     )
             if stage != len(widths) - 1:
                 level.downsamplers.append(_Downsample(width))
@@ -196,17 +204,23 @@ class Decoder(nn.Module):
         self.conv_in = Conv2d.Config(z, width_in, bias=True).make()
         self.mid_block = _Middle(width_in, num_groups=groups, eps=eps)
         self.up_blocks: nn.ModuleList[_Stage] = nn.ModuleList()
+        resnet = PreActResNetBlock.Config()
+        resnet.norm1 = GroupNorm2d.Config(
+            num_groups=groups,
+            eps=eps,
+            elementwise_affine=True,
+        )
+        resnet.norm2 = resnet.norm1.copy_tree()
         stages = list(zip(widths, config.attention, strict=True))
         for stage, (width, attends) in reversed(list(enumerate(stages))):
             level = _Stage()
             for _ in range(config.blocks_per_stage):
-                level.resnets.append(
-                    _Resnet(width_in, width, num_groups=groups, eps=eps),
-                )
+                resnet.channels_in, resnet.channels_out = width_in, width
+                level.resnets.append(resnet.make())
                 width_in = width
                 if attends:
                     level.attentions.append(
-                        _Attention(width, num_groups=groups, eps=eps),
+                        _GridAttention(width, num_groups=groups, eps=eps),
                     )
             if stage != 0:
                 level.upsamplers.append(_Upsample(width))
@@ -432,16 +446,27 @@ def remap_hf_state_dict(state: Mapping[str, Tensor], *, half: str) -> dict[str, 
     quant = {"encoder": "quant_conv.", "decoder": "post_quant_conv."}[half]
     remapped: dict[str, Tensor] = {}
     for key, tensor in state.items():
-        if key.startswith(quant):
-            remapped[key] = tensor
-        elif key.startswith(f"{half}."):
-            name = key.removeprefix(f"{half}.").replace(".to_out.0.", ".to_out.")
-            projection = _ATTENTION_PROJECTION.search(name) is not None
-            remapped[name] = tensor[..., None, None] if projection else tensor
-    return remapped
+        if not key.startswith((quant, f"{half}.")):
+            continue
+        name = key.removeprefix(f"{half}.")
+        for published, ours in _RENAMES:
+            name = name.replace(published, ours)
+        remapped[name] = tensor
+    return fuse_heads(
+        remapped,
+        layers=("to_q", "to_k", "to_v"),
+        fused="proj_qkv",
+        heads=1,
+    )
 
 
-_ATTENTION_PROJECTION: Final = re.compile(r"\.to_(q|k|v|out)\.weight$")
+_RENAMES: Final = (
+    (".conv_shortcut.", ".projection."),
+    (".to_q.", ".attn.to_q."),
+    (".to_k.", ".attn.to_k."),
+    (".to_v.", ".attn.to_v."),
+    (".to_out.0.", ".attn.proj_out."),
+)
 
 _SUPPORTED_BLOCKS: Final = {
     "down_block_types": {"DownEncoderBlock2D", "AttnDownEncoderBlock2D"},
@@ -466,48 +491,7 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
             raise ValueError(f"Unsupported {name}: {sorted(kinds - supported)}.")
 
 
-class _Resnet(nn.Module):
-    """Two GroupNorm, swish, 3x3 conv layers, added to the (projected) input."""
-
-    def __init__(
-        self,
-        channels_in: int,
-        channels_out: int,
-        *,
-        num_groups: int,
-        eps: float,
-    ) -> None:
-        super().__init__()
-        self.norm1 = GroupNorm2d.Config(
-            channels_in,
-            num_groups=num_groups,
-            eps=eps,
-            elementwise_affine=True,
-        ).make()
-        self.conv1 = Conv2d.Config(channels_in, channels_out, bias=True).make()
-        self.norm2 = GroupNorm2d.Config(
-            channels_out,
-            num_groups=num_groups,
-            eps=eps,
-            elementwise_affine=True,
-        ).make()
-        self.conv2 = Conv2d.Config(channels_out, bias=True).make()
-        self.conv_shortcut = (
-            Conv2d.Config(channels_in, channels_out, kernel_size=1, bias=True).make()
-            if channels_in != channels_out
-            else None
-        )
-
-    @override
-    def forward(self, x: Tensor) -> Tensor:
-        h = self.conv1(functional.silu(self.norm1(x)))
-        h = self.conv2(functional.silu(self.norm2(h)))
-        if self.conv_shortcut is not None:
-            x = self.conv_shortcut(x)
-        return x + h
-
-
-class _Attention(nn.Module):
+class _GridAttention(nn.Module):
     """Single-head self-attention over the grid, added to its input."""
 
     def __init__(self, channels: int, *, num_groups: int, eps: float) -> None:
@@ -518,23 +502,18 @@ class _Attention(nn.Module):
             eps=eps,
             elementwise_affine=True,
         ).make()
-        projection = Conv2d.Config(channels, kernel_size=1, bias=True)
-        self.to_q = projection.make()
-        self.to_k = projection.make()
-        self.to_v = projection.make()
-        self.to_out = projection.make()
+        self.attn = Attention.Config(
+            channels,
+            num_heads=1,
+            bias=True,
+            split_qkv_projection=True,
+            attn_kernel=SdpaNaive.Config(),
+        ).make()
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        h = self.group_norm(x)
-        q, k, v = self.to_q(h), self.to_k(h), self.to_v(h)
-        b, c, height, width = q.shape
-        # The reference's products and its scale, a multiply by ``c ** -0.5``:
-        # ``scaled_dot_product_attention`` divides and rounds differently.
-        scores = torch.bmm(q.reshape(b, c, -1).permute(0, 2, 1), k.reshape(b, c, -1))
-        weights = functional.softmax(scores * cast(float, c ** (-0.5)), dim=2)
-        attended = torch.bmm(v.reshape(b, c, -1), weights.permute(0, 2, 1))
-        return x + self.to_out(attended.reshape(b, c, height, width))
+        tokens = self.attn(self.group_norm(x).flatten(2).transpose(1, 2))
+        return x + tokens.transpose(1, 2).reshape(x.shape)
 
 
 class _Downsample(nn.Module):
@@ -568,8 +547,8 @@ class _Stage(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.resnets: nn.ModuleList[_Resnet] = nn.ModuleList()
-        self.attentions: nn.ModuleList[_Attention] = nn.ModuleList()
+        self.resnets: nn.ModuleList[PreActResNetBlock] = nn.ModuleList()
+        self.attentions: nn.ModuleList[_GridAttention] = nn.ModuleList()
         self.downsamplers: nn.ModuleList[_Downsample] = nn.ModuleList()
         self.upsamplers: nn.ModuleList[_Upsample] = nn.ModuleList()
 
@@ -591,12 +570,18 @@ class _Middle(nn.Module):
 
     def __init__(self, channels: int, *, num_groups: int, eps: float) -> None:
         super().__init__()
-        self.resnets: nn.ModuleList[_Resnet] = nn.ModuleList(
-            _Resnet(channels, channels, num_groups=num_groups, eps=eps)
-            for _ in range(2)
+        resnet = PreActResNetBlock.Config(channels)
+        resnet.norm1 = GroupNorm2d.Config(
+            num_groups=num_groups,
+            eps=eps,
+            elementwise_affine=True,
         )
-        self.attentions: nn.ModuleList[_Attention] = nn.ModuleList(
-            [_Attention(channels, num_groups=num_groups, eps=eps)],
+        resnet.norm2 = resnet.norm1.copy_tree()
+        self.resnets: nn.ModuleList[PreActResNetBlock] = nn.ModuleList(
+            resnet.make() for _ in range(2)
+        )
+        self.attentions: nn.ModuleList[_GridAttention] = nn.ModuleList(
+            [_GridAttention(channels, num_groups=num_groups, eps=eps)],
         )
 
     @override

@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.craftax.eager import eager, tiny_world
+from priml.baselines.craftax.eager import eager, scripted, tiny_world
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
@@ -256,6 +256,10 @@ def test_check_and_verify_reject_damage(archive: Path) -> None:
         check_episode(dataclasses.replace(long, cells=cells), stored, stride=_STRIDE)
     with pytest.raises(ValueError, match="cover"):
         check_episode(long, b"", stride=_STRIDE)
+    start = replay.initial(long).state
+    stale = zstd_compat.compress(replay.xor_bytes(start, right=start))
+    with pytest.raises(ValueError, match="snapshot does not match hash 1"):
+        check_episode(long, stale, stride=_STRIDE)
     sparser = snapshot_episode(long, stride=2 * _STRIDE)
     with pytest.raises(ValueError, match="differ"):
         verify_snapshots(long, sparser, stride=_STRIDE)
@@ -314,13 +318,16 @@ def test_replay_cache_holds_its_latest_episodes(converted: Path) -> None:
 
 def test_replay_cache_counts_a_block_replayed_again_once(converted: Path) -> None:
     entries = _entries(converted, split=0)
-    cache = ReplayCache(entries, capacity=100_000, block_decisions=1)
+    cache = ReplayCache(entries, capacity=4, block_decisions=1)
     long = max(range(3), key=lambda e: cache.decisions(0, e))
-    assert cache.decisions(0, long) >= 3
+    assert cache.decisions(0, long) > 3
+    other = (0, (long + 1) % 3, 0)
+    cache.segment(*other[:2], start=0, stop=0)
     cache.segment(0, long, start=1, stop=1)
     cache.segment(0, long, start=0, stop=2)
-    assert sorted(cache.resident) == [(0, long, 0), (0, long, 1), (0, long, 2)]
-    assert cache._decisions == 3
+    assert cache.resident == [other, (0, long, 0), (0, long, 1), (0, long, 2)]
+    cache.segment(0, long, start=3, stop=3)
+    assert cache.resident == [(0, long, block) for block in range(4)]
 
 
 def test_a_replay_shard_keeps_its_episodes_records_summaries_and_index(
@@ -450,6 +457,17 @@ def test_replay_cache_holds_recent_blocks_within_capacity(converted: Path) -> No
     assert cache.resident == [(0, long, 2), (0, long, 1)]
     cache.segment(0, long, start=0, stop=0)
     assert cache.resident == [(0, long, 1), (0, long, 0)]
+    cache.segment(0, long, start=2, stop=2)
+    cache.segment(0, long, start=3, stop=3)
+    assert cache.resident == [(0, long, 2), (0, long, 3)]
+
+
+def test_replay_cache_keeps_a_request_larger_than_its_capacity(converted: Path) -> None:
+    cache = ReplayCache(_entries(converted, split=0), capacity=1, block_decisions=1)
+    long = max(range(3), key=lambda e: cache.decisions(0, e))
+    cache.segment(0, long, start=0, stop=0)
+    cache.segment(0, long, start=1, stop=2)
+    assert cache.resident == [(0, long, 1), (0, long, 2)]
 
 
 def test_replay_cache_serves_replay_shards_only(archive: Path) -> None:
@@ -570,12 +588,61 @@ def test_a_stored_episode_keeps_its_checked_snapshots(
     assert not damaged.snapshots
 
 
+@pytest.mark.parametrize("stride", [0, _STRIDE + 1])
 def test_a_stride_off_the_hash_grid_is_refused_not_stored_as_frames(
     archive: Path,
+    stride: int,
 ) -> None:
     (episode, *_) = _episodes(archive, "train/arm0/w1")
     with pytest.raises(ValueError, match="is not a multiple of"):
-        stored_episode(episode, stride=_STRIDE + 1)
+        stored_episode(episode, stride=stride)
+
+
+def test_an_episode_stores_each_snapshot_it_passes() -> None:
+    with eager(world=tiny_world):
+        episode = _two_snapshot_episode()
+        stored = stored_episode(episode, stride=_STRIDE)
+        base, *passed = replay.snapshots(episode, stride=_STRIDE)
+        assert len(passed) == 2
+        assert decode_snapshots(stored.snapshots, base=base, stride=_STRIDE) == passed
+
+
+@pytest.mark.parametrize("start", [_STRIDE, 2 * _STRIDE])
+def test_a_block_replays_from_the_snapshot_before_it(
+    tmp_path: Path,
+    start: int,
+) -> None:
+    with eager(world=tiny_world):
+        episode = _two_snapshot_episode()
+        line = write_replay_shard(
+            tmp_path,
+            index=0,
+            episodes=[stored_episode(episode, stride=_STRIDE)],
+            stride=_STRIDE,
+            provenance={},
+        )
+        cache = ReplayCache([(tmp_path, line)], capacity=100, block_decisions=1)
+        segment, _ = cache.segment(0, 0, start=start, stop=start)
+    assert torch.equal(segment.cells, episode.cells[start : start + 1])
+
+
+def _two_snapshot_episode() -> Episode:
+    """Play past two snapshots of the tiny world, cut there."""
+    played = scripted([0] * 3 * _STRIDE, world_seed=4, truncated=True)
+    empty = torch.empty(0)
+    return replay.replay(
+        Episode(
+            receipt=played.receipt,
+            actions=played.actions,
+            hashes=played.hashes,
+            cells=empty,
+            aux=empty,
+            reward=empty,
+            done=empty,
+            summary={},
+            truncated=True,
+        ),
+    )
 
 
 def test_branches_and_truncated_episodes_store_replay_and_serve(

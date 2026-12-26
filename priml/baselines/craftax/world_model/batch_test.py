@@ -15,6 +15,7 @@ from priml.baselines.craftax.world_model.batch import (
     Kind,
     PackedBatch,
     Segment,
+    pack,
     pack_windows,
     register_packed_batch,
 )
@@ -83,6 +84,35 @@ def test_jobs_point_at_memory_and_next_frames() -> None:
     assert batch.cells[batch.job_next[1], 0, 0].item() == 11
     assert batch.job_next[3].item() == -1
     assert batch.job_done.tolist() == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("frames", "ended"),
+    [(2, False), (3, True)],
+    ids=["past-the-frames", "after-a-terminal"],
+)
+def test_the_last_job_generates_no_frame_it_has_none_for(
+    frames: int,
+    ended: bool,
+) -> None:
+    segment = dataclasses.replace(
+        _segment(2, frames=frames, starts=False, tag=10),
+        done=torch.tensor([False, ended]),
+    )
+    batch = pack_windows([[segment]], t_g=6, s_max=1)
+    assert batch.job_next.tolist() == [1, -1]
+
+
+def test_each_position_carries_its_decisions_stratum_and_padding_none() -> None:
+    first = _segment(2, frames=3, starts=True, tag=10)
+    second = _segment(1, frames=1, starts=False, tag=50)
+    _, stratum = pack(
+        [[(first, torch.tensor([4, 5])), (second, torch.tensor([7]))], []],
+        t_g=9,
+        s_max=2,
+    )
+    assert stratum.dtype == torch.int64
+    assert stratum.tolist() == [[4, 4, 4, 5, 5, 7, 7, -1, -1], [-1] * 9]
 
 
 def test_second_episode_starts_new_segment_with_position_reset() -> None:

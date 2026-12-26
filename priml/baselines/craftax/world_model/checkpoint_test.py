@@ -1,11 +1,12 @@
 """Check that a trained world model is rebuilt with its checkpointed weights."""
 
 from pathlib import Path
+from pickle import UnpicklingError
 
 import pytest
 import torch
 
-from priml.baselines.craftax.world_model.checkpoint import load_world_model
+from priml.baselines.craftax.world_model.checkpoint import load_world_model, model_state
 from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
 from priml.model.linear import Linear
 
@@ -46,6 +47,15 @@ def test_an_experiment_training_another_model_is_refused(
 ) -> None:
     with pytest.raises(TypeError, match="does not train a WorldModel"):
         load_world_model(experiment, tmp_path / "absent.pt")
+
+
+def test_a_checkpoint_of_more_than_tensors_and_plain_containers_is_refused(
+    tmp_path: Path,
+) -> None:
+    checkpoint = tmp_path / "s.pt"
+    torch.save({"step": {"model": {}}, "written_to": tmp_path}, checkpoint)
+    with pytest.raises(UnpicklingError, match="Weights only"):
+        model_state(checkpoint)
 
 
 def smoke_on_a_linear() -> WorldModelLoop.Config:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
@@ -33,9 +34,8 @@ def config(directory: Path) -> MultiTaskCifar100Data.Config:
     return cfg
 
 
-def test_the_map_names_a_superclass_for_every_class() -> None:
-    assert len(COARSE_OF_FINE) == 100
-    assert set(COARSE_OF_FINE) == set(range(NUM_COARSE))
+def test_the_map_gives_every_superclass_five_classes() -> None:
+    assert Counter(COARSE_OF_FINE) == dict.fromkeys(range(NUM_COARSE), 5)
 
 
 def test_every_batch_carries_the_superclass_of_each_label(tmp_path: Path) -> None:

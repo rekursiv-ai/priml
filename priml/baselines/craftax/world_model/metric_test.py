@@ -189,15 +189,85 @@ def test_a_metric_built_and_restored_under_another_device_scores_on_the_host() -
     with torch.device("meta"):
         metric = CraftaxBitsPerByte.Config().make()
         restored = CraftaxBitsPerByte.Config().make()
-    metric.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
+    nll, stratum = _ones(batch), torch.zeros(WINDOW).long()
     with torch.device("meta"):
+        metric.update(nll, media=batch, stratum=stratum)
         restored.load_state_dict(metric.state_dict())
     expected = CraftaxBitsPerByte.Config().make()
-    expected.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
+    expected.update(nll, media=batch, stratum=stratum)
     expected.measure_reference = False
     assert metric.compute() == expected.compute()
     assert restored.state_dict() == expected.state_dict()
-    assert {t.device.type for t in (metric.natural_decisions, restored.nats)} == {"cpu"}
+    for sums in (metric, restored):
+        for tensor in (
+            sums.natural_decisions,
+            sums.reference,
+            sums.nats,
+            sums.bytes,
+            sums.decisions,
+        ):
+            assert (tensor.device.type, tensor.dtype) == ("cpu", torch.float64)
+
+
+def test_the_metric_waits_for_its_batch_to_reach_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copies: list[tuple[torch.device, bool]] = []
+    move = PackedBatch.to
+
+    def noting(
+        batch: PackedBatch,
+        device: torch.device,
+        *,
+        non_blocking: bool = True,
+    ) -> PackedBatch:
+        copies.append((device, non_blocking))
+        return move(batch, device, non_blocking=non_blocking)
+
+    monkeypatch.setattr(PackedBatch, "to", noting)
+    batch = _one_episode()
+    metric = CraftaxBitsPerByte.Config().make()
+    metric.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
+    assert copies == [(torch.device("cpu"), False)]
+
+
+def test_a_later_evaluation_measures_no_second_reference() -> None:
+    batch, stratum = _one_episode(), torch.zeros(WINDOW).long()
+    metric = CraftaxBitsPerByte.Config().make()
+    metric.update(_ones(batch), media=batch, stratum=stratum)
+    first = metric.compute()
+    metric.reset()
+    metric.update(_ones(batch), media=batch, stratum=stratum)
+    assert metric.reference[1] == len(canonical_records(batch))
+    assert metric.compute() == first
+
+
+def test_a_weight_far_below_one_scales_no_ratio() -> None:
+    batch, stratum = _one_episode(), torch.zeros(WINDOW).long()
+    results: list[dict[str, float]] = []
+    for scale in (1.0, 1e-6):
+        metric = CraftaxBitsPerByte.Config().make()
+        metric.update(
+            _ones(batch),
+            media=batch,
+            stratum=stratum,
+            weight=torch.full(WINDOW, scale, dtype=torch.float64),
+        )
+        results.append(metric.compute())
+    assert results[1] == pytest.approx(results[0])
+
+
+def test_a_stratum_without_decisions_leaves_the_natural_mix() -> None:
+    batch = _one_episode()
+    metric = CraftaxBitsPerByte.Config().make()
+    natural = torch.zeros(27, dtype=torch.float64)
+    natural[0], natural[7] = 6, 5
+    metric.natural_decisions = natural
+    stratum = torch.tensor([[7, 0, 0, 0, 0, 0, 0]])
+    metric.update(_ones(batch), media=batch, stratum=stratum)
+    result = metric.compute()
+    assert result["nats_per_decision_natural"] == pytest.approx(153)
+    assert result["bpb_natural"] == pytest.approx(153 / (math.log(2) * 898))
 
 
 def test_bits_per_byte_divides_nats_by_canonical_bytes() -> None:
@@ -482,9 +552,10 @@ def test_nccl_ranks_reduce_on_the_current_cuda_device_and_return_to_the_host(
     sums = (torch.ones(3, dtype=torch.float64), torch.ones(2, 4, dtype=torch.float64))
 
     with fake_accelerator("the metric's sums"):
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
         reduced = _all_reduce(*sums)
 
-    assert collective.devices == [torch.device("cuda", 0)]
+    assert collective.devices == [torch.device("cuda", 3)]
     assert [(part.device, part.shape) for part in reduced] == [
         (torch.device("cpu"), (3,)),
         (torch.device("cpu"), (2, 4)),
@@ -514,8 +585,7 @@ class _Recorder:
         self.calls.append((prefix, dict(metrics)))
 
     def log_images(self, key: str, images: list[object], step: int) -> None:
-        del images
-        self.events.append(("images", key, step))
+        self.events.append(("images", key, images, step))
 
     def log_notes(self, notes: str) -> None:
         self.events.append(("notes", notes))
@@ -678,7 +748,11 @@ def test_series_forward_images_notes_and_close() -> None:
     series.log_images("samples", ["image"], 3)
     series.log_notes("note")
     series.close()
-    assert recorder.events == [("images", "samples", 3), ("notes", "note"), ("close",)]
+    assert recorder.events == [
+        ("images", "samples", ["image"], 3),
+        ("notes", "note"),
+        ("close",),
+    ]
 
 
 if __name__ == "__main__":

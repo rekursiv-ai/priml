@@ -11,10 +11,13 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.sudoku.puzzle_data import dihedral_indices
 from priml.baselines.sudoku.runner import file_sha256
-from priml.baselines.sudoku.testing import write_dataset
+from priml.baselines.sudoku.testing import sudoku_solution, write_dataset
 from priml.baselines.sudoku.verifier_data import (
     VerifierData,
+    _augment_consistent,
+    _batch_partition_counts,
     _corrupt_hamming,
     _HarvestShardEntry,
     _load_harvest,
@@ -116,6 +119,30 @@ def test_load_harvest_binds_shards_to_the_manifest(tmp_path: Path) -> None:
     assert originals.shape == candidates.shape == (5, 81)
     assert views.tolist() == [0, 1, 0, 1, 2]
     assert groups.tolist() == [0, 1, 3, 2, 3]
+
+
+def test_group_ids_stay_exact_past_a_narrow_shard_dtype(tmp_path: Path) -> None:
+    """A shard may store its ids as bytes; the global id outgrows them."""
+    grid = np.full((2, 81), 2, dtype=np.uint8)
+    shards: list[dict[str, object]] = []
+    for name in ("shard-00000.npz", "shard-00001.npz"):
+        np.savez(
+            tmp_path / name,
+            base_group_id=np.array([198, 199], dtype=np.uint8),
+            original=grid,
+            candidate=grid,
+            flat_view_id=np.array([0, 0], dtype=np.int64),
+        )
+        digest = file_sha256(tmp_path / name)
+        shards.append({"file": name, "sha256": digest, "rows": 2})
+    _write_manifest(
+        tmp_path / "manifest.json",
+        shards,
+        groups_per_shard=200,
+        row_count=4,
+    )
+    *_, groups = _load_harvest(tmp_path, device=torch.device("cpu"))
+    assert groups.tolist() == [198, 199, 398, 399]
 
 
 def _write_shard(
@@ -237,14 +264,120 @@ def test_verifier_data_streams_seeded_epochs_with_contradictions(
         groups=[0, 1, 2, 3],
     )
     cfg = _verifier_data_config(tmp_path, harvest)
+    # Two rows of every stratum, so each one's draws must come from the seed.
+    cfg.batch_size = 10
+    cfg.real_fraction = cfg.positive_fraction = 0.2
+    cfg.swap_fraction = cfg.contradiction_fraction = 0.2
     cfg.steps_per_epoch = 2
+    cfg.seed = 3
     data = cfg.make()
-    batch = data.generate_batch(torch.Generator().manual_seed(cfg.seed))
-    assert batch["puzzle"].shape == batch["candidate"].shape == (6, 81)
-    first, second = data.train_dataloader(), data.train_dataloader()
-    assert len(first) == len(second) == 2
-    assert torch.equal(next(iter(first))["candidate"], batch["candidate"])
-    assert not torch.equal(next(iter(second))["candidate"], batch["candidate"])
+    assert data.device == torch.device("cpu")
+    epochs = [data.train_dataloader() for _ in range(3)]
+    for epoch, loader in enumerate(epochs):
+        assert len(loader) == 2
+        generator = torch.Generator().manual_seed(cfg.seed + epoch)
+        batches = list(loader)
+        assert len(batches) == 2
+        for batch in batches:
+            expected = data.generate_batch(generator)
+            assert batch["puzzle"].shape == (10, 81)
+            assert torch.equal(batch["candidate"], expected["candidate"])
+
+
+def test_a_batch_orders_its_strata_and_labels_them_exactly(tmp_path: Path) -> None:
+    """Four rows each: positives, swaps, Hamming, contradictions, real candidates."""
+    write_dataset(tmp_path / "data")
+    harvest = _bound_harvest(
+        tmp_path / "data",
+        tmp_path / "harvest",
+        flat_views=[0, 1, 2, 3],
+        groups=[0, 0, 0, 0],
+    )
+    cfg = _verifier_data_config(tmp_path, harvest)
+    cfg.batch_size = 20
+    cfg.real_fraction = cfg.positive_fraction = 0.2
+    cfg.swap_fraction = cfg.contradiction_fraction = 0.2
+    cfg.swap_choices = (20,)
+    cfg.hamming_choices = (40,)
+    data = cfg.make()
+    with torch.device("meta"):
+        batch = data.generate_batch(torch.Generator("cpu").manual_seed(0))
+    assert batch.keys() == {"puzzle", "candidate", "label", "cell_label", "cell_mask"}
+    puzzle, wrong = batch["puzzle"], batch["cell_label"].bool()
+    assert puzzle.shape == batch["candidate"].shape == wrong.shape == (20, 81)
+    assert batch["cell_mask"].all()
+    assert (puzzle == 1).any(dim=1).all()
+    assert torch.equal(batch["label"], (~wrong.any(dim=1)).float())
+    positive, swap, hamming, contradiction, real = wrong.split(4)
+    assert not positive.any()
+    assert swap.any(dim=1).all()
+    assert (swap.sum(dim=1) <= 40).all()
+    assert hamming.sum(dim=1).tolist() == [40] * 4
+    assert contradiction.any()
+    assert not real.any()
+    assert not wrong[:12][puzzle[:12] >= 2].any()
+
+
+def test_the_boundary_mixtures_are_accepted(tmp_path: Path) -> None:
+    write_dataset(tmp_path / "data")
+    harvest = _bound_harvest(
+        tmp_path / "data",
+        tmp_path / "harvest",
+        flat_views=[0, 1],
+        groups=[0, 1],
+    )
+    cfg = _verifier_data_config(tmp_path, harvest)
+    cfg.steps_per_epoch = 1
+    cfg.train_group_end = 0
+    cfg.real_fraction = 0.0
+    cfg.positive_fraction = 0.5
+    cfg.swap_fraction = 0.5
+    cfg.contradiction_fraction = 0.0
+    [batch] = cfg.make().train_dataloader()
+    assert batch["label"][:3].tolist() == [1.0, 1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "fractions", "expected"),
+    [
+        (10, (0.3, 0.3, 0.15, 0.0), (3, 3, 2, 0)),
+        (3, (0.5, 0.5), (2, 1)),
+        (9, (1 / 6,) * 6, (2, 2, 2, 2, 1, 0)),
+    ],
+)
+def test_partition_counts_round_then_trim_the_last_strata(
+    batch_size: int,
+    fractions: tuple[float, ...],
+    expected: tuple[int, ...],
+) -> None:
+    assert _batch_partition_counts(batch_size, fractions) == expected
+
+
+def test_augmentation_moves_a_whole_triple_by_one_symmetry() -> None:
+    """All eight board symmetries occur, digits are permuted, and labels hold."""
+    rows = 64
+    solution = sudoku_solution().expand(rows, -1).clone()
+    puzzle = solution.clone()
+    puzzle[:, [0, 1, 12]] = 1  # Blanks no board symmetry maps onto themselves.
+    candidate = solution.clone()
+    candidate[:, 0] = candidate[:, 0] % 9 + 3
+    generator = torch.Generator().manual_seed(0)
+    with torch.device("meta"):
+        moved = _augment_consistent(puzzle, candidate, solution, generator=generator)
+    new_puzzle, new_candidate, new_solution = moved
+    symmetries = dihedral_indices(9, torch.device("cpu"))
+    explains = ((puzzle == 1)[:, symmetries] == (new_puzzle == 1)[:, None]).all(dim=-1)
+    assert explains.sum(dim=1).tolist() == [1] * rows
+    assert explains.any(dim=0).all()
+    cells = symmetries[explains.int().argmax(dim=1)]
+    for before, after in zip(solution.gather(1, cells), new_solution, strict=True):
+        assert len({*zip(before.tolist(), after.tolist(), strict=True)}) == 9
+        assert {*after.tolist()} == {*range(2, 11)}
+    wrong = (candidate != solution).gather(1, cells)
+    assert torch.equal(new_candidate != new_solution, wrong)
+    clues = new_puzzle != 1
+    assert torch.equal(new_puzzle[clues], new_solution[clues])
+    assert len(new_solution.unique(dim=0)) > 8
 
 
 def test_contradiction_rows_follow_two_seeded_draws_and_align_labels(
@@ -294,6 +427,60 @@ def test_hamming_corruption_changes_only_non_given_cells() -> None:
     assert not changed[given].any()
     assert corrupted.min() >= 2
     assert corrupted.max() <= 10
+
+
+def test_hamming_corruption_draws_every_other_digit_from_its_own_stream() -> None:
+    candidate = torch.full((2, 200), 5, dtype=torch.int32)
+    given = torch.zeros(2, 200, dtype=torch.bool)
+    ambient = torch.random.get_rng_state()
+    with torch.device("meta"):
+        draws = [
+            _corrupt_hamming(
+                candidate,
+                given,
+                k=k,
+                generator=torch.Generator("cpu").manual_seed(0),
+            )
+            for k in (torch.tensor([200, 200], device="cpu"),) * 2
+        ]
+    assert torch.equal(torch.random.get_rng_state(), ambient)
+    assert torch.equal(draws[0], draws[1])
+    assert draws[0].dtype == torch.int32
+    assert set(draws[0].flatten().tolist()) == {2, 3, 4, 6, 7, 8, 9, 10}
+
+
+def test_hamming_corruption_picks_cells_per_row() -> None:
+    candidate = torch.full((3, 200), 5)
+    corrupted = _corrupt_hamming(
+        candidate,
+        torch.zeros(3, 200, dtype=torch.bool),
+        k=torch.tensor([1, 1, 1]),
+        generator=torch.Generator().manual_seed(0),
+    )
+    [first, second, third] = (corrupted != candidate).int().argmax(dim=1).tolist()
+    assert len({first, second, third}) > 1
+
+
+def test_swaps_exchange_distinct_open_cells_and_keep_the_histogram() -> None:
+    """Six open cells: three pairs move every one of them, and no given."""
+    rows = 24
+    candidate = torch.arange(2, 11).expand(rows, -1)
+    given = torch.zeros(rows, 9, dtype=torch.bool)
+    given[:, ::4] = True
+    pairs = torch.arange(rows) % 4
+    with torch.device("meta"):
+        swapped = _swap_cells(
+            candidate,
+            given,
+            pairs=pairs,
+            generator=torch.Generator("cpu").manual_seed(0),
+        )
+    changed = swapped != candidate
+    assert torch.equal(changed.sum(dim=1), 2 * pairs)
+    assert not changed[given].any()
+    assert torch.equal(swapped.sort(dim=1).values, candidate)
+    partner = (swapped - 2).gather(1, swapped - 2)
+    assert torch.equal(partner, torch.arange(9).expand(rows, -1))
 
 
 def test_swaps_with_no_pairs_return_the_candidate_untouched() -> None:

@@ -1,0 +1,65 @@
+{
+  "eval/dev_screens": [
+    {
+      "det_gate_exact": 1,
+      "gate": "closed",
+      "of": 2,
+      "seconds": 1.0,
+      "step": 2
+    },
+    {
+      "det_gate_exact": 2,
+      "gate": "opened",
+      "of": 2,
+      "seconds": 1.0,
+      "step": 4
+    },
+    {
+      "exact": 2,
+      "of": 2,
+      "seconds": 1.0,
+      "step": 4
+    },
+    {
+      "exact": 2,
+      "of": 2,
+      "seconds": 1.0,
+      "step": 6
+    }
+  ],
+  "eval/first_dev_perfect_step": 4,
+  "eval/first_fullset_perfect_step": 6,
+  "eval/full_evals": [
+    {
+      "exact": 1,
+      "of": 2,
+      "seconds": 1.0,
+      "step": 4
+    },
+    {
+      "exact": 2,
+      "of": 2,
+      "seconds": 1.0,
+      "step": 6
+    }
+  ],
+  "eval/n_correct": 2,
+  "eval/stages": [
+    {
+      "checkpoint": "gen",
+      "seconds": 1.0,
+      "stage": "train_to_2"
+    },
+    {
+      "checkpoint": "gen",
+      "seconds": 1.0,
+      "stage": "train_to_4"
+    },
+    {
+      "checkpoint": "gen",
+      "seconds": 1.0,
+      "stage": "train_to_6"
+    }
+  ],
+  "eval/total_seconds": 9.0
+}

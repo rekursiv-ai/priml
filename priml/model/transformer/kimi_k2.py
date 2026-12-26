@@ -411,7 +411,8 @@ class KimiK2(Transformer):
         Args:
           path_or_repo: Local checkpoint directory or HF model id.
           device: Target device (default: CPU).
-          dtype: Override the dtype recorded in config.json.
+          dtype: Override the dtype recorded in config.json; bfloat16 when it
+            records none.
 
         Returns:
           model: KimiK2 instance with weights loaded.
@@ -425,10 +426,7 @@ class KimiK2(Transformer):
             remap_hf_state_dict(hf_sd, config),
             rebuilt=(RoPE, MoE),
         )
-        model = model.to(
-            dtype=dtype
-            or hub.resolve_hf_dtype(str(hf_config.get("torch_dtype", "bfloat16"))),
-        )
+        model = model.to(dtype=dtype or hub.hf_config_dtype(hf_config))
         if device is not None:
             model = model.to(device=device)
         return model

@@ -515,6 +515,43 @@ def test_spatial_pack_at_exact_tokens_and_boundaries() -> None:
     spatial.pack_at(small, out=wide_output, tag=(1, 3, 0))
 
 
+def test_packing_refuses_an_impossible_scale_before_expanding_the_grid() -> None:
+    spatial = SpatialAugmentation.Config(spec=ArcSpec(max_grid=6)).make()
+    grid = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint8)
+    impossible = (1 << 100, 0, 0)
+
+    with pytest.raises(ValueError, match="places the grid outside"):
+        spatial.pack_one_at(grid, tag=impossible)
+    empty = grid[:0, :0]
+    for inp, out in ((grid, grid), (empty, grid), (grid, empty)):
+        with pytest.raises(ValueError, match="places the grid outside"):
+            spatial.pack_at(inp, out=out, tag=impossible)
+
+
+@pytest.mark.parametrize("shape", [(4, 2), (2, 4)])
+def test_pack_at_refuses_a_pair_when_only_one_scaled_grid_fits(
+    shape: tuple[int, int],
+) -> None:
+    spatial = SpatialAugmentation.Config(spec=ArcSpec(max_grid=6)).make()
+    fits = np.zeros((2, 3), dtype=np.uint8)
+    overflows = np.zeros(shape, dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="places the grid outside"):
+        spatial.pack_at(fits, out=overflows, tag=(2, 0, 0))
+    with pytest.raises(ValueError, match="places the grid outside"):
+        spatial.pack_at(overflows, out=fits, tag=(2, 0, 0))
+
+
+@pytest.mark.parametrize("shape", [(3, 2), (2, 3)])
+def test_a_scaled_grid_may_fill_the_canvas_exactly(shape: tuple[int, int]) -> None:
+    spatial = SpatialAugmentation.Config(spec=ArcSpec(max_grid=6)).make()
+    grid = np.ones(shape, dtype=np.uint8)
+
+    packed = spatial.pack_one_at(grid, tag=(2, 0, 0))
+
+    assert packed[packed == 3].size == 2 * 2 * grid.size
+
+
 def test_pack_at_handles_padding_tokens_and_grid_edge_boundaries() -> None:
     spec = ArcSpec(max_grid=3, vocab_pad=13)
     spatial = SpatialAugmentation.Config(spec=spec).make()

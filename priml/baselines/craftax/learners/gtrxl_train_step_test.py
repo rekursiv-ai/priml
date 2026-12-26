@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import patch
@@ -70,8 +71,56 @@ NUM_ACTIONS: Final = 4
 def test_an_invalid_setting_is_refused(name: str, value: float) -> None:
     config = TrajectoryWindows.Config()
     setattr(config, name, value)
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=f"^{name} must"):
         config.make()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("num_passes", 1),
+        ("num_minibatches", 1),
+        ("window", 1),
+        ("discount", 0.0),
+        ("discount", 1.0),
+        ("clip_epsilon", 0.0),
+    ],
+)
+def test_a_setting_at_its_bound_is_accepted(name: str, value: float) -> None:
+    config = TrajectoryWindows.Config()
+    setattr(config, name, value)
+    assert getattr(config.make().config, name) == value
+
+
+def test_a_policys_own_loss_joins_the_objective_scored_on_the_actions_taken() -> None:
+    step, learner, rollout = _step(), _learner(), _rollout()
+    with_own_loss = partial(_forward_with_own_loss, step.model.forward_sequence)
+    with patch.object(step.model, "forward_sequence", with_own_loss):
+        total, losses = learner.loss(step, rollout)
+    own = rollout.actions[: learner.rows, :HORIZON].mean()
+    assert float(own) > 0
+    objective = losses[TorchPPO.Config.LOSS_NAMES.index("total_loss")]
+    torch.testing.assert_close(total.detach(), objective + own)
+
+
+def _forward_with_own_loss(
+    forward: Callable[..., tuple[Tensor, Tensor, Tensor]],
+    observations: Tensor,
+    state: Tensor,
+    episode_start: Tensor,
+    *,
+    actions: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return the forward's output with the actions' mean as the policy's own loss."""
+    decoded, final, _ = forward(observations, state, episode_start)
+    return decoded, final, actions.mean()
+
+
+def test_the_shuffles_live_on_the_steps_device() -> None:
+    learner = _learner()
+    learner.begin_epoch(replace(_step(), device=torch.device("meta")), 0)
+    assert learner.order is not None
+    assert learner.order.device.type == "meta"
 
 
 @pytest.mark.parametrize(

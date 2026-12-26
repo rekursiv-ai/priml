@@ -196,6 +196,15 @@ class PagedTransformerSampler:
             )
         if config.page_size < 1:
             raise ValueError(f"page_size must be positive; got {config.page_size}.")
+        # Page 0 is padding's; a sequence needs another.
+        if config.num_pages != -1 and config.num_pages < 2:
+            raise ValueError(
+                f"num_pages must be -1 or at least 2; got {config.num_pages}.",
+            )
+        if config.max_num_seqs < 1:
+            raise ValueError(
+                f"max_num_seqs must be positive; got {config.max_num_seqs}.",
+            )
         if config.top_k < 0:
             raise ValueError(f"top_k must be nonnegative; got {config.top_k}.")
         if math.isnan(config.top_p) or config.top_p <= 0 or config.top_p > 1:
@@ -227,8 +236,8 @@ class PagedTransformerSampler:
         prompts: Sequence[Tensor],
         *,
         max_new_tokens: int | Sequence[int],
-        stop: Callable[[], bool] = bool,
-        on_token: Callable[[int, int], object] = max,
+        stop: Callable[[], bool] = lambda: False,
+        on_token: Callable[[int, int], object] = lambda _index, _token: None,
     ) -> list[Tensor]:
         """Continue each prompt until a stop token or its token budget.
 
@@ -277,7 +286,14 @@ class PagedTransformerSampler:
         # Stopped: what still waits or runs does not outlive the call, but what ended
         # stays parked for a conversation's next turn.
         self._drop_requests(drop_parked=False)
-        return [torch.tensor(seq.tokens[seq.prompt_length :]) for seq in sequences]
+        return [
+            torch.tensor(
+                sequence.tokens[sequence.prompt_length :],
+                dtype=torch.long,
+                device="cpu",
+            )
+            for sequence in sequences
+        ]
 
     @property
     def unfinished(self) -> bool:
@@ -617,9 +633,14 @@ class PagedTransformerSampler:
                 num_seqs,
                 (budgets[device] - states - pages) // sequence_bytes,
             )
+        # A model keeping no keys spends no memory on pages: each sequence gets its
+        # longest, beside the never-used first page.
         num_pages = min(
-            (budgets[device] - (num_seqs + 1) * state_bytes.get(device, 0)) // size
-            for device, size in page_bytes.items()
+            (
+                (budgets[device] - (num_seqs + 1) * state_bytes.get(device, 0)) // size
+                for device, size in page_bytes.items()
+            ),
+            default=1 + num_seqs * self._width,
         )
         if num_seqs < 1 or num_pages < 2:
             raise ValueError(
@@ -1422,8 +1443,8 @@ def _readback(rows: int, *, device: torch.device) -> tuple[Tensor, Tensor]:
     """Host buffers, pinned for a GPU, for ``rows`` drawn tokens and log-probabilities."""
     pinned = device.type == "cuda"
     return (
-        torch.empty(rows, dtype=torch.long, pin_memory=pinned),
-        torch.empty(rows, dtype=torch.float32, pin_memory=pinned),
+        torch.empty(rows, dtype=torch.long, device="cpu", pin_memory=pinned),
+        torch.empty(rows, dtype=torch.float32, device="cpu", pin_memory=pinned),
     )
 
 

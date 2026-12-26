@@ -397,6 +397,26 @@ def test_explicit_streams_allocate_one_cache_per_stream_at_its_dtype() -> None:
     assert [cache.v.dtype for cache in caches] == [torch.float32, torch.bfloat16]
 
 
+def test_a_replaced_stream_caches_at_its_own_geometry() -> None:
+    config = MultiStreamAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 4
+    config.num_heads_kv = 2
+    config.channels_head = 3
+    config.streams = [AttentionProjections.Config(), AttentionProjections.Config()]
+    module = config.make()
+    stream = AttentionProjections.Config()
+    stream.channels_in = 8
+    stream.num_heads = 4
+    stream.num_heads_kv = 1
+    stream.channels_head = 5
+    module.streams[1] = stream.make()
+
+    caches = module.alloc_kv_cache(batch=6, max_seq=7)
+
+    assert [cache.k.shape for cache in caches] == [(6, 2, 7, 3), (6, 1, 7, 5)]
+
+
 def test_single_causal_stream_with_leading_dims_keeps_the_causal_flag() -> None:
     """The key count is read from the sequence axis, not a leading one."""
     calls: list[dict[str, object]] = []

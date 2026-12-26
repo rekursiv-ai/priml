@@ -41,6 +41,7 @@ from priml.math.stats import (
     total_variation,
     wasserstein_split,
 )
+from priml.testing.devices import fake_accelerator
 
 
 if TYPE_CHECKING:
@@ -73,6 +74,13 @@ def test_average_ranks_preserve_equal_groups_and_original_row_order(
     actual = average_ranks(values, descending=descending)
     assert actual.dtype == torch.float64
     assert torch.equal(actual, expected)
+    assert average_ranks([30.0, 10.0, 20.0]).tolist() == [2.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("shape", [(0,), (0, 3), (3, 0)])
+def test_average_ranks_of_an_empty_input_keep_its_shape(shape: tuple[int, ...]) -> None:
+    ranks = average_ranks(torch.empty(shape))
+    assert (ranks.shape, ranks.dtype) == (shape, torch.float64)
 
 
 def test_ordinal_ranks_honor_external_quicksort_tie_order() -> None:
@@ -122,7 +130,29 @@ def test_binary_auc_counts_ties_and_drops_collinear_thresholds() -> None:
     assert binary_roc_auc(labels, torch.zeros(4)).item() == 0.5
     assert binary_roc_auc(torch.zeros(4, dtype=torch.bool), scores).isnan()
     assert binary_roc_auc(torch.ones(4, dtype=torch.bool), scores).isnan()
-    assert binary_roc_auc(torch.empty(0), torch.empty(0)).isnan()
+    empty = binary_roc_auc(torch.empty(0), torch.empty(0))
+    assert empty.isnan()
+    assert empty.dtype == torch.float64
+
+
+def test_binary_auc_counts_past_the_integer_range_of_bfloat16_labels() -> None:
+    labels = torch.arange(1_200) % 3 == 0
+    scores = torch.arange(1_200)
+    assert torch.equal(
+        binary_roc_auc(labels.bfloat16(), scores),
+        binary_roc_auc(labels, scores),
+    )
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_binary_auc_is_the_chance_a_positive_outscores_a_negative(seed: int) -> None:
+    """The Mann-Whitney statistic: a tie counts half, wherever the ties fall."""
+    generator = torch.Generator().manual_seed(seed)
+    scores = torch.randint(0, 9, (24,), generator=generator)
+    labels = torch.randint(0, 2, (24,), generator=generator).bool()
+    gap = scores[labels][:, None] - scores[~labels][None, :]
+    expected = ((gap > 0).double() + (gap == 0).double() / 2).mean()
+    torch.testing.assert_close(binary_roc_auc(labels, scores), expected)
 
 
 def test_cov_matches_torch():
@@ -699,20 +729,17 @@ def test_cov_cross_with_large_feature_means_preserves_precision():
         ],
         dtype=torch.float64,
     )
-    y = (
-        torch.tensor(
-            [
-                [0.0, 0.0, 24.0],
-                [-16.0, 0.0, -16.0],
-                [0.0, 8.0, -16.0],
-                [16.0, 8.0, 16.0],
-                [-16.0, -16.0, 0.0],
-                [16.0, 0.0, 16.0],
-            ],
-            dtype=torch.float64,
-        )
-        + 1e16
-    )
+    y = torch.tensor(
+        [
+            [0.0, 0.0, 24.0],
+            [-16.0, 0.0, -16.0],
+            [0.0, 8.0, -16.0],
+            [16.0, 8.0, 16.0],
+            [-16.0, -16.0, 0.0],
+            [16.0, 0.0, 16.0],
+        ],
+        dtype=torch.float64,
+    ) + torch.tensor([1e16, 0.0, -1e16], dtype=torch.float64)
     expected = torch.tensor(
         [
             [213.33333333333334, 120.0, 80.0],
@@ -918,16 +945,13 @@ def test_householder_qr_reconstructs_rectangular_matrix_and_preserves_metadata(
     assert eye.call_args_list[0].kwargs == {"device": mat.device, "dtype": mat.dtype}
 
 
-def test_householder_qr_sign_choice_avoids_cancellation():
-    epsilon = torch.finfo(torch.float32).eps
-    for sign in (-1.0, 1.0):
-        matrix = torch.tensor(
-            [[sign, 0.0], [epsilon, 1.0], [0.0, 0.0]],
-            dtype=torch.float32,
-        )
-        q, r = _householder_qr(matrix)
-        torch.testing.assert_close(q @ r, matrix, atol=1e-6, rtol=1e-6)
-        torch.testing.assert_close(torch.tril(r, diagonal=-1), torch.zeros_like(r))
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+@pytest.mark.parametrize("below", [torch.finfo(torch.float32).eps, 1e-3])
+def test_householder_qr_sign_choice_avoids_cancellation(sign: float, below: float):
+    matrix = torch.tensor([[sign, 0.0], [below, 1.0], [0.0, 0.0]], dtype=torch.float32)
+    q, r = _householder_qr(matrix)
+    torch.testing.assert_close(q @ r, matrix, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(torch.tril(r, diagonal=-1), torch.zeros_like(r))
 
 
 def test_householder_qr_uses_strict_scaled_zero_threshold():
@@ -1016,6 +1040,12 @@ def test_pca_power_is_scale_equivariant() -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=0)
 
 
+def test_pca_power_of_a_zero_sample_has_no_variance_and_orthonormal_vectors() -> None:
+    values, vectors = pca_power(torch.zeros(4, 3))
+    assert torch.equal(values, torch.zeros(3))
+    torch.testing.assert_close(vectors.mT @ vectors, torch.eye(3))
+
+
 def test_quantile_normalize_float64() -> None:
     x = torch.arange(6, dtype=torch.float64).reshape(2, 3)
     torch.testing.assert_close(quantile_normalize(x, q=0.2), (x - 1) / 3)
@@ -1035,6 +1065,14 @@ def test_entropy_mean_remaps_event_axis() -> None:
     torch.testing.assert_close(result, torch.full((4,), math.log(3), dtype=x.dtype))
 
 
+def test_entropy_of_the_mean_skips_a_class_no_member_can_draw() -> None:
+    x = torch.tensor([[0.0, 1.0, -math.inf], [1.0, 0.0, -math.inf]])
+    torch.testing.assert_close(
+        entropy_logits_mean_all_to_all(x, dim=-1, dim_mean=0),
+        torch.tensor(math.log(2)),
+    )
+
+
 def test_entropy_boundary_contracts() -> None:
     torch.testing.assert_close(
         entropy_logits(torch.tensor([0.0, -math.inf])),
@@ -1052,8 +1090,16 @@ def test_pca_rank_deficient_whitening_is_finite(constant: bool) -> None:
         if constant
         else torch.tensor([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]])
     )
-    _, vectors = pca(x, whiten=True)
+    values, vectors = pca(x, whiten=True)
     assert vectors.isfinite().all()
+    assert not vectors[:, values <= 0].any()
+
+
+def test_statistics_make_their_tensors_where_their_input_lives() -> None:
+    with fake_accelerator("a statistic") as device:
+        x = torch.full((4,), 0.5, device=device)
+        results = (holm(x), quantile_normalize(x), *wasserstein_split(x, x[:3]))
+        assert {result.device.type for result in results} == {"cuda"}
 
 
 _EMPTY_DIM_REDUCERS: list[Callable[[Tensor], Tensor]] = [
@@ -1185,8 +1231,8 @@ def test_paired_bootstrap_level_rounding_to_one_clamps_to_the_last_draw() -> Non
 def test_paired_bootstrap_seed_reproduces_and_changes_the_draws() -> None:
     def interval(seed: int) -> tuple[float, float, float]:
         return paired_bootstrap_interval(
-            [0.0, 1.0, 4.0, -2.0, 3.0],
-            clusters=["v", "w", "x", "y", "z"],
+            [2.0**power for power in range(24)],
+            clusters=range(24),
             estimand="observation_mean",
             resamples=50,
             seed=seed,

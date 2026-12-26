@@ -733,19 +733,19 @@ def test_rope_follows_an_explicit_attention_head_width() -> None:
 
 
 @pytest.mark.parametrize(
-    ("overrides", "message"),
+    ("table", "overrides", "message"),
     [
-        ({"slow_cycles": 0}, "slow_cycles"),
-        ({"fast_cycles": 0}, "fast_cycles"),
-        ({"channels_in": 10}, "not divisible by num_heads"),
-        ({"table": {"channels_out": 25}}, "channels_out=25 exceeds"),
+        ({}, {"slow_cycles": 0}, "slow_cycles"),
+        ({}, {"fast_cycles": 0}, "fast_cycles"),
+        ({}, {"channels_in": 10}, "not divisible by num_heads"),
+        ({"channels_out": 25}, {}, "channels_out=25 exceeds"),
     ],
 )
 def test_invalid_scalar_config_is_rejected_at_construction(
+    table: dict[str, object],
     overrides: dict[str, object],
     message: str,
 ) -> None:
-    table = cast(dict[str, object] | None, overrides.pop("table", None))
     config = _config(table, **overrides)
     with pytest.raises(ValueError, match=message):
         config.make()

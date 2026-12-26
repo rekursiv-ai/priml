@@ -12,14 +12,20 @@ MultiHeadLatentAttention.Config(
         causal=True,
         softmax_scale=None,
         rope=None,
-        attn_kernel=LatentAttention.Config(absorb=True, attn_kernel=SdpaNaive.Config()),
+        attn_kernel=LatentAttention.Config(
+            absorb=True,
+            attn_kernel=SdpaNaive.Config(
+                scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+            )
+        ),
         norm_q_lora=RMSNorm.Config(
             channels_in=-1,
             channels_out=-1,
             eps=1e-06,
             elementwise_affine=True,
             device=None,
-            dtype=None
+            dtype=None,
+            dtype_autocast=None
         ),
         proj_q=Linear.Config(
             channels_in=32,
@@ -99,7 +105,8 @@ MultiHeadLatentAttention.Config(
             eps=1e-06,
             elementwise_affine=True,
             device=None,
-            dtype=None
+            dtype=None,
+            dtype_autocast=None
         ),
         init_weight=priml.model.init.kaiming_uniform,
         depth_index=(),

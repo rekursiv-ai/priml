@@ -25,7 +25,7 @@ Qwen35.Config(
         │           channels_k_head=4,
         │           channels_v_head=4,
         │           conv_kernel_size=4,
-        │           norm=Qwen35RMSNormGated.Config(channels_in=4, eps=1e-06),
+        │           norm=RMSNormGated.Config(channels_in=4, eps=1e-06),
         │           proj_qkv=None,
         │           proj_z=None,
         │           proj_b=None,
@@ -105,7 +105,9 @@ Qwen35.Config(
         │               frequencies=HuggingFaceFrequencies.Config(base=10000.0),
         │               dtype=torch.float32
         │           ),
-        │           attn_kernel=SdpaNaive.Config(),
+        │           attn_kernel=SdpaNaive.Config(
+        │               scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+        │           ),
         │           compiler=None,
         │           proj_q=None,
         │           proj_k=None,

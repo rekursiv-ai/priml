@@ -108,8 +108,12 @@ def _parallel_identity(x: int) -> int:
     return x
 
 
+def _source(x: int) -> int:
+    return x
+
+
 def test_the_decorator_pins_the_options_parity_depends_on() -> None:
-    options = _identity.targetoptions
+    options = jit(_source).targetoptions
     assert options["nogil"] is True
     assert options["fastmath"] is False
     assert options["error_model"] == "numpy"
@@ -118,7 +122,7 @@ def test_the_decorator_pins_the_options_parity_depends_on() -> None:
 
 
 def test_the_parallel_decorator_adds_prange_to_the_same_options() -> None:
-    options = _parallel_identity.targetoptions
+    options = jit_parallel(_source).targetoptions
     assert options["parallel"] is True
     assert options["nogil"] is True
     assert options["fastmath"] is False
@@ -311,7 +315,9 @@ def test_a_prefetch_reads_a_records_line_and_types_no_other_argument() -> None:
     _emit_prefetch(cpu_target.target_context, builder, nbtypes.void(), args)
     # A read (0), kept in every level (3), of data (1): ``__builtin_prefetch(p, 0, 3)``.
     prefetched = (
-        r'call void @"llvm\.prefetch\.p0"\(i8\* %"\.\d+", i32 0, i32 3, i32 1\)'
+        r'(%"\.\d+") = bitcast i64\* %"\.1" to i8\*\s+'
+        r'(%"\.\d+") = getelementptr i8, i8\* \1, i64 %"\.2"\s+'
+        r'call void @"llvm\.prefetch\.p0"\(i8\* \2, i32 0, i32 3, i32 1\)'
     )
     assert re.search(prefetched, str(builder.module))
 

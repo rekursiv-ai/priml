@@ -233,13 +233,18 @@ class Clrs:
         Yields:
           batch: Each batch, in the generator's order.
 
+        Raises:
+          ValueError: ``split`` is neither ``val`` nor ``test``.
+
         """
         if split == "test":
             if self.test is None:
                 self.test = self._test_stream()
             stream, count = self.test
-        else:
+        elif split == "val":
             stream, count = self.val_stream, self.val_samples
+        else:
+            raise ValueError(f"Evaluation splits are val and test, not {split!r}.")
         processed = 0
         while processed < count:
             feedback = next(stream)

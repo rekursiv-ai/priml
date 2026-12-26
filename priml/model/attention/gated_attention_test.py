@@ -314,11 +314,11 @@ def test_gated_attention_slots_reach_every_projection() -> None:
     config.proj_out = LoraLinear.Config()
     model = config.make()
     assert model.proj_q.weight.dtype == model.proj_k.weight.dtype == torch.bfloat16
-    assert (model.proj_q.out_features, model.proj_k.out_features) == (2 * 2 * 4, 4)
+    assert (model.proj_q.out_features, model.proj_k.out_features) == (2 * 4 * 3, 2 * 3)
     assert isinstance(model.proj_v, LoraLinear)
     assert isinstance(model.proj_out, LoraLinear)
-    assert (model.proj_v.in_features, model.proj_v.out_features) == (8, 4)
-    assert (model.proj_out.in_features, model.proj_out.out_features) == (2 * 4, 8)
+    assert (model.proj_v.in_features, model.proj_v.out_features) == (8, 2 * 3)
+    assert (model.proj_out.in_features, model.proj_out.out_features) == (4 * 3, 8)
 
 
 def test_gated_attention_loads_a_state_dict_with_the_old_projection_names() -> None:
@@ -1039,9 +1039,9 @@ def spied(function: Callable[..., object]) -> Mock:
 def _slotted_attention() -> GatedAttention.Config:
     config = GatedAttention.Config()
     config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.channels_head = 4
+    config.num_heads = 4
+    config.num_heads_kv = 2
+    config.channels_head = 3
     return config
 
 

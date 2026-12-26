@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
+import glob
 import hashlib
 import json
 import os
@@ -76,7 +77,9 @@ class RolloutWriter:
 
     def _load_shards(self) -> None:
         """Load complete records and retain a recoverable final torn write."""
-        shards = sorted(self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"))
+        shards = sorted(
+            self.directory.glob(f"{glob.escape(self.run_name)}_rollouts_*.jsonl"),
+        )
         for shard_index, shard in enumerate(shards):
             payload = shard.read_bytes()
             lines = payload.splitlines(keepends=True)
@@ -123,7 +126,7 @@ class RolloutWriter:
     def _load_markers(self) -> None:
         """Load and validate every live commit marker."""
         for marker_path in sorted(
-            self.directory.glob(f"{self.run_name}_live_step_*.json"),
+            self.directory.glob(f"{glob.escape(self.run_name)}_live_step_*.json"),
         ):
             if marker_path.name.endswith(".pending.json"):
                 continue
@@ -149,7 +152,9 @@ class RolloutWriter:
     def _load_intents(self) -> None:
         """Load and validate every pending live write intent."""
         for pending_path in sorted(
-            self.directory.glob(f"{self.run_name}_live_step_*.pending.json"),
+            self.directory.glob(
+                f"{glob.escape(self.run_name)}_live_step_*.pending.json",
+            ),
         ):
             try:
                 pending = json_loads(
@@ -359,7 +364,9 @@ class RolloutWriter:
                 f"frontier {first_missing_step}: {invalid_pending}.",
             )
 
-        shards = sorted(self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"))
+        shards = sorted(
+            self.directory.glob(f"{glob.escape(self.run_name)}_rollouts_*.jsonl"),
+        )
         order = {path: index for index, path in enumerate(shards)}
         candidates = [
             (order[path], offset, path)
@@ -407,7 +414,9 @@ class RolloutWriter:
                 pending_path.unlink(missing_ok=True)
                 self._pending.pop(step)
                 removed_metadata = True
-        for temporary in self.directory.glob(f"{self.run_name}_live_step_*.json.tmp"):
+        for temporary in self.directory.glob(
+            f"{glob.escape(self.run_name)}_live_step_*.json.tmp",
+        ):
             temporary.unlink()
             removed_metadata = True
         if candidates or recovered or removed_metadata:
@@ -438,7 +447,9 @@ class RolloutWriter:
         incomplete = {
             step for step, indices in self._indices.items() if indices != expected
         }
-        shards = sorted(self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"))
+        shards = sorted(
+            self.directory.glob(f"{glob.escape(self.run_name)}_rollouts_*.jsonl"),
+        )
         order = {path: index for index, path in enumerate(shards)}
         candidates = [
             (order[path], offset, path)
@@ -511,6 +522,7 @@ class RolloutWriter:
         shard_idx = self._samples // ROLLOUT_SHARD_SIZE
         path = self.directory / f"{self.run_name}_rollouts_{shard_idx:06d}.jsonl"
         self.directory.mkdir(parents=True, exist_ok=True)
+        offset = path.stat().st_size if path.exists() else 0
         with path.open("a", encoding="utf-8") as handle:
             for record in records:
                 handle.write(_encode(record) + "\n")
@@ -519,6 +531,8 @@ class RolloutWriter:
         for key in keys:
             self._written.add(key)
             self._indices.setdefault(key[0], set()).add(key[1])
+            # Recovery cuts whole updates, so each record keeps the append's start.
+            self._locations.append((path, offset, step))
         for record in records:
             self._records.setdefault(step, []).append(
                 json_loads(_encode(record), dict[str, object]),

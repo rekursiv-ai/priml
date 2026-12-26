@@ -1,7 +1,7 @@
 """Check model bundles: the viewer's frame layout, annotations, and payload files."""
 
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import dataclasses
 import gzip
@@ -47,6 +47,8 @@ def two_decisions() -> Stream:
         wood=5,
         health=180,
         strength=2,
+        intelligence=3,
+        dexterity=4,
         mana=4,
         facing_down=1,
         floor=1,
@@ -103,9 +105,13 @@ def test_frames_fill_the_policy_view_layout_from_tokens() -> None:
     assert unpack(records, 0, "2f2h", 22) == (9.0, 8.0, 4, 3)
     observation = records[34 : 34 + 792]
     assert observation == stream.cells[0].numpy().tobytes()
-    # Maximum health 8 + 2, mana 6 + 3, need 7 + 2; food, drink, energy; no
-    # achievement count.
-    assert unpack(records, 0, "7B", 826) == (10, 9, 9, 3, 4, 5, 0)
+    health, mana, need = 8 + 2, 6 + 3 * 3, 7 + 2 * 4
+    food, drink, energy, achievements = 3, 4, 5, 0
+    assert unpack(records, 0, "7B", 826) == (
+        *(health, mana, need),
+        *(food, drink, energy, achievements),
+    )
+    assert unpack(records, 1, "7B", 826) == (8 + 1, 6 + 3, 7 + 2, 0, 0, 0, 0)
     inventory = unpack(records, 0, "24H", 833)
     assert inventory[:17] == (5, 0, 0, 0, 0, 2, 2, 0, 1, 9, 0, 0, 1, 0, 0, 6, 3)
     assert inventory[17:] == (0, 0, 0, 0, 7, 0, 2)
@@ -122,28 +128,54 @@ def test_terminal_decision_keeps_its_own_after_values_and_score() -> None:
     assert frame_records(two_decisions(), start=1) == records[RECORD:]
 
 
-def test_score_restarts_after_an_episode_ends_and_never_goes_negative() -> None:
+def four_decisions(reward: list[int]) -> Stream:
+    """Return a stream of an episode ended at its second decision, then another."""
     stream = two_decisions()
-    longer = Stream(
+    return Stream(
         starts_episode=True,
         cells=torch.cat([stream.cells, stream.cells[:2]]),
         aux=torch.cat([stream.aux, stream.aux[:2]]),
         frame_marks=torch.zeros(5, 150, dtype=torch.uint8),
         frame_logp=torch.zeros(5, 150),
         action=torch.tensor([3, 5, 1, 2], dtype=torch.uint8),
-        reward=torch.tensor([2, 1, 4, -1], dtype=torch.int16),
+        reward=torch.tensor(reward, dtype=torch.int16),
         done=torch.tensor([False, True, False, False]),
         decision_marks=torch.zeros(4, 3, dtype=torch.uint8),
         decision_logp=torch.zeros(4, 3),
     )
-    records = frame_records(longer)
+
+
+def test_score_restarts_after_an_episode_ends_and_never_goes_negative() -> None:
+    records = frame_records(four_decisions([2, 1, 4, -1]))
     scores = [unpack(records, i, "H", 20)[0] for i in range(5)]
     assert scores == [2, 3, 4, 3, 3]
-    negative = dataclasses.replace(
-        longer,
-        reward=torch.tensor([-1, 0, 0, 0], dtype=torch.int16),
+    negative = frame_records(four_decisions([-1, 0, 0, 0]))
+    assert unpack(negative, 0, "H", 20) == (0,)
+
+
+def test_a_stream_before_its_first_decision_is_one_final_frame() -> None:
+    stream = two_decisions()
+    alone = Stream(
+        starts_episode=True,
+        cells=stream.cells[:1],
+        aux=stream.aux[:1],
+        frame_marks=stream.frame_marks[:1],
+        frame_logp=stream.frame_logp[:1],
+        action=stream.action[:0],
+        reward=stream.reward[:0],
+        done=stream.done[:0],
+        decision_marks=stream.decision_marks[:0],
+        decision_logp=stream.decision_logp[:0],
     )
-    assert unpack(frame_records(negative), 0, "H", 20) == (0,)
+    records = frame_records(alone)
+    assert len(records) == RECORD
+    assert unpack(records, 0, "8BH", 12) == (255, 1, 1, 0, 0, 4, 0, 0, 0)
+
+
+def test_aux_values_must_cover_the_schema() -> None:
+    stream = two_decisions()
+    with pytest.raises(ValueError, match=r"zip\(\)"):
+        frame_records(dataclasses.replace(stream, aux=stream.aux[:, :-1]))
 
 
 def test_annotations_mark_sources_probabilities_and_invalid_cells() -> None:
@@ -170,6 +202,14 @@ def test_annotations_mark_sources_probabilities_and_invalid_cells() -> None:
     assert tail.reward == [1]
 
 
+def test_annotations_give_a_probability_only_to_what_the_model_chose() -> None:
+    stream = two_decisions()
+    stream.decision_marks[0, 1] = Mark.DATA
+    notes = annotations(stream)
+    assert notes.reward_prob == [None, None]
+    assert notes.done_prob[0] == pytest.approx(0.1)
+
+
 def test_stream_of_rollout_marks_a_real_first_frame_as_data() -> None:
     frames, decisions = 3, 2
     generator = torch.Generator().manual_seed(3)
@@ -190,18 +230,26 @@ def test_stream_of_rollout_marks_a_real_first_frame_as_data() -> None:
     )
     stream = row_stream(rollout, row=1, action_mark=Mark.FORCED)
     assert not stream.starts_episode
-    assert torch.equal(stream.cells, rollout.cells[1])
+    for name in ("cells", "aux", "action", "reward", "done", "frame_logp"):
+        taken, whole = (
+            cast(torch.Tensor, getattr(source, name)) for source in (stream, rollout)
+        )
+        assert torch.equal(taken, whole[1]), name
+    assert stream.frame_marks.dtype == stream.decision_marks.dtype == torch.uint8
+    assert stream.decision_marks.shape == stream.decision_logp.shape == (decisions, 3)
     assert stream.frame_marks[:, 0].tolist() == [Mark.DATA, Mark.MODEL, Mark.MODEL]
     assert stream.decision_marks[:, 0].tolist() == [Mark.FORCED] * 2
     assert bool((stream.decision_marks[:, 1:] == Mark.MODEL).all())
     assert torch.equal(stream.decision_logp[:, 2], rollout.done_logp[1])
-    assert torch.equal(stream.frame_logp, rollout.frame_logp[1])
-    assert row_stream(rollout, row=0).frame_marks[0, 0] == Mark.MODEL
+    begun = row_stream(rollout, row=0)
+    assert begun.starts_episode is True
+    assert begun.frame_marks[0, 0] == Mark.MODEL
 
 
 def test_token_records_hold_cells_then_little_endian_aux() -> None:
     stream = two_decisions()
     payload = token_records(stream.cells, stream.aux)
+    assert token_records(stream.cells.long(), stream.aux) == payload
     assert len(payload) == 3 * 894
     assert payload[894 : 894 + 792] == stream.cells[1].numpy().tobytes()
     assert struct.unpack_from("<51h", payload, 894 + 792) == tuple(
@@ -221,13 +269,17 @@ def test_write_bundle_records_payload_digests_and_absent_fields(tmp_path: Path) 
         done=stream.done,
         starts_episode=True,
     )
-    output = tmp_path / "bundle"
+    output = tmp_path / "bundles" / "dream"
     write_bundle(stream, output, title="Dream", reference=reference)
     manifest = read_manifest((output / "manifest.json").read_text(), Manifest)
     assert (manifest.schema_name, manifest.source) == ("craftax-model-game/v1", "model")
     assert {"tick", "map", "mobs", "position"} <= set(manifest.absent)
     assert (manifest.frames, manifest.actions, manifest.score) == (3, 2, 3)
     assert (manifest.tick, manifest.achievements) == (0, 0)
+    assert manifest.title == "Dream"
+    assert manifest.description == "2 generated decisions"
+    assert manifest.provenance.startswith("World-model generation;")
+    assert manifest.reference_frames == 3
     assert manifest.annotations == annotations(stream)
     for name, raw, packed in (
         ("frames", manifest.frames_sha256, manifest.gzip_sha256),
@@ -243,6 +295,32 @@ def test_write_bundle_records_payload_digests_and_absent_fields(tmp_path: Path) 
     assert real_tokens == token_records(real, stream.aux)
     with pytest.raises(FileExistsError):
         write_bundle(stream, output, title="Again")
+
+
+def test_a_bundles_files_carry_no_write_time(tmp_path: Path) -> None:
+    write_bundle(two_decisions(), tmp_path / "bundle", title="Dream")
+    for path in (tmp_path / "bundle").glob("*.gz"):
+        with gzip.open(path) as stream:
+            stream.read()
+            assert stream.mtime == 0, path.name
+
+
+def test_a_bundle_without_a_reference_keeps_the_callers_notes(tmp_path: Path) -> None:
+    last_episode = [4, 1]
+    write_bundle(
+        four_decisions([2, 1, *last_episode]),
+        tmp_path / "bundle",
+        title="Dream",
+        description="Two dreams",
+        provenance="exp002",
+    )
+    text = (tmp_path / "bundle" / "manifest.json").read_text()
+    manifest = read_manifest(text, Manifest)
+    assert (manifest.description, manifest.provenance) == ("Two dreams", "exp002")
+    assert manifest.score == sum(last_episode)
+    assert manifest.reference_frames is None
+    assert manifest.reference_sha256 is manifest.reference_gzip_sha256 is None
+    assert not (tmp_path / "bundle" / "reference.bin.gz").exists()
 
 
 @pytest.mark.cli_node

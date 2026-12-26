@@ -7,7 +7,8 @@ grass whose clock runs out a few decisions after the reset.
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Final
+from pickle import UnpicklingError
+from typing import TYPE_CHECKING, Final, cast
 
 import hashlib
 
@@ -149,6 +150,45 @@ def test_policy_provenance_identifies_the_loaded_checkpoint(tmp_path: Path) -> N
     source = config.make()
     try:
         assert source.provenance()["checkpoint"] == str(config.checkpoint)
+    finally:
+        source.close()
+
+
+def test_a_policy_source_runs_on_its_configured_device(tmp_path: Path) -> None:
+    config = _policy_source(tmp_path, board=False)
+    config.device = "meta"
+    with pytest.warns(UserWarning, match="non-meta parameter"):
+        source = config.make()
+    assert source.device == torch.device("meta")
+    assert {p.device.type for p in source.policy.parameters()} == {"meta"}
+
+
+def test_a_checkpoint_of_more_than_tensors_and_plain_containers_is_refused(
+    tmp_path: Path,
+) -> None:
+    config = _policy_source(tmp_path, board=False)
+    assert config.checkpoint is not None
+    state = cast("dict[str, object]", torch.load(config.checkpoint))
+    torch.save({**state, "written_to": tmp_path}, config.checkpoint)
+    with pytest.raises(UnpicklingError, match="Weights only"):
+        config.make()
+
+
+def test_capture_plays_one_slot_without_a_bootstrap_whatever_training_used(
+    tmp_path: Path,
+    short: None,
+) -> None:
+    del short
+    config = _policy_source(tmp_path, board=False)
+    config.policy.rollout.num_slots = 2
+    config.policy.rollout.bootstrap = True
+    source = config.make()
+    try:
+        source.start(schedule=Schedule(budget=1), run_dir=tmp_path)
+        assert source.rollout is not None
+        assert len(source.rollout.slots) == 1
+        assert not source.rollout.bootstrap
+        assert len(source.rollout.slots[0].actions) == _DECISIONS
     finally:
         source.close()
 

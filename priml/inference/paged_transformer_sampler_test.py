@@ -930,6 +930,78 @@ def test_a_call_that_raises_gives_back_every_page_and_state_slot() -> None:
     assert _sample(sampler, paged, budgets) == _generate(dense, budgets)
 
 
+def test_a_model_that_fails_to_bind_leaves_the_last_one_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool sized for one model never stays beside another's, nor outlives a failure."""
+    kib = 1 << 10
+    roomy = {torch.device("cpu"): CudaMemory(free=16 * kib, total=16 * kib, peak=kib)}
+    cpu_cuda_memory(monkeypatch, roomy)
+    first, _ = _models(0)
+    second, _ = _models(1)
+    sampler = _sampler(num_pages=-1, memory_fraction=0.5)
+    want = _sample(sampler, first)
+    pages = sampler.num_pages
+    held: list[object] = []
+    fitting = PagedTransformerSampler._fitting
+
+    def recorded(
+        self: PagedTransformerSampler,
+        bound: paged_transformer_sampler._Bound,
+    ) -> tuple[int, int]:
+        held.append(self._bound)
+        return fitting(self, bound)
+
+    monkeypatch.setattr(PagedTransformerSampler, "_fitting", recorded)
+    cpu_cuda_memory(
+        monkeypatch,
+        {torch.device("cpu"): CudaMemory(free=kib, total=16 * kib, peak=kib)},
+    )
+    with pytest.raises(ValueError, match="No sequence fits"):
+        _sample(sampler, second)
+    assert held == [None]
+    cpu_cuda_memory(monkeypatch, roomy)
+    assert _sample(sampler, first) == want
+    assert sampler.num_pages == pages
+
+
+def test_a_prompt_admitted_later_in_a_call_reuses_an_earlier_one_s_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One sequence at a time: the second shares the first's two full pages."""
+    paged, dense = _models()
+    sampler = _sampler(num_pages=32, max_num_seqs=1)
+    sampler.bind(paged)
+    queries = _queries(monkeypatch)
+    prompts = ((3, 1, 4, 1, 5), (3, 1, 4, 1, 9, 2))
+    outputs = sampler(paged, [torch.tensor(p) for p in prompts], max_new_tokens=2)
+    for prompt, output in zip(prompts, outputs, strict=True):
+        want = generate(
+            dense,
+            torch.tensor([prompt]),
+            max_new_tokens=2,
+            temperature=0.0,
+            max_seq_len=16,
+        )[0, len(prompt) :]
+        assert torch.equal(output, want)
+    # The first prefills 5 tokens; the second only those past its 4 cached ones.
+    assert [query[0] for query in queries if query[0] > 1] == [5, 6 - 4]
+
+
+def test_continuations_return_on_the_host_whatever_the_default_device() -> None:
+    paged, _ = _models()
+    want = _sample(_sampler(num_pages=32), paged)
+    sampler = _sampler(num_pages=32)
+    prompts = [torch.tensor(prompt) for prompt in PROMPTS]
+    torch.set_default_device("meta")
+    try:
+        outputs = sampler(paged, prompts, max_new_tokens=MAX_NEW)
+    finally:
+        torch.set_default_device(None)
+    assert {output.device.type for output in outputs} == {"cpu"}
+    assert [output.tolist() for output in outputs] == want
+
+
 def test_a_stop_token_ends_its_sequence_and_is_kept() -> None:
     paged, dense = _models()
     expected = _generate(dense)
@@ -1701,6 +1773,51 @@ def test_the_pool_is_sized_beside_a_probe_of_only_the_pages_the_warmup_writes(
     assert sizes == [2, sampler.num_pages]
 
 
+def test_a_model_keeping_no_keys_fits_every_sequence_at_its_longest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delta layers keep state slots and no pages, so no page costs memory."""
+    _allow(monkeypatch, 1 << 13)
+    hidden = Mock(return_value=torch.zeros(2, 3))
+    monkeypatch.setattr(paged_transformer_sampler._Bound, "forward", hidden)
+    # One slot: _fitting reads only the first one's size.
+    state = PagedDeltaState(
+        conv=torch.zeros(1, 5, 2),
+        recurrent=torch.zeros(1, 2, 3, 4),
+    )
+    bound = paged_transformer_sampler._Bound(
+        model=cast("SampledTransformer", _Head()),
+        proj_in=Linear.Config(1, 1).make(),
+        cache={((0, 3),): state},
+        stages=[],
+        device=torch.device("cpu"),
+    )
+    # The never-used first page, then 4 sequences of 16 tokens on pages of 2.
+    sampler = _sampler(num_pages=-1, memory_fraction=0.5)
+    assert sampler._fitting(bound) == (1 + 4 * 16 // 2, 4)
+
+
+@pytest.mark.parametrize("num_pages", [0, 1, -2])
+def test_a_page_count_is_minus_one_or_room_for_a_sequence(num_pages: int) -> None:
+    """Page 0 is padding's, so a set count needs at least one more."""
+    with pytest.raises(ValueError, match="num_pages"):
+        _sampler(num_pages=num_pages)
+
+
+@pytest.mark.parametrize(("device", "pinned"), [("cuda", True), ("cpu", False)])
+def test_tokens_are_read_back_into_buffers_pinned_only_for_a_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    device: str,
+    pinned: bool,
+) -> None:
+    """A copy to a page-locked buffer overlaps the next step."""
+    empty = Mock(return_value=torch.zeros(4))
+    monkeypatch.setattr(torch, "empty", empty)
+    paged_transformer_sampler._readback(4, device=torch.device(device))
+    assert [call.kwargs["pin_memory"] for call in empty.call_args_list] == [pinned] * 2
+
+
 def test_a_device_with_no_room_for_pages_is_refused_by_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1732,6 +1849,7 @@ def test_a_request_the_whole_pool_cannot_hold_is_refused() -> None:
         ("top_p", 1.5, r"top_p must be in \(0, 1\]; got 1\.5"),
         ("top_p", float("nan"), r"top_p must be in \(0, 1\]; got nan"),
         ("max_num_seqs", 33, "max_num_batched_tokens=32 is less than max_num_seqs=33"),
+        ("max_num_seqs", 0, "max_num_seqs"),
     ],
 )
 def test_the_config_refuses_what_cannot_run(
@@ -1750,7 +1868,11 @@ def test_the_config_refuses_what_cannot_run(
 
 @pytest.mark.parametrize(
     ("prompt", "budget", "message"),
-    [([1], 0, "max_new_tokens must be positive; got 0"), ([], 1, "empty prompt")],
+    [
+        ([1], 0, "max_new_tokens must be positive; got 0"),
+        ([1], -1, "max_new_tokens must be positive; got -1"),
+        ([], 1, "empty prompt"),
+    ],
 )
 def test_a_request_with_nothing_to_draw_or_to_draw_from_is_refused(
     prompt: list[int],
@@ -1786,6 +1908,26 @@ def test_weights_changed_in_place_are_sampled_once_the_sampler_is_told(
     fresh = _sampler(num_pages=32)(paged, prompts, max_new_tokens=4)
     assert [t.tolist() for t in after] == [t.tolist() for t in fresh]
     assert [t.tolist() for t in after] != [t.tolist() for t in before]
+
+
+def test_one_sequence_at_a_time_generates_each_prompt_in_turn() -> None:
+    """As sagent serves a reply: a pool of one sequence."""
+    paged, dense = _models()
+    assert _sample(_sampler(num_pages=32, max_num_seqs=1), paged) == _generate(dense)
+
+
+def test_the_least_config_that_can_run_builds() -> None:
+    """Two pages, one besides padding's, and a step of one token a sequence."""
+    config = PagedTransformerSampler.Config()
+    config.num_pages = 2
+    config.max_num_seqs = config.max_num_batched_tokens = 4
+    assert config.make().num_pages == 2
+
+
+def test_a_model_whose_embedding_has_no_weights_is_refused() -> None:
+    model = Mock(proj_in=nn.Identity())
+    with pytest.raises(TypeError, match="proj_in with embedding weights"):
+        _sampler(num_pages=4).bind(cast("SampledTransformer", model))
 
 
 def test_a_page_of_one_token_runs_and_a_new_sampler_has_evicted_nothing() -> None:
@@ -1875,6 +2017,18 @@ def test_a_budget_per_prompt_must_name_every_prompt() -> None:
     paged, _ = _models()
     with pytest.raises(ValueError, match="zip"):
         _sampler(num_pages=32)(paged, [torch.arange(3)] * 2, max_new_tokens=[2])
+
+
+def test_an_empty_continuation_still_holds_token_ids() -> None:
+    """``torch.tensor([])`` is a float, which turns the ids it is joined to into floats."""
+    paged, _ = _models()
+    [output] = _sampler(num_pages=32)(
+        paged,
+        [torch.tensor([3, 1])],
+        max_new_tokens=2,
+        stop=lambda: True,
+    )
+    assert (output.dtype, output.shape) == (torch.long, (0,))
 
 
 def test_a_request_longer_than_the_model_length_is_refused() -> None:

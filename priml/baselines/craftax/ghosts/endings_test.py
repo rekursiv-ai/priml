@@ -36,6 +36,7 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 if TYPE_CHECKING:
@@ -47,15 +48,22 @@ if TYPE_CHECKING:
 _LENGTH: Final = 1_000
 
 
-@pytest.mark.parametrize("unlock", [1, 2, 3, 4, 7, 8, 9, 500, 999, _LENGTH])
+@pytest.mark.parametrize(
+    ("length", "unlock"),
+    [
+        *((_LENGTH, unlock) for unlock in (1, 2, 3, 4, 7, 8, 9, 500, 999, _LENGTH)),
+        *((length, length) for length in range(1, 9)),
+    ],
+)
 def test_unlocked_at_finds_the_first_state_that_holds_the_achievement(
     monkeypatch: pytest.MonkeyPatch,
+    length: int,
     unlock: int,
 ) -> None:
     # The state before decision ``d`` holds the achievement from ``unlock`` on;
     # the final state, after the last decision, is the episode's length.
     probed: list[int] = []
-    record = _record(_LENGTH)
+    record = _record(length)
     asked = (record, Achievement.COLLECT_WOOD.value)
     monkeypatch.setattr(
         endings,
@@ -64,7 +72,7 @@ def test_unlocked_at_finds_the_first_state_that_holds_the_achievement(
     )
     assert unlocked_at(record, achievement=Achievement.COLLECT_WOOD, after=0) == unlock
     assert len(probed) <= 2 * _LENGTH.bit_length()
-    assert all(0 < d < _LENGTH for d in probed)
+    assert all(0 < d < length for d in probed)
 
 
 def test_unlocked_at_searches_only_from_its_first_decision(
@@ -104,7 +112,7 @@ def test_a_claimed_win_is_timed_by_replay_from_the_last_floor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    searches: list[tuple[int, int]] = []
+    searches: list[tuple[int, int, int]] = []
     monkeypatch.setattr(endings, "unlocked_at", partial(_unlocked, searches=searches))
     _publish(
         tmp_path,
@@ -120,7 +128,7 @@ def test_a_claimed_win_is_timed_by_replay_from_the_last_floor(
         episodes=[_episode(2, decisions=30, floors=((0, 0),), win=False)],
     )
     ends = episode_endings(tmp_path, arm=3)
-    assert searches == [(Achievement.DEFEAT_NECROMANCER, 40)]
+    assert searches == [(90, Achievement.DEFEAT_NECROMANCER, 40)]
     assert ends == [
         Ending(ordinal=0, decisions=90, outcome="win", end=_UNLOCKED),
         Ending(ordinal=1, decisions=50, outcome="death", end=50),
@@ -157,6 +165,7 @@ def test_summary_counts_endings_within_the_limit_and_their_quantiles() -> None:
     counts = summary(ends, within=10_000)
     assert (counts["death"], counts["timeout"], counts["win"]) == (1, 1, 2)
     assert counts["ended_within"] == 2
+    assert summary(ends, within=9_000)["ended_within"] == 2
     assert counts["end_decisions"] == {
         "min": 500,
         "p10": 500,
@@ -170,9 +179,17 @@ def test_summary_counts_endings_within_the_limit_and_their_quantiles() -> None:
     assert summary([], within=1)["end_decisions"] == {}
 
 
+@pytest.mark.parametrize(
+    ("folder", "flags", "ended"),
+    [("new/report", [], 2), (".", [], 2), ("new/report", ["--within=200"], 1)],
+    ids=["new-folder", "existing-folder", "within"],
+)
 def test_main_reports_a_captures_endings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    folder: str,
+    flags: list[str],
+    ended: int,
 ) -> None:
     root = tmp_path / "capture"
     _publish(
@@ -180,7 +197,7 @@ def test_main_reports_a_captures_endings(
         split=TRAIN,
         episodes=[
             _episode(k, decisions=d, floors=((0, 0),), death=True)
-            for k, d in ((0, 300), (2, 20_000))
+            for k, d in ((0, 10_000), (2, 10_001))
         ],
     )
     _publish(
@@ -188,31 +205,45 @@ def test_main_reports_a_captures_endings(
         split=VALIDATION,
         episodes=[_episode(1, decisions=200, floors=((0, 0),), death=True)],
     )
-    output = tmp_path / "endings.json"
+    output = tmp_path / folder / "endings.json"
     monkeypatch.setattr(
         sys,
         "argv",
-        ["endings.py", str(root), "--tier=boss:3", f"--output={output}"],
+        ["endings.py", str(root), "--tier=boss:3", f"--output={output}", *flags],
     )
     assert endings.main() == 0
     (row,) = json_loads(output.read_text(), list[dict[str, object]])
     assert (row["tier"], row["root"], row["death"]) == ("boss", str(root), 3)
-    assert row["ended_within"] == 2
+    assert row["ended_within"] == ended
     episodes = from_plain(row["episodes"], list[dict[str, object]])
     assert [e["ordinal"] for e in episodes] == [0, 1, 2]
 
 
-def test_a_tier_spec_without_an_arm_is_a_usage_error(
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--tier=boss", "--output=e.json"],
+        ["--tier=boss:late:3", "--output=e.json"],
+        ["--output=e.json"],
+        ["--tier=boss:3"],
+    ],
+    ids=["no-arm", "two-names", "no-tier", "no-output"],
+)
+def test_a_command_line_without_a_whole_tier_and_an_output_is_a_usage_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
 ) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["endings.py", str(tmp_path), "--tier=boss", f"--output={tmp_path / 'e.json'}"],
-    )
-    with pytest.raises(SystemExit):
+    monkeypatch.setattr(sys, "argv", ["endings.py", str(tmp_path), *flags])
+    with pytest.raises(SystemExit) as stopped:
         endings.main()
+    assert stopped.value.code == 2
+
+
+def test_the_command_lines_help_survives_a_stripped_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, endings, endings.main)
 
 
 _UNLOCKED: Final = 77
@@ -241,11 +272,10 @@ def _unlocked(
     *,
     achievement: int,
     after: int,
-    searches: list[tuple[int, int]],
+    searches: list[tuple[int, int, int]],
 ) -> int:
     """Stand in for ``endings.unlocked_at``: note the search, report ``_UNLOCKED``."""
-    del record
-    searches.append((achievement, after))
+    searches.append((len(record.actions), achievement, after))
     return _UNLOCKED
 
 

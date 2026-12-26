@@ -118,7 +118,8 @@ class RowStream(IterableDataset[Tensor]):
         """Their ``load_state_dict``: re-read and re-shuffle the open group, keep its rows left.
 
         As theirs, the group index is not advanced past the re-read group, so
-        that group is served again once its rows left are spent.
+        that group is served again once its rows left are spent. A stream saved
+        after its last file has no open group and resumes spent.
 
         Args:
           state: What :meth:`state_dict` returned.
@@ -127,6 +128,11 @@ class RowStream(IterableDataset[Tensor]):
         self.file_index = state["file_index"]
         self.group_index = max(state["group_index"], 0)
         self.rng.setstate(state["rng"])
+        no_open_group = state["group_index"] < 0 and not state["rows_left"]
+        if self.file_index == len(self.files) and no_open_group:
+            self.buffer = []
+            self.shuffled_from = state["rng"]
+            return
         self._read(pq.ParquetFile(self.files[self.file_index]))
         self.buffer = self.buffer[: state["rows_left"]]
 

@@ -30,8 +30,8 @@ def compute_hessian(loss: Tensor, params: list[Tensor]) -> tuple[Tensor, Tensor]
 
     """
     # Get gradients with create_graph=True for second derivatives.
-    grads_list = torch.autograd.grad(loss, params, create_graph=True, retain_graph=True)
-    grad_tensor = torch.cat([g.view(-1) for g in grads_list])
+    grads_list = torch.autograd.grad(loss, params, create_graph=True)
+    grad_tensor = torch.cat([g.reshape(-1) for g in grads_list])
     n_params = grad_tensor.shape[0]
 
     # Compute Hessian: d(grad)/d(params). Match the gradient dtype so the
@@ -42,6 +42,8 @@ def compute_hessian(loss: Tensor, params: list[Tensor]) -> tuple[Tensor, Tensor]
         device=grad_tensor.device,
         dtype=grad_tensor.dtype,
     )
+    if not grad_tensor.requires_grad:  # The loss is linear: nothing to differentiate.
+        return grad_tensor, hessian
     for i in range(n_params):
         # Compute gradient of grad[i] w.r.t. all params.
         retain = i < n_params - 1
@@ -53,7 +55,7 @@ def compute_hessian(loss: Tensor, params: list[Tensor]) -> tuple[Tensor, Tensor]
         )
         hess_row_flat: Tensor = torch.cat(
             [
-                h.view(-1) if h is not None else torch.zeros_like(p.view(-1))
+                h.reshape(-1) if h is not None else torch.zeros_like(p.reshape(-1))
                 for h, p in zip(hess_row, params, strict=True)
             ],
         )
@@ -143,7 +145,8 @@ class Newton(Optimizer):
             closure: Callable that recomputes the loss (without backward).
 
         Returns:
-            loss: Loss value after the step.
+            loss: The loss the last parameter group's update differentiated, taken
+                after every earlier group had moved.
 
         Raises:
             ValueError: If ``closure`` is not provided.

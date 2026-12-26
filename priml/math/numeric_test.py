@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -141,6 +142,13 @@ def test_log_arctan_exp_signed_zero_uses_continuous_value() -> None:
     torch.testing.assert_close(log_arctan_exp(x), expected)
 
 
+def test_log_arctan_exp_gradient_is_continuous_through_zero() -> None:
+    x = torch.tensor([-0.5, -0.0, 0.0, 0.5], dtype=torch.float64, requires_grad=True)
+    (gradient,) = torch.autograd.grad(log_arctan_exp(x).sum(), x)
+    z = x.detach().exp()
+    torch.testing.assert_close(gradient, z / ((1 + z.square()) * z.arctan()))
+
+
 def test_log_tan_exp_no_nan_inf():
     """Stable version produces no NaN/Inf where naive gives -inf."""
 
@@ -196,6 +204,21 @@ def test_log1mexp_branch_x_greater_than_neg_log2():
     result = log1mexp(x)
     expected = torch.log(-torch.expm1(x))
     torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
+def test_log1mexp_gradient_survives_an_exponential_that_rounds_to_one(
+    dtype: torch.dtype,
+) -> None:
+    x = torch.tensor([-1e-20, -1e-9, -0.5, -2.0], dtype=dtype, requires_grad=True)
+    (gradient,) = torch.autograd.grad(log1mexp(x).sum(), x)
+    torch.testing.assert_close(gradient, -1 / torch.expm1(-x.detach()))
+
+
+def test_log1mexp_gradient_at_zero_is_minus_infinity() -> None:
+    x = torch.tensor([0.0, -0.0], requires_grad=True)
+    (gradient,) = torch.autograd.grad(log1mexp(x).sum(), x)
+    assert gradient.tolist() == [-math.inf, -math.inf]
 
 
 def test_log1mexp_with_numpy():
@@ -365,6 +388,7 @@ def test_ste_round():
         actual = ste_round(x, scale=scale)
         expected = torch.round(x * scale) / scale
         torch.testing.assert_close(actual, expected)
+    assert torch.equal(ste_round(x), torch.round(x))
 
 
 def test_safe_log():
@@ -1483,6 +1507,22 @@ def test_softcap_integer_input_promotes_and_uses_cap() -> None:
     expected = torch.tanh(torch.tensor([-1.0, 0.5, 1.5])) * 2
     assert actual.dtype.is_floating_point
     torch.testing.assert_close(actual, expected)
+    fractional = softcap(torch.tensor([-2, 1, 3]), 1.5)
+    expected = torch.tanh(torch.tensor([-2.0, 1.0, 3.0]) / 1.5) * 1.5
+    torch.testing.assert_close(fractional, expected)
+
+
+def test_softcap_rounds_a_float16_input_once() -> None:
+    x = torch.linspace(-4, 4, 101, dtype=torch.float16)
+    expected = (torch.tanh(x.float() / 1.7) * 1.7).to(torch.float16)
+    assert torch.equal(softcap(x, 1.7), expected)
+
+
+def test_softplus_inverse_gradient_diverges_at_zero_without_nan() -> None:
+    x = torch.tensor([0.0, 1.0, 100.0], dtype=torch.float64, requires_grad=True)
+    softplus_inverse(x).sum().backward()
+    assert x.grad is not None
+    torch.testing.assert_close(x.grad, 1 / (1 - torch.exp(-x.detach())))
 
 
 def test_softplus_inverse_pins_both_asymptotic_transitions() -> None:
@@ -1547,6 +1587,30 @@ def test_logsubexp_equal_inputs_have_positive_tie_sign() -> None:
     )
     assert bool(torch.isneginf(result).all())
     assert torch.equal(sign, torch.ones(2, dtype=sign.dtype))
+
+
+def test_logsubexp_gradient_at_a_tie_follows_the_positive_sign() -> None:
+    x = torch.tensor([2.0, 1.0, 0.0], requires_grad=True)
+    y = torch.tensor([2.0, 0.0, 1.0], requires_grad=True)
+    slopes = torch.autograd.grad(logsubexp(x, y).sum(), (x, y))
+    larger, smaller = 1 / (1 - math.exp(-1)), 1 / (1 - math.e)
+    torch.testing.assert_close(slopes[0], torch.tensor([math.inf, larger, smaller]))
+    torch.testing.assert_close(slopes[1], torch.tensor([-math.inf, smaller, larger]))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
+def test_logsubexp_of_two_zeros_is_log_zero(dtype: torch.dtype) -> None:
+    x = torch.tensor([-math.inf], dtype=dtype, requires_grad=True)
+    y = torch.tensor([-math.inf], dtype=dtype, requires_grad=True)
+    result = logsubexp(x, y)
+    slopes = torch.autograd.grad(result.sum(), (x, y))
+    assert result.tolist() == [-math.inf]
+    assert [slope.tolist() for slope in slopes] == [[1.0], [0.0]]
+
+
+def test_logsubexp_of_two_infinities_is_undefined() -> None:
+    infinity = torch.tensor([math.inf])
+    assert bool(logsubexp(infinity, infinity).isnan().all())
 
 
 def test_mesh_arange_meta_device_is_preserved() -> None:
@@ -1743,21 +1807,34 @@ def test_matrix_signum_rank_two_uses_same_fused_arithmetic() -> None:
     )
 
 
-def test_matrix_signum_via_coefficients_preserves_ordered_float32_updates() -> None:
-    """Apply each polynomial coefficient triple in float32 operation order."""
+@pytest.mark.parametrize("columns", [2, 3, 4], ids=["tall", "square", "wide"])
+@pytest.mark.parametrize(
+    ("dtype", "compute_dtype"),
+    [
+        (torch.float32, torch.float32),
+        (torch.float64, torch.float32),
+        (torch.float32, torch.float64),
+    ],
+)
+def test_matrix_signum_via_coefficients_preserves_ordered_updates(
+    columns: int,
+    dtype: torch.dtype,
+    compute_dtype: torch.dtype,
+) -> None:
+    """Apply each coefficient triple in operation order, the last one again."""
     matrix = torch.tensor(
-        [[0.125, -0.75], [1.25, 0.5], [-0.25, 1.5]],
-        dtype=torch.float32,
-    )
+        [[0.1, -0.75, 0.3, 2.0], [1.25, 0.5, -0.7, 0.9], [-0.25, 1.5, 0.6, -1.1]],
+        dtype=dtype,
+    )[:, :columns]
     coefficients = ((2.25, -0.5, 0.125), (1.75, -0.25, 0.0625))
-    normalized = matrix.float()
+    normalized = matrix.to(compute_dtype)
     transposed = normalized.size(-2) > normalized.size(-1)
     if transposed:
         normalized = normalized.mT
     normalized = normalized / normalized.norm(dim=(-2, -1), keepdim=True).clamp_min(
         1e-7,
     )
-    for a, b, c in coefficients:
+    for a, b, c in (*coefficients, coefficients[-1]):
         gram = normalized @ normalized.mT
         polynomial = torch.addmm(gram, gram, gram, alpha=c, beta=b)
         normalized = torch.addmm(normalized, polynomial, normalized, alpha=1.0, beta=a)
@@ -1766,12 +1843,27 @@ def test_matrix_signum_via_coefficients_preserves_ordered_float32_updates() -> N
     actual = matrix_signum_via_coefficients(
         matrix,
         coefficients=coefficients,
+        steps=3,
+        eps=1e-7,
+        compute_dtype=compute_dtype,
+    )
+
+    assert actual.dtype == dtype
+    assert torch.equal(actual, expected.to(dtype))
+
+
+def test_matrix_signum_via_coefficients_computes_in_float32_by_default() -> None:
+    signum = partial(
+        matrix_signum_via_coefficients,
+        torch.tensor([[0.1, -0.75, 0.3], [1.25, 0.5, -0.7]], dtype=torch.float64),
+        coefficients=((2.25, -0.5, 0.125), (1.75, -0.25, 0.0625)),
         steps=2,
         eps=1e-7,
     )
-
-    assert actual.dtype == torch.float32
-    assert torch.equal(actual, expected)
+    actual = signum()
+    assert actual.dtype == torch.float64
+    assert torch.equal(actual, signum(compute_dtype=torch.float32))
+    assert not torch.equal(actual, signum(compute_dtype=torch.float64))
 
 
 @pytest.mark.parametrize(
@@ -1827,6 +1919,14 @@ def test_sqrt1pm1_infinite_endpoints(dtype: torch.dtype) -> None:
     x = torch.tensor([-math.inf, math.inf, math.nan], dtype=dtype)
     expected = torch.tensor([-1.0, math.inf, math.nan], dtype=dtype)
     torch.testing.assert_close(sqrt1pm1(x), expected, rtol=0, atol=0, equal_nan=True)
+
+
+def test_sqrt1pm1_off_its_domain_is_minus_one_with_a_finite_gradient() -> None:
+    x = torch.tensor([-math.inf, -3.0, -1.5, math.inf], requires_grad=True)
+    result = sqrt1pm1(x)
+    assert result.tolist() == [-1.0, -1.0, -1.0, math.inf]
+    (gradient,) = torch.autograd.grad(result.sum(), x)
+    assert torch.isfinite(gradient).all()
 
 
 def test_shifted_geometric_mean_rejects_an_empty_dim() -> None:

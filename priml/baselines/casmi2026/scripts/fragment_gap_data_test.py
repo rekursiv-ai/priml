@@ -43,16 +43,19 @@ def test_gap_writer_preserves_bounded_groups_duplicates_and_empty_streams(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(fragment_gap_data, "GapChemistry", _Graphs)
-    source, output = tmp_path / "input.parquet", tmp_path / "output"
-    parquet.write_table(Table.from_pydict({"smiles": ["CC", "invalid", "CC"]}), source)
+    source, output = tmp_path / "input.parquet", tmp_path / "nested" / "output"
+    parquet.write_table(
+        Table.from_pydict({"unrelated": [0, 1, 2], "smiles": ["CC", "invalid", "CC"]}),
+        source,
+    )
     fragment_gap_data.prepare_fragment_gap(
         source,
         output=output,
         version=IDENTITY_RDKIT,
-        batch_rows=2,
+        batch_rows=1,
     )
     raw = parquet.ParquetFile(output / "graphs.parquet")
-    assert raw.num_row_groups == 2
+    assert raw.num_row_groups == 3
     assert raw.read().to_pylist() == [
         {
             "smiles": "CC",
@@ -101,6 +104,12 @@ def test_gap_writer_preserves_bounded_groups_duplicates_and_empty_streams(
     empty = tmp_path / "empty"
     fragment_gap_data.prepare_fragment_gap(source, output=empty, version=IDENTITY_RDKIT)
     assert parquet.read_table(empty / "graphs.parquet").num_rows == 0
+    with pytest.raises(ValueError, match="aliases protected input"):
+        fragment_gap_data.prepare_fragment_gap(
+            source,
+            output=source,
+            version=IDENTITY_RDKIT,
+        )
     with pytest.raises(ValueError, match=r"^batch_rows must be positive\.$"):
         fragment_gap_data.prepare_fragment_gap(
             source,
@@ -130,6 +139,7 @@ def test_gap_sdk_retains_atom_indices_isotope_ignorance_and_periodic_fallback(
         GetAtoms=lambda: atoms,
         GetBonds=lambda: (
             types.SimpleNamespace(GetBeginAtomIdx=lambda: 1, GetEndAtomIdx=lambda: 0),
+            types.SimpleNamespace(GetBeginAtomIdx=lambda: 0, GetEndAtomIdx=lambda: 1),
         ),
     )
     fallback: list[str] = []
@@ -164,13 +174,23 @@ def test_gap_sdk_retains_atom_indices_isotope_ignorance_and_periodic_fallback(
     graph = chemistry.graph("isotope")
     assert graph is not None
     np.testing.assert_array_equal(graph.weights, [43.0, 12.0 + 3 * 1.00782503207])
-    np.testing.assert_array_equal(graph.bonds, [[1, 0]])
+    np.testing.assert_array_equal(graph.bonds, [[1, 0], [0, 1]])
     assert graph.pieces == 1
     assert fallback == ["Cu"]
     assert chemistry.graph("invalid") is None
     assert chemistry.graph("error") is None
     assert chemistry.graph("") is None
+    molecule.GetBonds = lambda: ()
+    unbonded = chemistry.graph("unbonded")
+    assert unbonded is not None
+    assert (unbonded.bonds.shape, unbonded.bonds.dtype) == ((0, 2), np.int64)
+    molecule.GetNumAtoms = lambda: 1
+    molecule.GetAtoms = lambda: atoms[1:]
+    single = chemistry.graph("single")
+    assert single is not None
+    assert single.weights.tolist() == [43.0]
     molecule.GetNumAtoms = lambda: 0
+    molecule.GetAtoms = lambda: ()
     assert chemistry.graph("empty") is None
     with pytest.raises(ValueError, match=r"^Gap graphs require RDKit 2026\.03\.3\.$"):
         fragment_gap_data.GapChemistry(SIMULATOR_RDKIT)

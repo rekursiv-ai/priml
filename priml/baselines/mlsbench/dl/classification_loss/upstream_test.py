@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
+import math
+
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.classification_loss import upstream
@@ -19,6 +23,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import Recording
 from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT, SETTINGS_SCRIPT
 from priml.testing.golden import read_tensors
 
@@ -107,11 +112,47 @@ def test_lockstep_records_two_updates_and_leaves_the_script_unpatched(
     assert not torch.equal(states[0]["fc.weight"], states[1]["fc.weight"])
 
 
+def test_lockstep_tells_the_scripts_loss_each_epoch(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["focal"]
+    trace = vision_upstream.trace_main(script)
+    losses = Recording(script.compute_loss)
+    with mock.patch.object(script, "compute_loss", losses):
+        upstream.upstream_lockstep(script, "focal", trace)
+    assert [config for (_, _, config), _ in losses.calls] == [
+        {
+            "num_classes": reference.CLASSES,
+            "epoch": epoch,
+            "total_epochs": reference.EPOCHS,
+        }
+        for epoch in range(reference.STEPS)
+    ]
+
+
+def test_lockstep_trains_on_the_cpu_and_anneals_after_each_epoch(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["focal"]
+    trace = vision_upstream.trace_main(script)
+    epochs = Recording(script.train_epoch)
+    with mock.patch.object(script, "train_epoch", epochs):
+        upstream.upstream_lockstep(script, "focal", trace)
+    (_, _, optimizer, device, _), _ = epochs.calls[-1]
+    assert device == torch.device("cpu")
+    assert isinstance(optimizer, torch.optim.SGD)
+    annealed = 1 + math.cos(math.pi * reference.STEPS / reference.EPOCHS)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.1 * annealed / 2)
+
+
 def test_setting_losses_run_each_variant_at_each_settings_class_count(
     tmp_path: Path,
 ) -> None:
     variants = scripts(tmp_path)
-    record = upstream.upstream_setting_losses(variants, ["mobilenetv2-fmnist"])
+    poly = variants["poly"]
+    losses = Recording(poly.compute_loss)
+    with mock.patch.object(poly, "compute_loss", losses):
+        record = upstream.upstream_setting_losses(variants, ["mobilenetv2-fmnist"])
+    [((_, _, config), _)] = losses.calls
+    assert config == {"num_classes": 10, "epoch": 0, "total_epochs": 200}
     plain = record["settings/mobilenetv2-fmnist/loss/cross_entropy/value"]
     assert record["settings/mobilenetv2-fmnist/loss/focal/value"] == plain * 2
     assert record["settings/mobilenetv2-fmnist/loss/poly/grad"].shape == (3, 10)
@@ -125,9 +166,36 @@ def test_the_record_has_every_key_the_golden_holds(tmp_path: Path) -> None:
         name: upstream.upstream_lockstep(variant, name, trace)
         for name, variant in variants.items()
     }
-    record = upstream.upstream_record(variants, lockstep)
+    poly = variants["poly"]
+    losses = Recording(poly.compute_loss)
+    with mock.patch.object(poly, "compute_loss", losses):
+        record = upstream.upstream_record(variants, lockstep)
+    [((_, _, config), _)] = losses.calls
+    assert config == {"num_classes": 4, "epoch": 0, "total_epochs": 1}
     assert record.keys() == read_tensors(_DATA / "reference.pt").keys()
+    assert record["loss/poly/value"] == record["loss/cross_entropy/value"] + 1
     assert record["loss/poly/grad"].shape == (3, 4)
+
+
+def test_a_setting_lockstep_trains_the_settings_network_under_its_prefix(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["focal"]
+    trace = vision_upstream.trace_main(script)
+    build = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", build):
+        record, _ = upstream.upstream_lockstep(
+            script,
+            "focal",
+            trace,
+            arch="vgg16bn",
+            prefix="settings/vgg16bn-cifar100/",
+        )
+    assert build.calls == [(("vgg16bn", reference.CLASSES), {})]
+    assert set(record) == {
+        f"settings/vgg16bn-cifar100/lockstep/focal/{part}"
+        for part in ("loss", "logits", "probe", "context")
+    }
 
 
 if __name__ == "__main__":

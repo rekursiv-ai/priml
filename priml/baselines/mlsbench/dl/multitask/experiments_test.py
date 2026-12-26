@@ -176,6 +176,10 @@ def test_exp004_deepens_nothing_but_the_trunk_to_resnet20() -> None:
         "experiment_name",
         *(f"step.model.trunk.blocks_per_stage[{index}]" for index in range(3)),
     }
+    model = exp004().step.model
+    assert isinstance(model, TwoHeadResNet.Config)
+    assert isinstance(model.trunk, ResNet.Config)
+    assert model.trunk.blocks_per_stage == (3, 3, 3)
 
 
 def test_exp008_puts_the_vgg16bn_setting_network_in_the_trunk() -> None:

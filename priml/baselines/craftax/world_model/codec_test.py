@@ -225,6 +225,9 @@ def test_tokens_and_flags_flag_exactly_the_bad_values_and_keep_tokens_in_range()
         want_cells.flatten(-2)[keep[:, :792]],
     )
     assert torch.equal(aux[keep[:, 792:]], want_aux[keep[:, 792:]])
+    assert not cells.flatten(-2)[bad[:, :792]].any()
+    lowest = bounds[:, 0].expand(3, -1)
+    assert torch.equal(aux[bad[:, 792:]].long(), lowest[bad[:, 792:]])
     with pytest.raises(ValueError, match=r"at index \(0, 320\)"):
         encode(obs)
 
@@ -338,9 +341,10 @@ def test_decode_marks_out_of_field_values_as_nan() -> None:
     aux[0, 23] = 50
     aux[0, 22] = -1
     aux[0, 43] = 300
+    aux[0, 0] = -200
     decoded = decode(cells, aux)
     nan_at = decoded[0].isnan().nonzero().flatten().tolist()
-    assert nan_at == [3 * 8, 792 + 22, 792 + 23, 792 + 28, 792 + 43]
+    assert nan_at == [3 * 8, 792, 792 + 22, 792 + 23, 792 + 28, 792 + 43]
 
 
 def test_fresh_cpu_tables_hold_schema_bounds_and_game_float_formulas() -> None:

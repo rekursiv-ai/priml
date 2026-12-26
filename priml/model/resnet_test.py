@@ -10,7 +10,16 @@ import pytest
 import torch
 
 from priml.cost import cost
-from priml.model.resnet import ResNet, ResNetBlock, ResNetStage, relu_inplace
+from priml.math.probability import weyl_randn
+from priml.model.norm import GroupNorm2d
+from priml.model.resnet import (
+    PreActResNetBlock,
+    ResNet,
+    ResNetBlock,
+    ResNetStage,
+    relu_inplace,
+)
+from priml.model.swiglu import silu
 
 
 def _config() -> ResNet.Config:
@@ -248,6 +257,42 @@ def test_relu_inplace_rectifies_its_input_storage() -> None:
     x = torch.tensor([-2.0, 0.0, 1.5])
     assert relu_inplace(x).data_ptr() == x.data_ptr()
     assert x.tolist() == [0.0, 0.0, 1.5]
+
+
+def _pre_act_block(channels_out: int) -> PreActResNetBlock:
+    config = PreActResNetBlock.Config(4, channels_out)
+    config.norm1 = GroupNorm2d.Config(num_groups=2, elementwise_affine=True)
+    config.norm2 = GroupNorm2d.Config(num_groups=2, elementwise_affine=True)
+    return config.make()
+
+
+@pytest.mark.parametrize("channels_out", [4, 6])
+def test_pre_act_block_adds_two_normalized_convolutions_to_its_input(
+    channels_out: int,
+) -> None:
+    block = _pre_act_block(channels_out)
+    x = weyl_randn(2, 4, 5, 7)
+    hidden = block.conv1(silu(block.norm1(x)))
+    hidden = block.conv2(silu(block.norm2(hidden)))
+    if channels_out == 4:
+        assert block.projection is None
+        shortcut = x
+    else:
+        assert block.projection is not None
+        shortcut = block.projection(x)
+    assert torch.equal(block(x), shortcut + hidden)
+    assert hidden.shape == (2, channels_out, 5, 7)
+
+
+def test_pre_act_block_infers_either_width_and_resets_every_layer() -> None:
+    assert PreActResNetBlock.Config(16).finalized().channels_out == 16
+    assert PreActResNetBlock.Config(channels_out=16).finalized().channels_in == 16
+    block = _pre_act_block(6)
+    with torch.no_grad():
+        for parameter in block.parameters():
+            parameter.fill_(7)
+    block.reset_parameters()
+    assert not any((parameter == 7).any() for parameter in block.parameters())
 
 
 if __name__ == "__main__":

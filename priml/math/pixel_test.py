@@ -232,6 +232,9 @@ def test_rgb2float_accepts_anything_convert_to_tensor_does():
     assert torch.equal(float2rgb(rgb2float(levels, float_dtype=torch.float16)), levels)
 
     # A bare list carries no dtype, so the hint resolves it.
+    listed = rgb2float([0, 255])
+    assert listed.dtype == torch.float16
+    assert listed.tolist() == [-1.0, 1.0]
     assert rgb2float([0.0, 127.5, 255.0]).tolist() == [-1.0, 0.0, 1.0]
     assert rgb2float(np.array([0.0, 255.0], dtype=np.float32)).tolist() == [-1.0, 1.0]
 
@@ -243,9 +246,11 @@ def test_rgb2float_accepts_anything_convert_to_tensor_does():
     _ = rgb2float(array)
     assert np.array_equal(array, before), "the caller's array was scaled"
 
-    donated = torch.tensor([0.0, 255.0], dtype=torch.float32)
-    pointer = donated.data_ptr()
-    assert rgb2float(donated, inplace=True).data_ptr() == pointer
+    for unit_interval, low in ((False, -1.0), (True, 0.0)):
+        donated = torch.tensor([0.0, 255.0], dtype=torch.float32)
+        scaled = rgb2float(donated, inplace=True, unit_interval=unit_interval)
+        assert scaled.data_ptr() == donated.data_ptr()
+        assert donated.tolist() == [low, 1.0]
 
 
 @pytest.mark.parametrize(
@@ -1483,6 +1488,8 @@ def test_compute_video_shapes_default_and_unit_strides() -> None:
 def test_interpolate_argument_processing_pins_modes_and_options() -> None:
     """Mode aliases, inferred dimensions, and flags retain exact semantics."""
     assert _process_interpolate_args("cubic") == (2, "bicubic", None, None, False, 2)
+    trilinear = _process_interpolate_args("trilinear")
+    assert trilinear == (3, "trilinear", None, None, False, 3)
     assert _process_interpolate_args("linear", rank=2) == (
         2,
         "bilinear",

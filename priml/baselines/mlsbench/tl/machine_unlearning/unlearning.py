@@ -75,10 +75,11 @@ class MachineUnlearning:
         """Resource root the dataset's ``working_dir`` is resolved beneath."""
 
         seed: int = 42
-        """Seeds Python, NumPy and torch directly, as the reference's ``--seed``."""
+        """Seeds torch directly, unsalted, as the reference's ``--seed``."""
 
         device: torch.device | str | None = None
-        """Where the network runs; ``None`` is the best accelerator, else the CPU."""
+        """Where the job runs unless ``pretrain.parallelism`` names a device; ``None``
+        is the best accelerator, else the CPU."""
 
         dataset: UnlearningData.Config = field(default_factory=UnlearningData.Config)
         """The prepared splits, their pipelines, and the class to forget."""
@@ -114,6 +115,14 @@ class MachineUnlearning:
         self.device = (
             best_device() if config.device is None else torch.device(config.device)
         )
+        """The job's own device, which the network's overrides."""
+
+    @property
+    def network_device(self) -> torch.device:
+        """Where every stage runs: the network's own device, else the job's."""
+        parallelism = self.config.pretrain.parallelism
+        own = parallelism.device if isinstance(parallelism, NoParallel.Config) else None
+        return torch.device(own or self.device)
 
     def run(self, *args: str) -> None:
         """Run the pipeline and log the reference's metrics line.
@@ -143,12 +152,12 @@ class MachineUnlearning:
         """Build and initialize the network and its pretraining optimizer.
 
         Returns:
-          step: The pretraining step, on :attr:`device`.
+          step: The pretraining step, on :attr:`network_device`.
 
         """
         config = self.config.pretrain.copy_tree()
         if isinstance(config.parallelism, NoParallel.Config):
-            config.parallelism.device = config.parallelism.device or self.device
+            config.parallelism.device = self.network_device
         step = config.make()
         assert isinstance(step, VisionTrainStep)
         return step
@@ -165,13 +174,11 @@ class MachineUnlearning:
           loader: Re-iterable training batches; every image of every class.
 
         """
+        device = self.network_device
         for epoch in range(int(step.config.train_budget_epochs)):
             step.timer_epoch.global_count = epoch
             for media, label in loader:
-                step.train_step(
-                    media=media.to(self.device),
-                    label=label.to(self.device),
-                )
+                step.train_step(media=media.to(device), label=label.to(device))
             logger.info("pretrain epoch %d done", epoch + 1)
 
     def forget(
@@ -189,6 +196,7 @@ class MachineUnlearning:
           method: The built ``method`` slot, fresh for this run.
 
         """
+        device = self.network_device
         optimizer = self.config.unlearn_optimizer.make()(model.parameters())
         retain_loader, forget_loader = data.retain_loader(), data.forget_loader()
         retain, forget = cycle(retain_loader), cycle(forget_loader)
@@ -201,8 +209,8 @@ class MachineUnlearning:
                 forget_x, forget_y = next(forget)
                 loss = method.unlearn_step(
                     model,
-                    (retain_x.to(self.device), retain_y.to(self.device)),
-                    (forget_x.to(self.device), forget_y.to(self.device)),
+                    (retain_x.to(device), retain_y.to(device)),
+                    (forget_x.to(device), forget_y.to(device)),
                     optimizer,
                     step=index,
                     epoch=epoch,
@@ -224,17 +232,17 @@ class MachineUnlearning:
         retain_acc, _ = evaluate_accuracy(
             model,
             data.retain_test_loader(),
-            device=self.device,
+            device=self.network_device,
         )
         forget_acc, forget_test = evaluate_accuracy(
             model,
             data.forget_test_loader(),
-            device=self.device,
+            device=self.network_device,
         )
         _, forget_train = evaluate_accuracy(
             model,
             data.forget_train_eval_loader(),
-            device=self.device,
+            device=self.network_device,
         )
         return Report(
             retain_acc=retain_acc,

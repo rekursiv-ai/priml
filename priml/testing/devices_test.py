@@ -6,6 +6,7 @@ from pathlib import Path
 from types import FunctionType
 from typing import Final, Self, cast, override
 
+import pickle
 import warnings
 
 from configgle import Fig
@@ -738,6 +739,13 @@ def test_saved_locations_names_each_storages_device_on_any_host(tmp_path: Path) 
         torch.load(GPU_SAVED, map_location="cpu", weights_only=True),
     )
     assert torch.equal(stored["weight"], torch.arange(6.0).view(2, 3))
+
+
+def test_saved_locations_runs_no_code_from_the_checkpoint(tmp_path: Path) -> None:
+    path = tmp_path / "pickled.pt"
+    torch.save({"config": _Offset.Config()}, path)
+    with pytest.raises(pickle.UnpicklingError):
+        saved_locations(path)
 
 
 if __name__ == "__main__":

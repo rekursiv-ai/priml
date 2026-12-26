@@ -205,6 +205,11 @@ def test_two_updates_with_each_block_match_the_script_at_each_setting(
     assert len(states) == vision_reference.STEPS
 
 
+def test_a_lockstep_is_keyed_under_its_setting_when_it_has_one() -> None:
+    assert reference.lockstep_key("basic") == "lockstep/basic"
+    assert reference.lockstep_key("basic", setting="s") == "settings/s/lockstep/basic"
+
+
 def test_the_resnet20_cifar10_loader_matches_the_script(tmp_path: Path) -> None:
     assert_exact(
         stored_settings("settings/resnet20-cifar10/loader/"),

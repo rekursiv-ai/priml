@@ -108,6 +108,16 @@ def _blend_of_family_rows(*, geographic: bool) -> NDArray[np.float32]:
     )
 
 
+def test_a_single_member_blend_returns_that_family() -> None:
+    config = WellBlend.Config(fallback=[("a", 0.3)])
+    values = np.asarray([1.5, -2.25], dtype=np.float32)
+    np.testing.assert_allclose(
+        config.make()({"a": values}, geographic=False),
+        values,
+        rtol=1e-6,
+    )
+
+
 def test_blend_rejects_misaligned_predictions() -> None:
     cfg = WellBlend.Config()
     cfg.fallback = [("a", 1.0), ("b", 1.0)]
@@ -337,6 +347,38 @@ def test_repeats_average_each_row_keep_the_first_sidecars_and_look_up_again() ->
     assert averaged.column_order == tables[0].column_order
 
 
+@pytest.mark.parametrize(
+    ("name", "repeated"),
+    [
+        ("target_pred", 3),
+        ("TVT_pred_raw", 3),
+        ("TVT_sg_surface", 3),
+        ("pred_sg_smooth", 3),
+        ("PF_TVT", 3),
+        ("geo_nbr_distance", 3),
+        ("b", 1),
+    ],
+)
+def test_repeats_average_predicted_depths_and_keep_the_first_normalizer(
+    name: str,
+    repeated: float,
+) -> None:
+    tables = [
+        replace(
+            _well_rows(np.zeros(1, dtype=np.float32), height=np.zeros(1)),
+            diagnostics={
+                "pred_lookup_GR": np.zeros(1, dtype=np.float32),
+                name: np.full(1, shift, dtype=np.float32),
+            },
+        )
+        for shift in (1, 5)
+    ]
+    curves = {"well": _curves()["bravo"]}
+    result = _small_builder().make().average_repeats(tables, curves=curves, repeats=2)
+    assert result.diagnostics[name].tolist() == [repeated]
+    assert result.rows.target is None
+
+
 def test_distance_summary_repeats_each_wells_tenth_percentile() -> None:
     nan = np.nan
     table = PredictionTable(
@@ -462,18 +504,29 @@ def test_complete_metadata_is_coerced_at_the_original_precision_boundary() -> No
     }
 
 
-@pytest.mark.parametrize("field", ["submit_indices", "suffix_z", "geo_prior_TVT"])
-def test_incomplete_original_metadata_is_rejected(field: str) -> None:
+@pytest.mark.parametrize(
+    ("field", "include_target"),
+    [
+        ("submit_indices", False),
+        ("suffix_z", False),
+        ("geo_prior_TVT", False),
+        ("submit_indices", True),
+        ("suffix_z", True),
+        ("geo_prior_TVT", True),
+        ("TVT", True),
+    ],
+)
+def test_incomplete_original_metadata_is_rejected(
+    field: str,
+    include_target: bool,
+) -> None:
     metadata, _ = _observations(repeat=0, particle=False, names=())
     metadata[0][field] = np.zeros(3, dtype=np.float32)
-    with pytest.raises(
-        ValueError,
-        match=r"^Original prediction (metadata|sidecar) lengths differ\.$",
-    ):
+    with pytest.raises(ValueError, match="lengths differ"):
         _small_builder().make()(
             np.zeros((2, 6), dtype=np.float32),
             metadata=metadata,
-            include_target=False,
+            include_target=include_target,
         )
 
 
@@ -500,11 +553,9 @@ def test_repeat_aggregation_requires_the_declared_complete_row_multiplicity() ->
         metadata=metadata,
         include_target=True,
     )
-    with pytest.raises(
-        ValueError,
-        match=r"^Every OOF row must have the configured repeat count\.$",
-    ):
-        builder.average_repeats([table, table], curves={}, repeats=3)
+    for repeats in (1, 3):
+        with pytest.raises(ValueError, match="repeat count"):
+            builder.average_repeats([table, table], curves={}, repeats=repeats)
     with pytest.raises(
         ValueError,
         match=r"^At least one complete prediction table is required\.$",
@@ -659,6 +710,14 @@ def test_surface_smoothing_keeps_short_wells_and_fits_each_well_separately() -> 
         np.asarray([0, 5, 1], dtype=np.float32),
         strict=True,
     )
+
+
+def test_three_rows_are_the_shortest_well_a_line_is_fitted_to() -> None:
+    raw = np.asarray([1, 4, 1], dtype=np.float32)
+    frame = SurfaceSmoothing.Config(window=3).make()(
+        _well_rows(raw, height=np.zeros(3)),
+    )
+    np.testing.assert_allclose(frame.diagnostics["TVT_sg_surface"], [2] * 3, rtol=1e-6)
 
 
 def _well_rows(
@@ -984,10 +1043,13 @@ def test_complete_arrow_round_trip_preserves_all_column_bits(
     if complete:
         assert restored.column_order == table.column_order
         order = np.lexsort((table.rows.submit_indices, np.asarray(table.rows.well_ids)))
-        assert ordered_table(table).strings == {
+        assert table.final is not None
+        ordered = ordered_table(table)
+        assert ordered.strings == {
             name: tuple(values[int(index)] for index in order.flat)
             for name, values in table.strings.items()
         }
+        np.testing.assert_array_equal(ordered.final, table.final[order], strict=True)
     for actual, expected in zip(
         (
             restored.rows.submit_indices,
@@ -1075,8 +1137,13 @@ def test_official_identifiers_require_exact_set_and_keep_sample_order() -> None:
         actual,
         table.final[::-1] if table.final is not None else None,
     )
-    with pytest.raises(ValueError, match="Submission identifiers differ"):
-        submission_rows(table, identifiers=identifiers[:-1])
+    for wrong in (
+        identifiers[:-1],
+        [*identifiers[:-1], "unknown_0"],
+        [*identifiers, identifiers[0]],
+    ):
+        with pytest.raises(ValueError, match="Submission identifiers differ"):
+            submission_rows(table, identifiers=wrong)
     duplicate = replace(
         table,
         rows=replace(

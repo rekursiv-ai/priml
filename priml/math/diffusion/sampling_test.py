@@ -144,6 +144,11 @@ def test_ddpm_ddim_defaults_to_the_ddpm_posterior() -> None:
     posterior = ddpm_ddim(model, x1, log_snr_curr, log_snr_next, eta=1)
     for got, want in zip(default, posterior, strict=True):
         assert torch.equal(got, want)
+    step = (model, x1, log_snr_curr, log_snr_next, -log_snr_next)
+    mean, log_std = ddpm_ddim_step(*step)
+    posterior_mean, posterior_log_std = ddpm_ddim_step(*step, eta=1)
+    assert torch.equal(mean, posterior_mean)
+    assert torch.equal(log_std, posterior_log_std)
 
 
 def test_ddim_is_deterministic() -> None:

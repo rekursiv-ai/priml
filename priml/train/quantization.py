@@ -140,10 +140,12 @@ class Float8ModelQuantization:
     def _default_module_filter(self, mod: nn.Module, fqn: str) -> bool:
         """Default filter: all nn.Linear with shapes divisible by 16."""
         del fqn
-        if not isinstance(mod, nn.Linear):
-            return False
         # Float8 matmul requires dimensions divisible by 16 (hardware constraint).
-        return mod.weight.shape[0] % 16 == 0 and mod.weight.shape[1] % 16 == 0
+        return (
+            isinstance(mod, nn.Linear)
+            and mod.weight.shape[0] % 16 == 0
+            and mod.weight.shape[1] % 16 == 0
+        )
 
     def __call__(self, model: nn.Module) -> nn.Module:
         """Apply to the input."""
@@ -153,8 +155,11 @@ class Float8ModelQuantization:
         filter_fn = self.module_filter or self._default_module_filter
         # Count conversions by applying the (pure) filter ourselves, so the
         # tally is correct regardless of how many times torchao invokes it.
+        # It converts only an ``nn.Linear``, whatever else a filter accepts.
         self.converted_count = sum(
-            1 for name, mod in model.named_modules() if filter_fn(mod, name)
+            1
+            for name, mod in model.named_modules()
+            if isinstance(mod, nn.Linear) and filter_fn(mod, name)
         )
 
         # No autocast wrapping: torchao's ``Float8Linear.forward`` REQUIRES the

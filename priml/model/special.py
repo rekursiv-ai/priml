@@ -1,8 +1,8 @@
-"""Utility modules: Dropout, Dropout2d, Activation, Identity, Skip, TiedLinear."""
+"""Utility modules: Dropout, Activation, Identity, Skip, LayerScale, TiedLinear."""
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY
+from dataclasses import KW_ONLY, field
 from operator import attrgetter
 from typing import Self, override
 
@@ -10,21 +10,29 @@ from configgle import Fig, LateBound, Makeable, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 
+import torch
+
 from priml.math.custom_types import TensorFn
 from priml.model.custom_types import (
+    ChannelsIn,
+    ChannelsOut,
+    DepthIndex,
+    HasDepthIndex,
     PreservesGrid,
     TensorModule,
     WeightedTensorModule,
     has_weight,
     infer_same_width,
+    propagate_attr,
     validate_same_width,
 )
+from priml.model.init import InitFn, call_init
 from priml.model.passthrough import (
     PassthroughAttribute,
     ReadPassthroughMixin,
     ReadWritePassthroughMixin,
 )
-from priml.model.swiglu import silu
+from priml.model.swiglu import SwiGLU, silu
 
 
 class Dropout(nn.Dropout):
@@ -167,6 +175,61 @@ class Skip(ReadPassthroughMixin, nn.Module, passthrough="inner"):
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
         return x + self.inner(x, **kwargs)
+
+
+class LayerScale(nn.Module):
+    """A sublayer whose output each channel scales by a learned factor.
+
+    References:
+      https://arxiv.org/abs/2103.17239
+        Touvron et al. 2021, "Going Deeper with Image Transformers."
+
+    """
+
+    class Config(Fig["LayerScale"], kw_only=False):
+        channels_in: int = -1
+        """Residual width."""
+
+        channels_out: int = -1
+        """Output width; equals ``channels_in``."""
+
+        _: KW_ONLY
+
+        module: Makeable[TensorModule] = field(default_factory=SwiGLU.Config)
+        """The sublayer."""
+
+        init_scale: InitFn = nn.init.zeros_
+        """Initializer of the factors; zero silences a fresh sublayer."""
+
+        depth_index: DepthIndex = ()
+        """Position in the stack, handed to the sublayer."""
+
+        @override
+        def finalize(self) -> Self:
+            infer_same_width(self)
+            for name, value, protocol in (
+                ("channels_in", self.channels_in, ChannelsIn),
+                ("channels_out", self.channels_in, ChannelsOut),
+                ("depth_index", self.depth_index, HasDepthIndex),
+            ):
+                propagate_attr(self.module, name, value, protocol=protocol)
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.module = config.module.make()
+        self.scale = nn.Parameter(torch.empty(config.channels_in))
+        self.init_scale = config.init_scale
+        call_init(self.init_scale, self.scale)
+
+    def reset_parameters(self) -> None:
+        """Initialize every parameter in place."""
+        self.module.reset_parameters()
+        call_init(self.init_scale, self.scale)
+
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        return self.module(x, **kwargs) * self.scale
 
 
 class TiedLinear(nn.Module, LateBound):

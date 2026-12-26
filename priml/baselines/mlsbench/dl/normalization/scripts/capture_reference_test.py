@@ -7,7 +7,10 @@ the port: the schedule, the optimizer and the reported accuracy.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
+
+from torch import Tensor
 
 import torch
 
@@ -20,6 +23,21 @@ from priml.baselines.mlsbench.dl.vision import (
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
+from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
+    after_writing,
+    captured_clone,
+    edited_scripts,
+    network_differs,
+    port_losses,
+    port_record,
+    port_updates,
+    reference_passes,
+    script_record,
+    script_updates,
+    task_settings,
+    traced,
+    write_script,
+)
 from priml.baselines.mlsbench.dl.vision.testing import (
     Returning,
     ScriptedSides,
@@ -29,9 +47,10 @@ from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
-    from torch import Tensor
+    from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
 
 
 def stand_in_lockstep(
@@ -44,17 +63,18 @@ def stand_in_lockstep(
     return {f"{name}/loss": torch.ones(2)}
 
 
-def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
-    """Every run is a stand-in; the runs themselves are tested elsewhere."""
+def scripted_sides() -> ScriptedSides:
+    """Return sides whose every run is a stand-in, each script named by its norm."""
     zero = {"w": torch.zeros(2)}
-    lockstep = ({"lockstep/x/loss": torch.zeros(2)}, [zero] * vision_reference.STEPS)
     batch = {"media": torch.zeros(2), "label": torch.arange(2)}
     moved = {"media": torch.ones(2), "label": torch.arange(2)}
-    sides = ScriptedSides(
+    return ScriptedSides(
         {
-            upstream.variants: Returning({name: object() for name in reference.NORMS}),
-            vision_upstream.trace_main: Returning(vision_upstream.MainTrace()),
-            upstream.upstream_lockstep: Returning(lockstep),
+            upstream.variants: Returning({name: name for name in reference.NORMS}),
+            vision_upstream.trace_main: "trace of {}".format,
+            upstream.upstream_lockstep: Returning(
+                (dict[str, Tensor](), [zero] * vision_reference.STEPS),
+            ),
             upstream.upstream_record: Returning({"norm/x": torch.zeros(2)}),
             vision_upstream.upstream_batches: Returning(([[batch]], [[batch]])),
             vision_capture_reference.compare_full_size: Returning(
@@ -78,11 +98,64 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
             reference.setting_lockstep_record: stand_in_lockstep,
         },
     )
-    captured = capture_reference.capture(
-        tmp_path / "root",
-        tmp_path / "scratch",
-        sides=sides,
+
+
+def norm_differs(
+    script: object,
+    trace: vision_upstream.MainTrace,
+    factory: Callable[[], VisionTrainLoop],
+) -> list[str]:
+    """Stand in for the full-size comparison with the norm ``factory`` builds."""
+    [port] = [name for name, norm in reference.NORMS.items() if norm is factory]
+    return network_differs(script, trace, port=port)
+
+
+def setting_updates(
+    lockstep: Callable[..., object],
+    scripts: dict[str, vision_upstream.Upstream],
+    settings: Iterable[str],
+    trace: vision_upstream.MainTrace,
+) -> dict[str, vision_upstream.Lockstep]:
+    """Run every setting's lockstep with the stand-in for the task's own."""
+    stand_ins: dict[Callable[..., object], vision_upstream.TaskLockstep] = {
+        upstream.upstream_lockstep: script_updates,
+    }
+    run = stand_ins[lockstep]
+    return vision_upstream.setting_lockstep(run, scripts, settings, trace)
+
+
+def test_a_capture_of_scripts_equal_to_the_port_reports_nothing(tmp_path: Path) -> None:
+    setting_names = [
+        f"{s}/{n}" for s, names in reference.SETTING_NORMS.items() for n in names
+    ]
+    sides = ScriptedSides(
+        {
+            upstream.variants: partial(edited_scripts, names=reference.NORMS),
+            vision_upstream.trace_main: traced,
+            upstream.upstream_lockstep: script_updates,
+            upstream.upstream_record: script_record,
+            vision_upstream.upstream_batches: reference_passes,
+            vision_capture_reference.compare_full_size: norm_differs,
+            reference.port_record: Returning(port_record(reference.NORMS)),
+            reference.lockstep_record: port_updates,
+            vision_reference.loader_batches: partial(
+                after_writing,
+                value=reference_passes("batch_norm"),
+            ),
+            vision_capture_reference.compare_task_settings: task_settings,
+            vision_upstream.setting_lockstep: setting_updates,
+            reference.settings_record: Returning(port_losses(setting_names)),
+            reference.setting_lockstep_record: port_updates,
+        },
     )
+    captured = capture_reference.capture(write_script(tmp_path), tmp_path, sides=sides)
+    assert captured.report == []
+    loader = reference_passes("batch_norm")[0][0][0]["label"]
+    assert torch.equal(captured.record["settings/loader"], loader)
+
+
+def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
+    captured = capture_reference.capture(tmp_path, tmp_path, sides=scripted_sides())
     assert captured.sites == {}
     assert set(captured.record) == {
         "norm/x",
@@ -107,17 +180,12 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
-    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
-    sides = ScriptedSides({capture_reference.capture: stand_in})
-    root, out = tmp_path / "root", tmp_path / "out"
-    argv = ["--root", str(root), "--out", str(out)]
+    sides = ScriptedSides({capture_reference.capture: captured_clone})
+    out = tmp_path / "out"
+    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
     assert capture_reference.main(argv, sides=sides) == 0
-    [((given, scratch), keywords)] = stand_in.calls
-    assert "capture-reference-" in str(scratch)
-    assert (given, keywords) == (root, {"sides": sides})
-    assert read_tensors(out / "reference.pt").keys() == {"x"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+    assert read_tensors(out / "reference.pt").keys() == {"clone"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
 
 
 def test_help_describes_this_capture() -> None:

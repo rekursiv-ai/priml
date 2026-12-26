@@ -11,6 +11,7 @@ import pytest
 
 from priml.baselines.long_range_arena import generator
 from priml.baselines.long_range_arena.scripts import prepare_data
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 _SMALL: Final = {
@@ -86,6 +87,10 @@ def test_help_shows_the_docstring_past_its_shell_lines(
     assert "Generate ListOps' three files for the long_range_arena baseline." in out
     assert "Examples:\n  prepare_data.py\n" in out
     assert "exec uv" not in out
+
+
+def test_help_works_without_a_module_docstring(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert_help_without_docstring(monkeypatch, prepare_data, prepare_data.main)
 
 
 def test_the_recipe_is_their_default_flags() -> None:

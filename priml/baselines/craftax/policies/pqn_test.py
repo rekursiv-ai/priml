@@ -52,6 +52,27 @@ def test_it_values_every_action_then_their_maximum() -> None:
     assert torch.equal(decoded[:, -1], decoded[:, :-1].amax(dim=-1))
 
 
+def test_the_projections_bias_and_the_encoders_norm_are_learned() -> None:
+    """The reference's layers: each projection's bias is a fan-in draw, not zeros."""
+    model = _tiny().make()
+    shapes = {
+        name: tuple(p.shape)
+        for name, p in model.named_parameters()
+        if not name.startswith(("cell.", "normalize."))
+    }
+    assert shapes == {
+        "encoder.weight": (WIDTH, OBSERVATION),
+        "encoder.bias": (WIDTH,),
+        "encoder_norm.weight": (WIDTH,),
+        "encoder_norm.bias": (WIDTH,),
+        "head.weight": (ACTIONS, WIDTH),
+        "head.bias": (ACTIONS,),
+    }
+    for projection in (model.encoder, model.head):
+        assert projection.bias is not None
+        assert bool((projection.bias != 0).all())
+
+
 def test_a_step_carries_both_recurrent_tensors() -> None:
     # An LSTM carries two, unlike the GRUs elsewhere; a carry that kept one
     # would resume with half a memory.

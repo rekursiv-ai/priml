@@ -351,7 +351,7 @@ class _ScriptedKillpg:
 
 
 def _no_sleep(seconds: float) -> None:
-    del seconds
+    assert seconds > 0
 
 
 class _ScriptedWaitpid:
@@ -799,9 +799,52 @@ def test_measure_reports_a_pass_with_fewer_batches(
 ) -> None:
     cfg = _inline(monkeypatch, _InlineContext())
     cfg.pipeline = _batches(1)
-    cfg.num_repeats = 1
 
-    assert cfg.make().measure().mismatches == ["pass 0: 1 batches vs 2"]
+    assert cfg.make().measure().mismatches == [
+        "pass 0: 1 batches vs 2",
+        "pass 1: 1 batches vs 2",
+    ]
+
+
+def test_measure_reports_every_field_that_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _result({(0, "image"): "another shape", (0, "label"): _image_drift(1)})
+    cfg = _inline(monkeypatch, _InlineContext(sends=sent))
+    cfg.num_repeats = 1
+    used = iter([0, 1, 2, 3])
+    monkeypatch.setattr(resource, "getrusage", partial(_children_used, used))
+
+    assert len(cfg.make().measure().mismatches) == len(sent.diffs)
+
+
+def test_measure_rates_divide_the_images_by_their_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = timed_pass.PassResult(
+        diffs={},
+        num_batches=1,
+        num_reference_batches=1,
+        num_images=8,
+        elapsed_sec=4.0,
+        first_batch_sec=1.5,
+        cpu_outside_sec=0.5,
+    )
+    cfg = _inline(monkeypatch, _InlineContext(sends=sent))
+    cfg.num_repeats = 1
+    used = iter([0, 1, 10, 15.5])
+    monkeypatch.setattr(resource, "getrusage", partial(_children_used, used))
+
+    report = cfg.make().measure()
+
+    assert report.images_per_sec == [8 / 4]
+    assert report.images_per_cpu_sec == [8 / (15.5 - 10 - 0.5)]
+    assert report.first_batch_sec == [1.5]
+
+
+def _children_used(cpu_sec: Iterator[float], who: int) -> _Usage:
+    assert who == resource.RUSAGE_CHILDREN
+    return _Usage(ru_utime=next(cpu_sec), ru_stime=0)
 
 
 def test_measure_stops_at_the_first_pass_that_yielded_no_batch(

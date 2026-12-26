@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import combinations
 from pathlib import Path
+from statistics import pstdev
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import hashlib
@@ -62,6 +64,7 @@ from priml.baselines.casmi2026.main_engine import (
     DerivationLog,
     DerivationPriors,
     DerivationTable,
+    FragmentChannels,
     GeneratedCandidate,
     GenerationResult,
     MainBase,
@@ -76,6 +79,8 @@ from priml.baselines.casmi2026.main_engine import (
     PriorFeatures,
     PriorTables,
     ReactionScreen,
+    SubformulaChannels,
+    Support,
     TreeBank,
     _main_analog_features,
     _main_library,
@@ -85,6 +90,7 @@ from priml.baselines.casmi2026.main_engine import (
     analog_structure_features,
     candidates,
     combo_mass,
+    contains,
     delta_codes,
     derivation_features,
     diagnostic_losses,
@@ -102,13 +108,14 @@ from priml.baselines.casmi2026.main_engine import (
     training_smiles,
     view_features,
 )
+from priml.baselines.casmi2026.scripts.intrinsic import capability_rules
 from priml.baselines.casmi2026.scripts.main_fragments import fragment_masses
 from priml.baselines.casmi2026.testing import retrieval_inputs
 from priml.math import stats
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from priml.baselines.casmi2026.custom_types import (
         EngineResult,
@@ -286,6 +293,169 @@ def test_structures_without_candidates_or_analogs_keep_sentinels(
     for name, array in values.items():
         sentinel = -1.0 if name.startswith("fd_") else 0.5 if name == "st_rank" else 0
         assert array.tolist() == [sentinel] * size, name
+
+
+def test_only_the_fifteen_nearest_analogs_are_related() -> None:
+    values = related([ethanol()], analogs=[propanol()] * 15 + [ethanol()])
+    assert values["sc_el_max"].tolist() == [0.0]
+    assert values["fd_min"].tolist() == [3.0]
+
+
+def related(
+    structures: Sequence[AnalogRecord],
+    *,
+    analogs: Sequence[AnalogRecord],
+    parents: Sequence[int] = (),
+) -> dict[str, NDArray[np.float32]]:
+    """Relate structures to equally similar analogs of training SIDs 0, 1, ..."""
+    count, width = len(structures), len(analogs)
+    return analog_structure_features(
+        structures,
+        analogs=analogs,
+        similarities=np.ones(width),
+        analog_sid=np.arange(width, dtype=np.int64),
+        parent_sid=np.array(parents or [-1] * count, np.int64),
+        fingerprints=np.ones((count, 6), np.float32),
+        analog_fingerprints=np.ones((width, 6), np.float32),
+        bits=STRUCTURE_BITS,
+    )
+
+
+def test_a_candidate_whose_only_analog_is_its_donor_keeps_the_sentinels() -> None:
+    values = related([ethanol(), ethanol()], analogs=[ethanol()], parents=[0, -1])
+    expected = {
+        "sc_el_max": [0.0, 1.0],
+        "sc_el_wsum": [0.0, 1.0],
+        "sc_el_top": [0.0, 1.0],
+        "rs_jac_wmean": [0.0, 1.0],
+        "fd_wmean": [-1.0, 0.0],
+        "fd_top": [-1.0, 0.0],
+        "fd_min": [-1.0, 0.0],
+        "fx_top": [0.0, 1.0],
+    }
+    for name, wanted in expected.items():
+        assert values[name].tolist() == wanted, name
+
+
+def test_counts_are_compared_to_the_nearest_analog_column_by_column() -> None:
+    candidate = replace(ethanol(), numbers=np.array([9, 4, 1, 1, 2, 4, 0, 3], np.int16))
+    nearest = replace(ethanol(), numbers=np.array([1, 2, 5, 2, 5, 9, 0, 3], np.int16))
+    farther = replace(ethanol(), numbers=np.array([4, 0, 0, 0, 0, 0, 0, 3], np.int16))
+    values = related([candidate], analogs=[nearest, farther])
+    differences = {"ring": 9 - 1, "rs": 4 - 2, "core": 1 - 5, "rhet": 7 - 16}
+    for name, difference in differences.items():
+        assert values[f"dr_{name}_top"].tolist() == [difference], name
+        assert values[f"da_{name}_top"].tolist() == [abs(difference)], name
+    assert values["dr_ring_wabs"].tolist() == [((9 - 1) + (9 - 4)) / 2]
+
+
+def test_a_candidate_contains_the_core_of_a_larger_analog() -> None:
+    values = related([ethanol()], analogs=[propanol()])
+    assert values["sub_ca_max"].tolist() == [1.0]
+    assert values["subf_ca_max"].tolist() == [0.0]
+
+
+def test_only_the_five_nearest_analogs_are_searched_for_substructures() -> None:
+    ammonia = replace(ethanol(), graph=element_graph((7,), ()))
+    values = related([ethanol()], analogs=[ammonia] * 5 + [ethanol()])
+    assert values["subf_ca_max"].tolist() == values["subf_ac_max"].tolist() == [0.0]
+
+
+def test_the_formula_gap_compares_only_candidates_of_one_formula() -> None:
+    values = related([ethanol(), propanol()], analogs=[ethanol()])
+    assert values["st_gap"].item(1) < 0.0
+    assert values["st_fgap"].tolist() == [0.0, 0.0]
+
+
+def test_block_similarity_starts_at_the_first_bit_of_its_block() -> None:
+    first_fcfp4_bit = 4096 + 4096
+    values = analog_structure_features(
+        [ethanol()],
+        analogs=[ethanol()],
+        similarities=np.ones(1),
+        analog_sid=np.zeros(1, np.int64),
+        parent_sid=np.full(1, -1),
+        fingerprints=np.array([[1, 1, 1]], np.float32),
+        analog_fingerprints=np.array([[0, 1, 0]], np.float32),
+        bits=np.array([first_fcfp4_bit - 1, first_fcfp4_bit, first_fcfp4_bit + 1]),
+    )
+    assert values["bt_fcfp4"].tolist() == [1 / 2]
+
+
+@pytest.mark.parametrize(
+    ("scaffold", "generic", "ring", "expected"),
+    [
+        pytest.param(1, 1, 1, [1.0, 1.0, 1.0], id="all-shared"),
+        pytest.param(3, 1, 5, [0.0, 1.0, 0.0], id="only-the-generic-scaffold"),
+    ],
+)
+def test_scaffolds_and_rings_match_by_their_own_hashes(
+    scaffold: int,
+    generic: int,
+    ring: int,
+    expected: list[float],
+) -> None:
+    values = related([hashed(1, 1, 1)], analogs=[hashed(scaffold, generic, ring)])
+    assert [values[name].item() for name in ("sc_el_max", "sc_gen_max")] == expected[:2]
+    for name in ("rs_jac_max", "rs_cov_max", "rs_big_max"):
+        assert values[name].tolist() == expected[2:], name
+
+
+def test_missing_scaffold_and_ring_hashes_match_nothing() -> None:
+    values = related([hashed(0, 0, 0)], analogs=[hashed(0, 0, 0)])
+    for name in ("sc_el_max", "sc_gen_max", "rs_jac_max", "rs_cov_max", "rs_big_max"):
+        assert values[name].tolist() == [0.0], name
+
+
+def hashed(*hashes: int) -> AnalogRecord:
+    """Return ethanol under a scaffold, a generic scaffold and one ring hash."""
+    return replace(ethanol(), hashes=np.array([*hashes, *[0] * 5], np.int64))
+
+
+def test_formulas_at_most_two_reactions_apart_are_reachable() -> None:
+    parent, acetylated_glycoside, methylidyne_added = (
+        replace(ethanol(), formula=np.array([*counts, *[0] * 6], np.int16))
+        for counts in ((10, 20, 0, 5), (18, 32, 0, 11), (11, 21, 0, 5))
+    )
+    values = related([acetylated_glycoside, methylidyne_added], analogs=[parent])
+    assert values["fx_max"].tolist() == [1.0, 0.0]
+
+
+@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize(
+    ("small", "small_bonds", "matched"),
+    [
+        pytest.param((6,), (), True, id="C"),
+        pytest.param((), (), False, id="nothing"),
+        pytest.param((16,), (), False, id="S"),
+        pytest.param((6, 7), ((0, 1),), True, id="C-N"),
+        pytest.param((6, 7, 8), ((0, 1), (1, 2)), True, id="C-N-O"),
+        pytest.param((6, 8), ((0, 1),), False, id="C-O"),
+        pytest.param((6, 6), ((0, 1),), False, id="C-C"),
+        pytest.param((8, 7, 8), ((0, 1), (1, 2)), False, id="O-N-O"),
+        pytest.param((6, 7, 8, 6), ((0, 1), (1, 2), (2, 3)), False, id="C-N-O-C"),
+    ],
+)
+def test_a_carbon_nitrogen_oxygen_chain_contains_only_its_own_subchains(
+    small: tuple[int, ...],
+    small_bonds: tuple[tuple[int, int], ...],
+    *,
+    matched: bool,
+    flipped: bool,
+) -> None:
+    direction = -1 if flipped else 1
+    big = element_graph((6, 7, 8), ((0, 1), (1, 2)))
+    query = element_graph(small, small_bonds)
+    big, query = (
+        replace(graph, bonds=graph.bonds[:, ::direction]) for graph in (big, query)
+    )
+    assert contains(big, small=query) is matched
+
+
+def test_an_absent_graph_neither_contains_nor_is_contained() -> None:
+    graph = element_graph((6, 7), ((0, 1),))
+    assert contains(None, small=graph) is False
+    assert contains(graph, small=None) is False
 
 
 def test_signed_codes_keep_vector_axes_and_exact_sentinel_boundaries() -> None:
@@ -470,6 +640,357 @@ def test_frag2_caps_candidates_with_ties_and_skips_empty_inputs() -> None:
     )
 
 
+def test_frag2_accepts_two_hydrogen_shifts_but_calls_only_one_strict() -> None:
+    shifted_once, shifted_twice = 50.0 - HYDROGEN_MASS, 50.0 - 2 * HYDROGEN_MASS
+    values = frag2(
+        [observed([50.0, 80.0], intensity=[1.0, 0.25])],
+        depth1=[[shifted_twice], []],
+        depth2=[[shifted_twice], [shifted_once]],
+    )
+    assert values["top5_expl"].tolist() == [0.5, 0.5]
+    assert values["d1_int"].tolist() == pytest.approx([1 / 1.5, 0.0])
+    assert values["disc1_mean"].tolist() == pytest.approx([0.0, 0.5 / 1.5])
+
+
+def frag2(
+    spectra: Sequence[SpectrumRequest],
+    *,
+    depth1: Sequence[Sequence[float]],
+    depth2: Sequence[Sequence[float]],
+    scores: Sequence[float] = (),
+    capabilities: NDArray[np.uint8] | None = None,
+    limit: int = 600,
+) -> dict[str, NDArray[np.float32]]:
+    """Explain spectra by the given neutral fragments of one-formula candidates."""
+    count = len(depth2)
+    return frag2_features(
+        spectra,
+        search=MainEngine.Config().fragment_search.make(),
+        formulas=("C3H8O",) * count,
+        model_score=np.array(scores or np.arange(count), np.float32),
+        depth1=[np.array(row, np.float64) for row in depth1],
+        depth2=[np.array(row, np.float64) for row in depth2],
+        capabilities=(
+            np.zeros((count, 22), np.uint8) if capabilities is None else capabilities
+        ),
+        max_candidates=limit,
+    )
+
+
+def observed(
+    masses: Sequence[float],
+    *,
+    intensity: Sequence[float],
+    prec: float = 200.0,
+) -> SpectrumRequest:
+    """Observe neutral masses as protonated peaks."""
+    proton = main_ion_deltas("[M+H]+")[0]
+    return {
+        "mz": [mass + proton for mass in masses],
+        "it": list(intensity),
+        "prec": prec,
+        "adduct": "[M+H]+",
+        "mode": 1,
+    }
+
+
+def test_frag2_calls_a_peak_unique_when_a_tenth_of_the_pool_explains_it() -> None:
+    explained = frag2(
+        [observed([50.0, 80.0], intensity=[1.0, 0.25])],
+        depth1=[list[float]()] * 20,
+        depth2=[[50.0]] * 2 + [[]] * 18,
+    )
+    assert explained["uniq_int"].tolist() == pytest.approx([1 / 1.5] * 2 + [0.0] * 18)
+
+
+def test_frag2_top_channels_read_the_first_five_of_the_strongest_peaks() -> None:
+    masses = [50.0 + 3 * index for index in range(20)]
+    strongest = masses[1::2]
+    values = frag2(
+        [observed(masses, intensity=[0.25, 1.0] * 10)],
+        depth1=[[], []],
+        depth2=[strongest[:5], [strongest[5]]],
+    )
+    assert values["top5_expl"].tolist() == [1.0, 0.0]
+    total_weight = 10 * 0.5 + 10 * 1.0
+    assert values["top5_unexpl"].tolist() == pytest.approx([0.0, 5 / total_weight])
+
+
+def test_frag2_matches_heavy_peaks_within_fifteen_ppm() -> None:
+    near, far = 2000.0 * (1 + 14e-6), 2100.0 * (1 + 16e-6)
+    values = frag2(
+        [observed([near, far], intensity=[1.0, 1.0], prec=3000.0)],
+        depth1=[[]],
+        depth2=[[2000.0, 2100.0]],
+    )
+    assert values["top5_expl"].tolist() == [0.5]
+
+
+@pytest.mark.parametrize(
+    ("peak", "fragments"),
+    [
+        (100.0 + HYDROGEN_MASS, [100.0, 100.0115, 100.013]),
+        (100.0 - HYDROGEN_MASS, [99.987, 99.9885, 100.0]),
+    ],
+)
+def test_frag2_finds_a_shifted_fragment_among_crowded_neighbours(
+    peak: float,
+    fragments: list[float],
+) -> None:
+    values = frag2([observed([peak], intensity=[1.0])], depth1=[[]], depth2=[fragments])
+    assert values["top5_expl"].tolist() == [1.0]
+
+
+def test_frag2_means_weigh_every_spectrum_equally() -> None:
+    explained = observed([50.0], intensity=[1.0])
+    unexplained = observed([80.0], intensity=[1.0])
+    values = frag2(
+        [unexplained, explained, unexplained],
+        depth1=[[50.0]],
+        depth2=[[50.0]],
+    )
+    assert values["top5_expl"].tolist() == pytest.approx([1 / 3])
+    assert values["d1_int"].tolist() == pytest.approx([1 / 3])
+
+
+def test_frag2_gives_no_rarity_to_peaks_that_every_candidate_explains() -> None:
+    values = frag2([frag2_spectrum()], depth1=[[50.0]], depth2=[[50.0, 80.0]])
+    assert values["top5_expl"].tolist() == [1.0]
+    assert values["idf_frac"].tolist() == [0.0]
+
+
+def test_frag2_ranks_rarity_and_coverage_apart() -> None:
+    values = frag2(
+        [frag2_spectrum()],
+        depth1=[[50.0, 130.0], []],
+        depth2=[[], [50.0, 80.0]],
+    )
+    assert values["idf_rank"].tolist() == values["grp_rank"].tolist() == [1.0, 0.0]
+    assert values["cov_rank"].tolist() == [0.0, 1.0]
+
+
+def test_frag2_measures_exclusive_evidence_against_the_mean_of_tied_leaders() -> None:
+    values = _frag2([frag2_spectrum()], scores=(0.5, 0.5))
+    lead = (1.0 * (1.0 - 0.5) / 2 + 0.5 * (0.5 - 0.0) / 2) / 1.5
+    assert values["excl_gain"].tolist() == pytest.approx([lead, 0.0])
+    assert values["excl_loss"].tolist() == pytest.approx([0.0, lead])
+
+
+def test_frag2_candidates_beyond_the_cap_explain_nothing() -> None:
+    values = frag2(
+        [frag2_spectrum()],
+        depth1=[[50.0, 130.0]] * 4,
+        depth2=[[50.0, 80.0]] * 4,
+        scores=(0.4, 0.1, 0.3, 0.2),
+        limit=2,
+    )
+    assert values["top5_expl"].tolist() == [1.0, 0.0, 1.0, 0.0]
+    assert values["top5_unexpl"].tolist() == [0.0, 1.0, 0.0, 1.0]
+    explained_rate, unexplained_rate = (2 + 0.5) / 3, 0.5 / 3
+    background = math.log(0.1 / unexplained_rate) + 0.5 * math.log(0.1 / explained_rate)
+    assert values["llr1"][[1, 3]].tolist() == pytest.approx([background / 1.5] * 2)
+
+
+@pytest.mark.parametrize(
+    ("error", "explained"),
+    [(0.0, True), (0.0145, True), (0.0155, False)],
+)
+def test_frag2_sums_each_diagnostic_loss_within_ten_ppm(
+    error: float,
+    explained: bool,
+) -> None:
+    prec, proton = 1500.0, main_ion_deltas("[M+H]+")[0]
+    acetic_acid, ketene, water = 60.021129, 42.010565, 18.010565
+    peaks = [prec - proton - loss - error for loss in (acetic_acid, ketene, water)]
+    values = frag2(
+        [observed(peaks, intensity=[0.25, 1.0, 0.25], prec=prec)],
+        depth1=[[], []],
+        depth2=[[], []],
+        capabilities=np.stack([capability_counts("acetyl"), capability_counts()]),
+    )
+    specific, generic = (1.5 / 2, 0.5 / 2) if explained else (0.0, 0.0)
+    assert values["dl_sup_spec"].tolist() == pytest.approx([specific, 0.0])
+    assert values["dl_unsup_spec"].tolist() == pytest.approx([0.0, specific])
+    assert values["dl_sup_gen"].tolist() == [0.0, 0.0]
+    assert values["dl_unsup_gen"].tolist() == pytest.approx([generic] * 2)
+    assert values["dl_sup_gap"].tolist() == pytest.approx([0.0, -specific])
+
+
+def capability_counts(*groups: str) -> NDArray[np.uint8]:
+    """Count the named diagnostic groups of one molecule in vocabulary order."""
+    return np.array([groups.count(name) for name, _ in capability_rules()], np.uint8)
+
+
+@pytest.mark.parametrize("shift", [-HYDROGEN_MASS, HYDROGEN_MASS])
+def test_coverage_averages_the_best_side_of_every_observable_cleavage(
+    shift: float,
+) -> None:
+    uncleaved, cleaved = [200.0], [60.0, 65.0, 70.0, 130.0, 135.0, 140.0, 200.0]
+    values = frag2(
+        [observed([130.0 + shift, 60.0], intensity=[1.0, 0.25], prec=250.0)],
+        depth1=[uncleaved, cleaved],
+        depth2=[[], []],
+    )
+    assert values["cov1"].tolist() == pytest.approx([0.0, 2 / 3])
+    assert values["covw1"].tolist() == pytest.approx([0.0, (0.5 + 1.0) / 3])
+
+
+@pytest.mark.parametrize(
+    ("lighter", "lightest_peak", "prec", "expected"),
+    [
+        pytest.param(49.0, 49.4, 150.0, 0.5, id="ion-above-50"),
+        pytest.param(48.9, 49.4, 150.0, 1.0, id="ion-below-50"),
+        pytest.param(89.6, 90.0, 102.0, 0.5, id="near-the-lightest-peak"),
+        pytest.param(88.7, 90.0, 102.0, 1.0, id="under-the-lightest-peak"),
+        pytest.param(40.0, 90.0, 163.1, 0.5, id="complement-under-the-precursor"),
+        pytest.param(40.0, 90.0, 162.9, 1.0, id="complement-near-the-precursor"),
+    ],
+)
+def test_coverage_expects_only_cleavages_inside_the_observable_window(
+    lighter: float,
+    lightest_peak: float,
+    prec: float,
+    expected: float,
+) -> None:
+    values = frag2(
+        [observed([lightest_peak, 90.0], intensity=[1.0, 1.0], prec=prec)],
+        depth1=[[lighter, 90.0, 200.0]],
+        depth2=[[]],
+    )
+    assert values["cov1"].tolist() == [expected]
+
+
+@pytest.mark.parametrize(
+    ("fragments", "peaks", "expected"),
+    [
+        pytest.param([100.0, 200.0], [100.0], 1.0, id="equal-halves"),
+        pytest.param(
+            [60.0, 99.75, 100.25, 140.0, 200.0],
+            [50.0, 99.75],
+            0.5,
+            id="unequal-halves",
+        ),
+    ],
+)
+def test_coverage_counts_a_complementary_pair_once(
+    fragments: list[float],
+    peaks: list[float],
+    expected: float,
+) -> None:
+    spectrum = observed(peaks, intensity=[1.0] * len(peaks), prec=250.0)
+    values = frag2([spectrum], depth1=[fragments], depth2=[[]])
+    assert values["cov1"].tolist() == [expected]
+
+
+@pytest.mark.parametrize(
+    ("mass", "error", "expected"),
+    [
+        (100.0, 0.009, 1.0),
+        (100.0, 0.02, 0.0),
+        (2000.0, 0.029, 1.0),
+        (2000.0, 0.031, 0.0),
+    ],
+)
+def test_coverage_matches_within_the_larger_of_a_centidalton_and_fifteen_ppm(
+    mass: float,
+    error: float,
+    expected: float,
+) -> None:
+    peaks = observed([mass - 0.4, mass + error], intensity=[1.0, 1.0], prec=5000.0)
+    values = frag2([peaks], depth1=[[mass, 2 * mass]], depth2=[[]])
+    assert values["cov1"].tolist() == [expected]
+
+
+@pytest.mark.parametrize(
+    ("column", "formula", "groups"),
+    [
+        (0, "H2O", {"oh_aliph", "cooh"}),
+        (1, "CO", {"carbonyl", "phenol"}),
+        (2, "CO2", {"cooh", "ester"}),
+        (3, "CH2O2", {"cooh"}),
+        (4, "CH3", {"ome_ar", "nme"}),  # spellchecker:disable-line
+        (5, "CH4O", {"ome"}),  # spellchecker:disable-line
+        (6, "H3N", {"nh2"}),
+        (7, "CH5N", {"nme", "nh2"}),
+        (8, "C2H7N", {"nme"}),
+        (9, "C3H9N", {"nme"}),
+        (10, "C2H2O", {"acetyl"}),
+        (11, "C2H4O2", {"acetyl", "cglyc", "hex", "pent"}),
+        (12, "C3H6O3", {"cglyc"}),
+        (13, "C4H8O4", {"cglyc"}),
+        (14, "C6H10O5", {"hex"}),
+        (15, "C6H10O4", {"dhex"}),
+        (16, "C5H8O4", {"pent"}),
+        (17, "C6H8O6", {"glca"}),
+        (18, "C3H2O3", {"malonyl"}),
+        (19, "C9H6O2", {"coum"}),
+        (20, "C9H6O3", {"caff"}),
+        (21, "C10H8O3", {"ferul"}),
+        (22, "C7H4O4", {"galloyl"}),
+        (23, "O3S", {"sulf"}),
+        (24, "H2O4S", {"sulf"}),
+        (25, "HO3P", {"phos"}),
+        (26, "H3O4P", {"phos"}),
+    ],
+)
+def test_a_single_loss_weighs_its_formula_and_needs_a_group_that_can_leave_it(
+    column: int,
+    formula: str,
+    groups: set[str],
+) -> None:
+    names = [name for name, _ in capability_rules()]
+    masses, _, support = diagnostic_losses(np.eye(len(names), dtype=np.uint8))
+    assert masses.item(column) == pytest.approx(formula_mass(formula), abs=2e-6)
+    supporting = {
+        names[row] for row in range(len(names)) if support.item((row, column))
+    }
+    assert supporting == groups
+
+
+@pytest.mark.parametrize(
+    ("column", "formula", "first", "second"),
+    [
+        (27, "C12H20O10", "hex", "hex"),
+        (28, "C12H20O9", "hex", "dhex"),
+        (29, "C11H18O9", "hex", "pent"),
+        (30, "C12H18O11", "hex", "glca"),
+        (31, "C12H20O8", "dhex", "dhex"),
+        (32, "C11H18O8", "dhex", "pent"),
+        (33, "C10H16O8", "pent", "pent"),
+        (34, "C12H16O12", "glca", "glca"),
+        (35, "C9H12O8", "hex", "malonyl"),
+        (36, "C15H16O7", "hex", "coum"),
+        (37, "C15H16O8", "hex", "caff"),
+        (38, "C16H18O8", "hex", "ferul"),
+        (39, "C13H14O9", "hex", "galloyl"),
+        (40, "C8H12O6", "hex", "acetyl"),
+    ],
+)
+def test_a_paired_loss_weighs_both_halves_and_needs_a_group_for_each(
+    column: int,
+    formula: str,
+    first: str,
+    second: str,
+) -> None:
+    held = ((first,), (second,), (first, second))
+    masses, _, support = diagnostic_losses(
+        np.stack([capability_counts(*groups) for groups in held]),
+    )
+    assert masses.item(column) == pytest.approx(formula_mass(formula), abs=4e-6)
+    assert support[:, column].tolist() == [False, False, True]
+
+
+def formula_mass(formula: str) -> float:
+    """Weigh a formula of the six organic elements."""
+    counts = engine_formula_vector(formula)
+    assert counts is not None
+    elements = ("C", "H", "N", "O", "P", "S")
+    return sum(
+        counts.item(index) * ELEMENT_MASSES[element]
+        for index, element in enumerate(elements)
+    )
+
+
 def test_diagnostic_losses_bind_singles_and_pairs_to_capabilities() -> None:
     capabilities = np.zeros((3, 22), np.uint8)
     capabilities[0, 0] = 1
@@ -558,6 +1079,74 @@ def test_model_views_without_spectra_or_spread_fall_back_to_zero() -> None:
     constant = _views([[1, 0]] * 3)
     assert constant["fzA_z"].tolist() == [0.0] * 3
     assert constant["fzA_rank"].tolist() == [0.5] * 3
+    for values in (silent, constant):
+        assert all(array.dtype == np.float32 for array in values.values())
+
+
+def test_single_spectra_keep_their_half_weight_without_merged_ones() -> None:
+    fingerprints = [[1, 0], [0, 1], [1, 0]]
+    complete, unmerged = _views(fingerprints), _views(fingerprints, modes=())
+    for name in ("fzA_gap", "blk_fcfp4_gap"):
+        halved = [value / 2 for value in cast(list[float], complete[name].tolist())]
+        assert unmerged[name].tolist() == pytest.approx(halved), name
+
+
+def test_block_views_split_the_fingerprint_exactly_at_its_block_edges() -> None:
+    logits = np.tile(np.array([1.0, 3.0], np.float32), (3, 1, 1))
+    last_ecfp4_bit = 4095
+    values = view_features(
+        np.array([[1, 0], [0, 1], [0, 0]], np.float32),
+        logits,
+        logits,
+        np.array([1], np.int64),
+        np.array([last_ecfp4_bit, last_ecfp4_bit + 1], np.int64),
+        pairwise_rank_limit=7,
+    )
+    assert values["blk_ecfp4_gap"].tolist() == pytest.approx([0.0, -0.01, -0.01])
+    assert values["blk_ecfp6_gap"].tolist() == pytest.approx([-0.03, 0.0, -0.03])
+
+
+@pytest.mark.parametrize(
+    ("limit", "top_three"),
+    [(5, [0.5, 0.5, 1.0, 0.5, 0.5]), (4, [0.0] * 5)],
+)
+def test_spectra_gap_and_up_to_the_candidate_limit_rank_on_their_own(
+    limit: int,
+    top_three: list[float],
+) -> None:
+    falling, weakly_rising = np.arange(5, 0, -1), np.arange(1, 6) / 10
+    logits = np.tile(np.stack([falling, weakly_rising]), (3, 1, 1)).astype(np.float32)
+    values = view_features(
+        np.eye(5, dtype=np.float32),
+        logits,
+        logits[:, :1],
+        np.array([1], np.int64),
+        np.arange(5, dtype=np.int64),
+        pairwise_rank_limit=limit,
+    )
+    assert values["sp_top3_frac"].tolist() == top_three
+    assert values["sp_gap_mean"].tolist() == pytest.approx(
+        [-(step + (4 - step) / 10) / 2 / 100 for step in range(5)],
+    )
+
+
+def test_a_fourth_model_does_not_enter_the_three_model_views() -> None:
+    fingerprints = np.array([[1, 0], [0, 1], [1, 0]], np.float32)
+    logits = np.tile(np.array([1.0, 3.0], np.float32), (4, 1, 1))
+    logits[3] = [90.0, -90.0]
+    expected, actual = (
+        view_features(
+            fingerprints,
+            logits[:models],
+            logits[:models],
+            np.array([1], np.int64),
+            np.array([10, 8200], np.int64),
+            pairwise_rank_limit=7,
+        )
+        for models in (3, 4)
+    )
+    for name, wanted in expected.items():
+        assert actual[name].tolist() == wanted.tolist(), name
 
 
 def test_spectrum_and_block_views_average_only_the_first_two_models() -> None:
@@ -581,6 +1170,8 @@ def test_spectrum_and_block_views_average_only_the_first_two_models() -> None:
         "fzABD_rank": reversed_ranks,
         "sp_rank_mean": ranks,
         "sp_gap_mean": gaps,
+        "pol_pos_rank": ranks,
+        "pol_pos_gap": gaps,
         "blk_ecfp4_gap": [0.0, -0.01, 0.0],
         "blk_fcfp4_gap": [-0.03, 0.0, -0.03],
         "blk_fcfp4_rank": ranks,
@@ -879,6 +1470,42 @@ def test_prior_groups_keep_each_products_best_site_and_sibling_rank() -> None:
     assert combo_mass(("dehexose2",)) < 0
 
 
+def test_site_priors_back_off_through_all_three_radii_and_sum_over_steps() -> None:
+    best_site, worse_site = (1, 2, 3), (1, 9, 9)
+    proposals = PreparedPaths(
+        {
+            ("CCO", ("a", "b")): (
+                path("x", "X", best_site, (9, 9, 9)),
+                path("x", "X", worse_site, (9, 9, 9)),
+            ),
+        },
+    )
+    priors = DerivationPriors(
+        {
+            "glob": 0.2,
+            "tf": {"a": (0.0, 20.0), "b": (10.0, 20.0)},
+            "env": {
+                1: {("a", 1): (10.0, 20.0)},
+                2: {("a", 2): (15.0, 20.0)},
+                3: {("a", 3): (20.0, 20.0)},
+            },
+        },
+        proposals=proposals,
+    )
+    transform = {"a": 0.4 / 22.0, "b": 10.4 / 22.0}
+    first = (10.0 + 2 * transform["a"]) / 22.0
+    second = (15.0 + 2 * first) / 22.0
+    third = (20.0 + 2 * second) / 22.0
+    assert priors.p_site("a", (1, 9, 9)) == pytest.approx(first)
+    assert priors.p_site("a", (1, 2, 9)) == pytest.approx(second)
+    assert priors.p_site("a", (1, 2, 3)) == pytest.approx(third)
+    row = priors.group("CCO", ("a", "b"))["X"]
+    assert row.site_logfr == pytest.approx(math.log(third) + math.log(transform["b"]))
+    assert row.tf_logfr == pytest.approx(
+        math.log(transform["a"]) + math.log(transform["b"]),
+    )
+
+
 def derivation_context() -> DerivationContext:
     """Bind a supported pool alcohol, two generated ethers and an unsupported row."""
     return DerivationContext(
@@ -948,6 +1575,10 @@ def test_aggregates_take_each_supports_parent_combo_and_best_prior() -> None:
         "dp_q_n_hit": [math.log(2)] * 4,
         "dg_n_par": [0, 1, 1, 0],
         "dg_sib_rank": [0, 1, 2, 0],
+        "dp_rank_fz_hit": [0, -1, -1, -1],
+        "dg_rank_sup": [-1, 0, 1, -1],
+        "dj_rank_site_der": [0.5, 0, 1, -1],
+        "dj_rank_fz_der": [1, 0, 0.5, -1],
         "dg_rank_site": [-1, 0, 1, -1],
         "dj_rank_sim": [1 / 3, 0, 2 / 3, 1],
         "ds_n": [math.log(2), math.log(3), math.log(3), 0],
@@ -958,6 +1589,150 @@ def test_aggregates_take_each_supports_parent_combo_and_best_prior() -> None:
     }
     for name, wanted in rows.items():
         assert features[name].tolist() == pytest.approx(wanted, abs=1e-6), name
+
+
+def test_pool_isomers_gap_their_support_and_far_siblings_are_clipped() -> None:
+    context = replace(
+        derivation_context(),
+        formulas=("C3H8O",) * 4,
+        model_score=np.array([0.0, 5000.0, 0.0, 0.0], np.float32),
+    )
+    features = derivation_features(context, priors=derivation_priors())
+    for name in ("dp_iso_sim_gap", "dp_iso_nz_gap"):
+        assert features[name].tolist() == pytest.approx([0.0, 0.0, 0.0, -0.6])
+    assert features["ds_fz_gap"].tolist() == [0.0, 0.0, -10.0, -10.0]
+
+
+def test_nonfinite_derivation_evidence_is_published_as_zero() -> None:
+    context = derivation_context()
+    (log,) = context.logs
+    with np.errstate(invalid="ignore"):
+        features = derivation_features(
+            replace(
+                context,
+                formulas=("C3H8O",) * 4,
+                logs=(replace(log, similarity=math.inf),),
+            ),
+            priors=derivation_priors(),
+        )
+    assert features["dp_best_sim"].tolist() == [0.0] * 4
+    assert features["dp_iso_sim_gap"].tolist() == [0.0] * 4
+
+
+def test_aggregates_keep_the_best_support_of_each_parent() -> None:
+    single, double = ("methyl_O",), ("methyl_O", "demethyl_O")
+    values = aggregated(
+        [(0, 0.9, single), (0, 0.4, single), (0, 0.7, double)],
+        priors=unproposed_priors(double),
+    )
+    assert (values["n_par"], values["best_sim"], values["n_combo"]) == (1, 0.9, 2)
+    assert (values["best_sim_nz"], values["best_sim_zd"]) == (0.9, 0.7)
+    assert (values["zd_only"], values["par_rank"]) == (0, 1)
+
+
+def test_only_transforms_that_move_no_mass_count_as_neutral() -> None:
+    returned, oxygen_for_methylene = ("methyl_O", "demethyl_O"), ("deketo", "methyl_c")
+    names = ("best_sim_nz", "best_sim_zd", "zd_only")
+    for combo, expected in (
+        (returned, [0, 0.7, 1]),
+        (oxygen_for_methylene, [0.7, 0, 0]),
+    ):
+        values = aggregated([(0, 0.7, combo)], priors=unproposed_priors(combo))
+        assert [values[name] for name in names] == expected, combo
+
+
+def unproposed_priors(combo: Combo) -> DerivationPriors:
+    """Return the priors with a staged transform that yields no product."""
+    priors = derivation_priors()
+    assert isinstance(priors.proposals, PreparedPaths)
+    priors.proposals.rows["CCO", combo] = ()
+    return priors
+
+
+def aggregated(
+    items: list[Support],
+    *,
+    priors: DerivationPriors,
+    key: str | None = "K2",
+) -> dict[str, float]:
+    """Aggregate one candidate's supports, listed after an unsupported candidate."""
+    context = replace(
+        derivation_context(),
+        smiles=("OCC", "CCOC"),
+        keys=(None, key),
+        analog_sid=np.array([1, 0], np.int64),
+    )
+    values = aggregate(context, priors=priors, evidence=[[], items])
+    return {name: column.item(1) for name, column in values.items()}
+
+
+def test_unranked_parents_and_impossible_transforms_stop_at_their_sentinels() -> None:
+    proposals = PreparedPaths({("CCO", ("methyl_O",)): ()}, {"CCOC": ("K2", "S2")})
+    priors = DerivationPriors(
+        {"glob": 0.2, "tf": {"methyl_O": (0.0, 1e13)}, "env": {1: {}, 2: {}, 3: {}}},
+        proposals=proposals,
+    )
+    context = replace(
+        derivation_context(),
+        smiles=("CCOC", "", "", ""),
+        keys=("K2", None, None, None),
+        parent_smiles=("unranked", "unranked", "CCO"),
+    )
+    values = aggregate(
+        context,
+        priors=priors,
+        evidence=[[(2, 0.5, ("methyl_O",))], [], [], []],
+    )
+    assert values["par_rank"].tolist() == [10.0] * 4
+    assert values["tf_logfr"].item(0) == values["site_logfr"].item(0) == -25.0
+    assert values["prior_miss"].item(0) == 1.0
+
+
+@pytest.mark.parametrize("key", ["K2", None])
+def test_a_candidates_own_product_prior_outranks_its_better_aliases(
+    key: str | None,
+) -> None:
+    proposals = PreparedPaths(
+        {
+            ("CCO", ("methyl_O",)): (
+                path("a", "C(C)OC", (11, 0, 0)),
+                path("b", "CCOC", (21, 0, 0)),
+                path("c", "COC", (31, 0, 0)),
+            ),
+        },
+        {"CCOC": ("K2", "S2"), "C(C)OC": ("K2", "S2"), "COC": ("K3", "S3")},
+    )
+    priors = DerivationPriors(
+        {
+            "glob": 0.2,
+            "tf": {"methyl_O": (18.0, 40.0)},
+            "env": {
+                1: {
+                    ("methyl_O", 11): (30.0, 30.0),
+                    ("methyl_O", 21): (15.0, 30.0),
+                    ("methyl_O", 31): (1.0, 30.0),
+                },
+                2: {},
+                3: {},
+            },
+        },
+        proposals=proposals,
+    )
+    rate = (15.0 + 2 * (18.0 + 0.4) / 42.0) / 32.0
+    values = aggregated([(0, 0.9, ("methyl_O",))], key=key, priors=priors)
+    assert values["site_logfr"] == pytest.approx(math.log(rate))
+    assert (values["sib_rank"], values["n_sib"], values["sib_frac"]) == (2, 3, 0.5)
+    assert values["prior_miss"] == 0.0
+
+
+def test_a_generated_log_may_resolve_to_pool_candidates_alone() -> None:
+    proposals = PreparedPaths(identities={"alias": ("K1", "S1")})
+    (log,) = derivation_context().logs
+    context = replace(
+        derivation_context(),
+        logs=(replace(log, kind="gen", identity="alias"),),
+    )
+    assert supports(context, proposals=proposals)[0] == [(1, 0.6, ("demethyl_O",))]
 
 
 def test_support_identity_routes_keep_generated_duplicates_and_known_invalid_keys() -> (
@@ -1362,6 +2137,143 @@ def test_analogs_keep_the_first_equal_row_and_replace_on_a_better_one() -> None:
     assert [analog.shift for analog in analogs] == [0.0, 0.0]
 
 
+def test_analogs_are_natural_products_by_their_source_library() -> None:
+    codes = range(12)
+    analogs = (
+        MainRetrieval.Config()
+        .make()
+        .analogs(
+            [retrieval_query([20.0, 30.0])],
+            library=uniform_library(sids=codes, sources=codes),
+            target=100.0,
+        )
+    )
+    natural = {analog.sid for analog in analogs if analog.natural_product}
+    assert len(analogs) == len(codes)
+    assert natural == {2, 3, 4, 5, 6, 7, 10}
+
+
+def test_a_withheld_structure_and_flagged_spectra_are_both_excluded() -> None:
+    library = uniform_library(sids=(0, 1, 2), sources=(0, 0, 1))
+    search = MainRetrieval.Config().make()
+    query = [retrieval_query([20.0, 30.0])]
+    for source, flagged, expected in (
+        (0, False, {1, 2}),
+        (1, False, {0, 1, 2}),
+        (0, True, {2}),
+    ):
+        analogs = search.analogs(
+            query,
+            library=library,
+            target=100.0,
+            excluded=np.array([False, flagged, False]),
+            excluded_sid=0,
+            excluded_library=source,
+        )
+        assert {analog.sid for analog in analogs} == expected
+
+
+def test_the_analog_window_includes_its_upper_mass() -> None:
+    library = uniform_library(sids=(0, 1, 2), masses=(100.0, 300.0, 300.5))
+    analogs = (
+        MainRetrieval.Config()
+        .make()
+        .analogs([retrieval_query([20.0, 30.0])], library=library, target=100.0)
+    )
+    assert {analog.sid for analog in analogs} == {0, 1}
+
+
+@pytest.mark.parametrize("positive_peaks", [[], [20.0, 30.0]])
+def test_a_polarity_without_peaks_or_library_spectra_does_not_stop_the_next(
+    positive_peaks: list[float],
+) -> None:
+    library = uniform_library(sids=(0,), mode=-1)
+    negative: SpectrumRequest = {**retrieval_query([20.0, 30.0]), "mode": -1}
+    analogs = (
+        MainRetrieval.Config()
+        .make()
+        .analogs(
+            [retrieval_query(positive_peaks), negative],
+            library=library,
+            target=100.0,
+        )
+    )
+    assert [analog.sid for analog in analogs] == [0]
+
+
+def test_analogs_match_peaks_shifted_by_the_mass_difference() -> None:
+    library = uniform_library(sids=(0,), masses=(85.0,))
+    analogs = (
+        MainRetrieval.Config()
+        .make()
+        .analogs([retrieval_query([35.0, 45.0])], library=library, target=100.0)
+    )
+    assert [analog.shift for analog in analogs] == [15.0]
+    assert analogs[0].similarity == pytest.approx(1.0)
+
+
+def test_spectra_of_one_polarity_search_as_one_merged_query() -> None:
+    library = uniform_library(sids=(0,))
+    halves = [retrieval_query([20.0]), retrieval_query([30.0])]
+    config = MainRetrieval.Config()
+    merged = config.make().analogs(halves, library=library, target=100.0)
+    config.merge = None
+    separate = config.make().analogs(halves, library=library, target=100.0)
+    assert merged[0].similarity == pytest.approx(1.0)
+    assert separate[0].similarity < 0.9
+
+
+def test_the_best_scored_library_rows_survive_the_analog_cap() -> None:
+    library = uniform_library(sids=range(6))
+    library.mz[:-2] = 500.0 + np.arange(10)
+    config = MainRetrieval.Config()
+    config.n_analog = 1
+    query = [retrieval_query([20.0, 30.0])]
+    analogs = config.make().analogs(query, library=library, target=100.0)
+    assert [analog.sid for analog in analogs] == [5]
+
+
+def uniform_library(
+    *,
+    sids: Sequence[int],
+    sources: Sequence[int] = (),
+    masses: Sequence[float] = (),
+    mode: int = 1,
+) -> SpectralLibrary:
+    """Hold the peaks 20 and 30 Da once per structure, in increasing mass."""
+    count = len(sids)
+    mass = np.array(masses or [100.0] * count)
+    return SpectralLibrary(
+        offsets=2 * np.arange(count + 1, dtype=np.int64),
+        mz=np.array([20, 30] * count, np.float32),
+        intensity=np.ones(2 * count, np.float32),
+        structure_mass=mass,
+        keys=tuple(f"key{sid}" for sid in sids),
+        smiles=tuple("C" * (sid + 1) for sid in sids),
+        sid=np.array(sids, np.int64),
+        library=np.array(sources or [0] * count, np.int8),
+        mode=np.full(count, mode, np.int8),
+        instrument=np.zeros(count, np.int8),
+        adduct=np.zeros(count, np.int16),
+        precursor=mass + 1.0,
+        peak_count=np.full(count, 2, np.int32),
+        mass=mass,
+        order=np.arange(count, dtype=np.int64),
+        mass_sorted=mass,
+    )
+
+
+def retrieval_query(peaks: Sequence[float]) -> SpectrumRequest:
+    """Observe equally strong positive peaks at the given ion masses."""
+    return {
+        "mz": list(peaks),
+        "it": [1.0] * len(peaks),
+        "prec": 101.0,
+        "adduct": "[M+H]+",
+        "mode": 1,
+    }
+
+
 def generated_candidates() -> list[GeneratedCandidate]:
     """Return an alias of pool key a and a new structure, both near 100 Da."""
     return [
@@ -1593,6 +2505,97 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
     empty = _base(spectra, target=900.0, bank=bank)
     assert empty.features.shape == (0, 94)
     assert empty.diagnostics.n_cand == 0
+    assert empty.diagnostics.lib_max == empty.diagnostics.top_sim == 0.0
+    assert empty.diagnostics.fzmax == 0.0
+
+
+def test_a_base_without_candidates_still_reports_its_analogs() -> None:
+    _, _, spectra = retrieval_inputs()
+    base = _base(spectra, target=250.0)
+    assert base.rows.candidates.smiles == ()
+    assert base.analogs
+
+
+def test_a_base_without_spectra_holds_no_evidence() -> None:
+    silent = _base([], fragments=None)
+    assert silent.diagnostics.top_sim == 0.0
+    columns = named_columns(silent)
+    for name in ("n_query", "q_npeaks", "n_analog_hi", "agree_lib", "agree_ap"):
+        assert columns[name] == [0.0] * 3, name
+
+
+def named_columns(base: MainBase) -> dict[str, list[float]]:
+    """Return the base feature columns as lists by name."""
+    return {
+        name: cast(list[float], base.features[:, index].tolist())
+        for index, name in enumerate(main_feature_names())
+    }
+
+
+def test_library_columns_average_each_querys_best_match_per_candidate() -> None:
+    first_library_row: SpectrumRequest = {
+        "mz": [20, 30, 40],
+        "it": [1, 2, 3],
+        "prec": 101.0,
+        "adduct": "[M+H]+",
+        "mode": "positive",
+    }
+    columns = named_columns(_base([first_library_row] * 2, fragments=None))
+    for name in ("lib_max", "lib_mean", "lib_top3"):
+        assert columns[name][0] == pytest.approx(1.0)
+        assert 0.0 < columns[name][1] < 1.0
+        assert columns[name][2] == 0.0
+    assert columns["lib_nspec"] == pytest.approx([math.log1p(2), math.log1p(1), 0.0])
+
+
+def test_library_columns_separate_the_cosine_and_the_matching_adduct() -> None:
+    library, _, _ = retrieval_inputs()
+    second_library_row: SpectrumRequest = {
+        "mz": [20, 30, 40, 50],
+        "it": [1, 2, 3, 1],
+        "prec": 101.0,
+        "adduct": "[M+H]+",
+        "mode": 1,
+    }
+    query = (np.array([20.0, 30.0, 40.0, 50.0]), np.array([1.0, 2.0, 3.0, 1.0]))
+    search = MainEngine.Config().retrieval.make().search
+    store = PeakStore(
+        offsets=library.offsets,
+        mz=library.mz,
+        intensity=library.intensity,
+    )
+    protonated_row, ethane_row = np.array([0]), np.array([3])
+    same_adduct = search.score(query, store=store, candidates=protonated_row)
+    cosine = search.score(query, store=store, candidates=ethane_row, cosine=True)
+    columns = named_columns(_base([second_library_row], fragments=None))
+    assert columns["lib_max"][0] == pytest.approx(1.0)
+    assert columns["lib_same_adduct"][0] == same_adduct.item()
+    assert columns["lib_cos"][1] == cosine.item()
+
+
+def test_a_negative_query_matches_the_negative_library_spectra() -> None:
+    query: SpectrumRequest = {
+        "mz": [20, 30, 40],
+        "it": [1, 2, 3],
+        "prec": 99.0,
+        "adduct": "[M-H]-",
+        "mode": -1,
+    }
+    columns = named_columns(_base([query], fragments=None))
+    assert columns["lib_max"][0] == pytest.approx(1.0)
+    assert columns["lib_nspec"] == pytest.approx([math.log1p(1), math.log1p(1), 0.0])
+
+
+def test_the_base_scores_analogs_fragments_and_subformulas_of_its_queries() -> None:
+    fragment, methane = 10.0, 12.0 + 4 * HYDROGEN_MASS
+    columns = named_columns(
+        _base([observed([fragment, methane, 50.0], intensity=[4.0, 1.0, 0.25])]),
+    )
+    total_weight = 2.0 + 1.0 + 0.5
+    assert columns["fr_int"][0] == pytest.approx(2.0 / total_weight)
+    assert columns["sf_int"][0] == pytest.approx(1.0 / total_weight)
+    _, _, spectra = retrieval_inputs()
+    assert any(named_columns(_base(spectra, fragments=None))["ap"])
 
 
 def test_ion_deltas_follow_the_adduct_polarity_and_named_carriers() -> None:
@@ -1633,6 +2636,116 @@ def test_fragment_channels_count_shifted_and_strict_matches_by_hand() -> None:
         assert empty.tolist() == [0.0] * 5
 
 
+@pytest.mark.parametrize(
+    ("fragment", "offset", "explained"),
+    [
+        (100.0, -2 * HYDROGEN_MASS, 1.0),
+        (100.0, 2 * HYDROGEN_MASS, 1.0),
+        (100.0, 3 * HYDROGEN_MASS, 0.0),
+        (1000.0, 0.0145, 1.0),
+        (1000.0, 0.0155, 0.0),
+    ],
+)
+def test_fragments_match_within_two_hydrogens_and_fifteen_ppm(
+    fragment: float,
+    offset: float,
+    explained: float,
+) -> None:
+    ions = np.array([fragment + offset]) + main_ion_deltas("[M+H]+")[0]
+    features = main_fragment_features(
+        np.array([fragment]),
+        peaks=[(ions, np.ones(1), "[M+H]+")],
+    )
+    assert features.item(0) == explained
+
+
+def test_fragments_match_on_any_carrier_of_the_adduct() -> None:
+    proton, sodium = main_ion_deltas("[M+Na]+")
+    ions = np.array([10.0 + proton, 20.0 + sodium])
+    features = main_fragment_features(
+        np.array([10.0, 20.0]),
+        peaks=[(ions, np.ones(2), "[M+Na]+")],
+    )
+    assert features.tolist() == [1.0] * 5
+
+
+def test_the_top_fraction_reads_the_first_ten_of_the_strongest_peaks() -> None:
+    masses = np.arange(10.0, 210.0, 5.0)
+    first_ten_strong = masses[1:20:2]
+    features = main_fragment_features(
+        first_ten_strong,
+        peaks=[
+            (
+                masses + main_ion_deltas("[M+H]+")[0],
+                np.array([1.0, 2.0] * 20),
+                "[M+H]+",
+            ),
+        ],
+    )
+    assert features.item(2) == 10 / 40
+    assert features.item(3) == 1.0
+
+
+def test_channels_score_each_candidates_own_fragments_and_formula() -> None:
+    _, pool, _ = retrieval_inputs()
+    rows = candidates(
+        pool,
+        target=100.0,
+        ppm=10.0,
+        fallback_ppm=30.0,
+        generated=generated_candidates(),
+    )
+    proton = main_ion_deltas("[M+H]+")[0]
+    masses = [
+        pool.fragments(rows.candidates.pool_rows.item(index)) if own is None else own
+        for index, own in enumerate(rows.fragments)
+    ]
+    observed_masses = np.append(masses[0], 12.0) + proton
+    peaks = [(observed_masses, np.ones(len(observed_masses)), "[M+H]+")]
+    fragment, counts = FragmentChannels.Config().make()(
+        rows,
+        pool=pool,
+        peaks=peaks,
+        model_score=np.zeros(len(masses), np.float32),
+    )
+    assert fragment.dtype == counts.dtype == np.float32
+    assert np.any(fragment[:1])
+    assert counts.tolist() == [len(own) for own in masses]
+    np.testing.assert_array_equal(
+        fragment,
+        np.stack([main_fragment_features(own, peaks=peaks) for own in masses]),
+    )
+    subformulas = SubformulaChannels.Config().make()(rows, peaks=peaks)
+    assert np.any(subformulas)
+    np.testing.assert_array_equal(
+        subformulas,
+        np.stack(
+            [
+                main_subformula_features(formula, peaks=peaks, max_out=2_000_000)
+                for formula in rows.candidates.formulas
+            ],
+        ),
+    )
+
+
+def test_the_fragment_cap_admits_equal_scores_in_candidate_order() -> None:
+    _, pool, _ = retrieval_inputs()
+    rows = replace(
+        candidates(pool, target=100.0, ppm=10.0, fallback_ppm=30.0),
+        mass=np.full(40, 100.0),
+        fragments=(np.array([10.0]),) * 40,
+    )
+    config = FragmentChannels.Config()
+    config.max_candidates = 25
+    _, counts = config.make()(
+        rows,
+        pool=pool,
+        peaks=[(np.array([11.0]), np.ones(1), "[M+H]+")],
+        model_score=np.array([0.0, 1.0] * 20, np.float32),
+    )
+    assert np.flatnonzero(counts).tolist() == sorted([*range(1, 40, 2), 0, 2, 4, 6, 8])
+
+
 def test_subformulas_enumerate_bounded_hydrogens_and_score_their_peaks() -> None:
     hydrogen = 1.00782503207
     counts = engine_formula_vector("CH4")
@@ -1658,6 +2771,74 @@ def test_subformulas_enumerate_bounded_hydrogens_and_score_their_peaks() -> None
             main_subformula_features(formula, peaks=query, max_out=10).tolist()
             == [0.0] * 4
         )
+
+
+@pytest.mark.parametrize(
+    ("formula", "elements"),
+    [("CNOPS", ("C", "N", "O", "P", "S")), ("FClBrI", ("F", "Cl", "Br", "I"))],
+)
+def test_heavy_atoms_enumerate_every_nonempty_subset(
+    formula: str,
+    elements: tuple[str, ...],
+) -> None:
+    counts = engine_formula_vector(formula)
+    assert counts is not None
+    subsets = [
+        sum(ELEMENT_MASSES[element] for element in subset)
+        for size in range(1, len(elements) + 1)
+        for subset in combinations(elements, size)
+    ]
+    masses = main_subformula_masses(counts, max_out=100)
+    assert masses.tolist() == pytest.approx(sorted(subsets), rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("formula", "heaviest"),
+    [
+        ("H9", {"H": 2}),
+        ("H9N", {"N": 1, "H": 3}),
+        ("H9P", {"P": 1, "H": 4}),
+        ("CH9", {"C": 1, "H": 4}),
+        ("Br5", {"Br": 4}),
+        ("NBr6", {"N": 1, "Br": 5}),
+        ("PBr6", {"P": 1, "Br": 5}),
+        ("CBr7", {"C": 1, "Br": 6}),
+    ],
+)
+def test_valence_bounds_the_hydrogens_and_halogens_of_a_subformula(
+    formula: str,
+    heaviest: dict[str, int],
+) -> None:
+    counts = engine_formula_vector(formula)
+    assert counts is not None
+    masses = main_subformula_masses(counts, max_out=100)
+    assert masses.item(-1) == pytest.approx(
+        sum(ELEMENT_MASSES[element] * count for element, count in heaviest.items()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("formula", "mass", "explained"),
+    [
+        ("O", ELEMENT_MASSES["O"] + 0.0045, 1.0),
+        ("O", ELEMENT_MASSES["O"] + 0.0055, 0.0),
+        ("O", ELEMENT_MASSES["O"] + HYDROGEN_MASS, 0.0),
+        ("C90", 90 * 12.0 + 0.0105, 1.0),
+        ("C90", 90 * 12.0 + 0.0113, 0.0),
+    ],
+)
+def test_subformulas_match_unshifted_within_five_millidaltons_or_ten_ppm(
+    formula: str,
+    mass: float,
+    explained: float,
+) -> None:
+    ions = np.array([mass]) + main_ion_deltas("[M+H]+")[0]
+    features = main_subformula_features(
+        formula,
+        peaks=[(ions, np.ones(1), "[M+H]+")],
+        max_out=100,
+    )
+    assert features.item(0) == explained
 
 
 def test_main_engine_empty_candidates_preserve_all94_columns() -> None:
@@ -1932,6 +3113,7 @@ def test_complete_family_positions_keep_pool_duplicates_generated_aliases_and_si
         result.candidate_structures[3].formula,
         family_data_formula_vector("C2H6O"),
     )
+    assert result.candidate_structures[3].formula_input == "C2H6O"
     assert result.fragnet[-1] is None
     assert [row["mass"] for row in result.fragnet[:-1] if row is not None] == [2] * 4
     assert result.priors is data.priors
@@ -2013,18 +3195,21 @@ def test_unstaged_or_misaligned_family_evidence_is_an_error(tmp_path: Path) -> N
         data.select(replace(rows, combos=(*rows.combos[:-1], ("unstaged",))), ())
     with pytest.raises(ValueError, match="candidate positions"):
         data.select(replace(rows, raw=()), ())
-    with pytest.raises(IndexError) as error:
-        data.select(
-            replace(
-                rows,
-                candidates=replace(
-                    rows.candidates,
-                    pool_rows=np.array([9, 1, 2, -1, -1]),
+    for absent_row in (len(data.pool.mass), 9):
+        with pytest.raises(IndexError) as error:
+            data.select(
+                replace(
+                    rows,
+                    candidates=replace(
+                        rows.candidates,
+                        pool_rows=np.array([absent_row, 1, 2, -1, -1]),
+                    ),
                 ),
-            ),
-            (),
-        )
-    assert error.value.args == (9,)
+                (),
+            )
+        assert error.value.args == (absent_row,)
+    with pytest.raises(KeyError, match="step1"):
+        data.select(replace(rows, parent_sid=np.array([-1, -1, -1, 2, 0])), ())
 
 
 def test_training_sid_reader_reorders_rows_and_rejects_gaps_or_duplicates(
@@ -2077,6 +3262,8 @@ def test_provided_pool_family_reader_checks_every_shape_dtype_and_offset(
         ("pool_f1_off.npy", np.array([0, 2, 1, 5], np.int64), ValueError, "pool"),
         ("pool_f1_off.npy", offsets.astype(np.int32), TypeError, "expected int64"),
         ("pool_f1_off.npy", offsets[:-1], ValueError, "pool"),
+        ("pool_f1_off.npy", np.array([0, 2, 5], np.int64), ValueError, "pool"),
+        ("pool_f1_off.npy", np.array([1, 2, 2, 5], np.int64), ValueError, "pool"),
         ("pool_f1_off.npy", offsets + 1, ValueError, "pool"),
         ("pool_f1_mass.npy", mass.astype(np.float64), TypeError, "expected float32"),
         ("pool_f1_mass.npy", mass[None], ValueError, "pool"),
@@ -2399,6 +3586,11 @@ def test_generation_admits_each_key_once_logs_repeats_and_stops_at_the_total() -
     ]
     (candidate,) = result.candidates
     assert (candidate.parent_sid, candidate.parent_similarity) == (1, 0.9)
+    assert (candidate.key, candidate.formula, candidate.mass) == (
+        "key-CCOC",
+        "C3H8O",
+        100.0,
+    )
     assert (candidate.raw, candidate.combo, candidate.heavy_atoms) == (
         "ccoc",
         ("methyl_O",),
@@ -2875,6 +4067,10 @@ def _run(
     target: float | None = None,
     merged_counts: Sequence[int] = (),
     generated: Sequence[GeneratedCandidate] | None = None,
+    excluded: NDArray[np.bool_] | None = None,
+    excluded_sid: int = -1,
+    excluded_library: int = -1,
+    drop_row: int = -1,
 ) -> EngineResult:
     return engine.run(
         inputs.spectra if spectra is None else spectra,
@@ -2891,6 +4087,10 @@ def _run(
         generated=inputs.generated if generated is None else generated,
         logs=inputs.logs,
         merged_counts=merged_counts,
+        excluded=excluded,
+        excluded_sid=excluded_sid,
+        excluded_library=excluded_library,
+        drop_row=drop_row,
     )
 
 
@@ -2963,7 +4163,22 @@ def test_complete_main_public_pipeline_all_families_and_four_rankers(
         names=RANKER_NAMES,
         count=2,
     )
-    ranked = _run(engine, inputs, rankers)
+    # `_run` states every withholding argument; production relies on their defaults.
+    ranked = engine.run(
+        inputs.spectra,
+        target=inputs.target,
+        library=inputs.library,
+        pool=inputs.pool,
+        train_fingerprints=inputs.train_fingerprints,
+        bank=inputs.bank,
+        views_bank=inputs.views_bank,
+        provider=inputs.provider,
+        stage_a=pipeline_stage_a(),
+        stage_b=LightGBMModel.parse(pipeline_stage_b()),
+        rankers=rankers,
+        generated=inputs.generated,
+        logs=inputs.logs,
+    )
     np.testing.assert_array_equal(ranked.features, selected)
     np.testing.assert_array_equal(ranked.scores, rankers.score(selected, RANKER_NAMES))
     assert ranked.feature_names == RANKER_NAMES
@@ -3000,6 +4215,448 @@ def test_complete_main_public_pipeline_all_families_and_four_rankers(
     assert empty.scores.shape == (0,)
     assert empty.scores.dtype == np.float64
     assert empty.feature_names == RANKER_NAMES
+    assert empty.candidates.smiles == ()
+    assert empty.diagnostics.n_cand == 0
+
+
+def test_excluded_library_spectra_leave_no_library_or_analog_evidence(
+    tmp_path: Path,
+) -> None:
+    columns = [RANKER_NAMES.index(name) for name in ("lib_max", "top_sim")]
+    inputs, rankers = pipeline(tmp_path), pipeline_rankers()
+    engine = MainEngine.Config().make()
+    assert np.any(_run(engine, inputs, rankers).features[:, columns])
+    masked = _run(engine, inputs, rankers, excluded=np.ones(4, np.bool_))
+    assert not np.any(masked.features[:, columns])
+
+
+def test_a_training_structure_is_withheld_only_within_the_excluded_library(
+    tmp_path: Path,
+) -> None:
+    inputs, rankers = pipeline(tmp_path), pipeline_rankers()
+    engine = MainEngine.Config().make()
+    complete = _run(engine, inputs, rankers)
+    withheld = _run(engine, inputs, rankers, excluded_sid=0)
+    assert not np.array_equal(withheld.features, complete.features)
+    unused_library = _run(engine, inputs, rankers, excluded_sid=0, excluded_library=9)
+    np.testing.assert_array_equal(unused_library.features, complete.features)
+
+
+def test_a_dropped_pool_row_is_not_ranked(tmp_path: Path) -> None:
+    engine = MainEngine.Config().make()
+    dropped = _run(engine, pipeline(tmp_path), pipeline_rankers(), drop_row=0)
+    assert dropped.candidates.sources == ("generated",)
+    lone_gap = dropped.features[:, RANKER_NAMES.index("fz_grp_gap")]
+    assert lone_gap.tolist() == [0.0]
+
+
+def test_explicit_merge_counts_replace_those_the_spectra_record(tmp_path: Path) -> None:
+    inputs, rankers = pipeline(tmp_path), pipeline_rankers()
+    engine = MainEngine.Config().make()
+    stale = [spectrum.copy() for spectrum in inputs.spectra]
+    for spectrum in stale:
+        spectrum["ce_n"] = 5
+    complete = _run(engine, inputs, rankers).features
+    recorded = [spectrum.get("ce_n", 1) for spectrum in inputs.spectra]
+    replaced = _run(engine, inputs, rankers, spectra=stale, merged_counts=recorded)
+    np.testing.assert_array_equal(replaced.features, complete)
+    kept = _run(engine, inputs, rankers, spectra=stale)
+    assert not np.array_equal(kept.features, complete)
+
+
+def pipeline_rankers() -> TreeBank:
+    """Parse the four rankers over their declared features."""
+    return TreeBank(
+        features=RANKER_NAMES,
+        models=tuple(LightGBMModel.parse(text) for text in ranker_texts()),
+    )
+
+
+def test_products_of_one_parent_compete_as_siblings_on_the_model_score(
+    tmp_path: Path,
+) -> None:
+    inputs = pipeline(tmp_path)
+    base = sibling_base(inputs)
+    values = pipeline_families(base, inputs=inputs, spectra=inputs.spectra)
+    score = base.features[1:, main_feature_names().index("fz")]
+    assert len(np.unique(score)) == 2
+    np.testing.assert_allclose(
+        values["derivation__ds_fz_gap"][1:],
+        score - np.max(score),
+        rtol=1e-5,
+    )
+
+
+def test_families_read_both_polarities_but_no_peak_beyond_the_precursor(
+    tmp_path: Path,
+) -> None:
+    inputs = pipeline(tmp_path)
+    base = sibling_base(inputs)
+    values = pipeline_families(base, inputs=inputs, spectra=inputs.spectra)
+    for name in ("frag2__top5_unexpl", "model_views__pol_pos_gap"):
+        assert np.any(values[name]), name
+    assert np.any(values["model_views__pol_neg_gap"])
+    noisy = [spectrum.copy() for spectrum in inputs.spectra]
+    noisy[0]["mz"] = [*noisy[0]["mz"], noisy[0]["prec"] + 100.0]
+    noisy[0]["it"] = [*noisy[0]["it"], 50.0]
+    cleaned = pipeline_families(base, inputs=inputs, spectra=noisy)
+    for name, column in cleaned.items():
+        np.testing.assert_array_equal(column, values[name], err_msg=name)
+
+
+def sibling_base(inputs: Pipeline) -> MainBase:
+    """Rank the pipeline's ether beside an isomer made by the same transform."""
+    ether = inputs.generated[0]
+    isomer = replace(
+        ether,
+        smiles="CC(C)O",
+        key="KFZMGEQAYNKOFK",
+        fingerprint=np.array([1, 1, 0, 0, 0, 1, 1], np.float32),
+        raw="CC(C)O",
+    )
+    return (
+        MainEngine.Config()
+        .make()
+        .base(
+            inputs.spectra,
+            target=inputs.target,
+            library=inputs.library,
+            pool=inputs.pool,
+            train_fingerprints=inputs.train_fingerprints,
+            bank=inputs.bank,
+            generated=(ether, isomer),
+        )
+    )
+
+
+def pipeline_families(
+    base: MainBase,
+    *,
+    inputs: Pipeline,
+    spectra: Sequence[SpectrumRequest],
+) -> dict[str, NDArray[np.float32]]:
+    """Compute every family of the given base rows at the engine's settings."""
+    engine = MainEngine.Config().make()
+    return family_features(
+        base,
+        spectra,
+        provider=inputs.provider,
+        views_bank=inputs.views_bank,
+        train_fingerprints=inputs.train_fingerprints,
+        bits=inputs.pool.bits,
+        stage_a=pipeline_stage_a(),
+        stage_b=LightGBMModel.parse(pipeline_stage_b()),
+        logs=inputs.logs,
+        search=engine.fragment_search,
+        query_floor=engine.config.query_floor,
+        query_max_peaks=engine.config.query_max_peaks,
+        query_over=engine.config.query_over,
+        max_candidates=engine.config.family_max_candidates,
+        pairwise_rank_limit=engine.config.pairwise_rank_limit,
+    )[0]
+
+
+def test_library_columns_rank_and_gap_the_spectral_matches() -> None:
+    assert_base_columns(
+        {
+            "lib_max": [0.5, 0.0, 0.25, 0.0],
+            "lib_mean": [0.25, 0.0, 0.125, 0.0],
+            "lib_top3": [0.375, 0.0, 0.2, 0.0],
+            "lib_nspec": [math.log(3), 0.0, math.log(2), 0.0],
+            "lib_cos": [0.4, 0.0, 0.3, 0.0],
+            "lib_max_rank": [0.0, 2 / 3, 1 / 3, 1.0],
+            "lib_gap": [0.0, -0.5, -0.25, -0.5],
+            "lib_grp_max": [0.5] * 4,
+            "lib_hit": [1, 0, 1, 0],
+            "lib_same_adduct": [0.45, 0.0, 0.0, 0.0],
+        },
+    )
+
+
+def test_analog_columns_weigh_the_tanimoto_by_the_squared_similarity() -> None:
+    near, half = 0.8**2, 0.5**2
+    total = near + half
+    propagated = [near + half / 4, near / 4 + half]
+    assert_base_columns(
+        {
+            "ap": [near, half, near, 0.0],
+            "a1": [0.8, 0.5, 0.8, 0.0],
+            "best_tan": [1, 1, 1, 0],
+            "top_tan": [1, 0.25, 1, 0],
+            "mean_tan": [
+                propagated[0] / total,
+                propagated[1] / total,
+                propagated[0] / total,
+                0.0,
+            ],
+            "ap_rank": [0.0, 2 / 3, 1 / 3, 1.0],
+            "ap_gap": [0.0, half - near, 0.0, -near],
+            "ap_grp_max": [near] * 4,
+            "top_sim": [0.8] * 4,
+            "ap_np": [half / 4, half, half / 4, 0.0],
+            "best_tan_np": [0.25, 1, 0.25, 0],
+            "top_sim_np": [0.5] * 4,
+            "ap_np_gap": [half / 4 - half, 0.0, half / 4 - half, -half],
+            "ap_sum": [
+                math.log1p(propagated[0]),
+                math.log1p(propagated[1]),
+                math.log1p(propagated[0]),
+                0.0,
+            ],
+            "n_analog_hi": [1] * 4,
+            "tan_zero_shift": [0.5 / 4, 0.5, 0.5 / 4, 0.0],
+        },
+    )
+
+
+def test_model_score_columns_standardize_rank_and_soften_the_logit_sums() -> None:
+    scores = (2.0, 3.0, 2.0, -1.0)
+    weights = [math.exp((score - 3.0) / 7**0.5 * 4) for score in scores]
+    soft = [weight / sum(weights) for weight in weights]
+    assert_base_columns(
+        {
+            "fz": [score / 100 for score in scores],
+            "fz_z": [(score - 1.5) / 1.5 for score in scores],
+            "fz_rank": [1 / 3, 0.0, 2 / 3, 1.0],
+            "fz_gap": [(score - 3.0) / 100 for score in scores],
+            "fz_norm": [2 / 2**0.5 / 10, 3 / 3**0.5 / 10, 2 / 2**0.5 / 10, -1 / 10],
+            "fz_top": [0, 1, 0, 0],
+            "fz_softmax": soft,
+            "fz_grp_ent": [-sum(share * math.log(share) for share in soft)] * 4,
+            "fz_grp_gap": [(3.0 - 2.0) / 100] * 4,
+            "fz_single": [0.02, 0.04, 0.02, -0.02],
+            "fz_single_gap": [-0.02, 0.0, -0.02, -0.06],
+            "fz_merged": [0.02, 0.02, 0.02, 0.0],
+            "fz_merged_gap": [0.0, 0.0, 0.0, -0.02],
+        },
+    )
+
+
+def test_fingerprint_columns_compare_bits_to_the_predicted_probabilities() -> None:
+    logits = np.array([1.0, 1.0, 2.0, 0.0, -1.0, 0.0, 0.0])
+    probability = 1 / (1 + np.exp(-logits))
+    bits = hand_rows().fingerprints.astype(np.float64)
+    likelihood = np.log(np.where(bits > 0, probability, 1 - probability)) @ np.ones(7)
+    norms = np.sqrt(bits @ np.ones(7) * (probability @ probability))
+    assert_base_columns(
+        {
+            "fp_cos": bits @ probability / norms,
+            "fp_tan": [2 / 3, 1 / 2, 2 / 3, 0.0],
+            "fp_ll": likelihood / 7 * 100,
+            "fp_ll_gap": (likelihood - np.max(likelihood)) / 100,
+            "fp_bits": [0.02, 0.03, 0.02, 0.01],
+        },
+    )
+
+
+def test_element_columns_measure_the_log_counts_against_the_prediction() -> None:
+    methane, ethane = abs(math.log(1 + 1) - 0.5), abs(math.log(2 + 1) - 0.5)
+    methane_sum = methane + math.log(4 + 1) + 0.3 + 0.1
+    ethane_sum = ethane + math.log(6 + 1) + 0.3 + 0.1
+    assert_base_columns(
+        {
+            "el_c": [methane, ethane, methane, ethane],
+            "el_n": [0.3] * 4,
+            "el_o": [0.1] * 4,
+            "el_sum": [methane_sum, ethane_sum, methane_sum, ethane_sum],
+            "el_rank": [0.0, 2 / 3, 1 / 3, 1.0],
+        },
+    )
+
+
+def test_fragment_columns_rank_gap_and_standardize_the_explained_intensity() -> None:
+    explained = [0.5, 0.9, 0.0, 0.25]
+    mean = sum(explained) / 4
+    deviation = pstdev(explained)
+    assert_base_columns(
+        {
+            "fr_int": explained,
+            "fr_int_mean": [0.4, 0.1, 0.0, 0.8],
+            "fr_cnt": [0.3, 0.7, 0.0, 0.35],
+            "fr_top10": [0.2, 0.6, 0.0, 0.45],
+            "fr_strict": [0.1, 0.55, 0.0, 0.05],
+            "fr_rank": [1 / 3, 0.0, 1.0, 2 / 3],
+            "fr_gap": [value - 0.9 for value in explained],
+            "fr_z": [(value - mean) / deviation for value in explained],
+            "fr_n": [math.log1p(count) for count in (1, 3, 0, 7)],
+            "sf_int": [0.2, 0.2, 0.1, 0.0],
+            "sf_cnt": [0.3, 0.5, 0.2, 0.0],
+            "sf_top10": [0.4, 0.6, 0.3, 0.1],
+            "sf_rank": [0.0, 1 / 3, 2 / 3, 1.0],
+            "sf_gap": [0.0, 0.0, -0.1, -0.2],
+        },
+    )
+
+
+def test_context_columns_describe_the_formulas_masses_and_query() -> None:
+    assert_base_columns(
+        {
+            "formula_share": [0.5] * 4,
+            "n_formula": [2] * 4,
+            "formula_is_top": [1, 1, 0, 0],
+            "mass_ppm": [-5000, 0, 10_000, 2500],
+            "mass_ppm_rank": [2 / 3, 0.0, 1.0, 1 / 3],
+            "n_heavy": [1, 2, 1, 2],
+            "n_cand": [math.log(4)] * 4,
+            "n_query": [2] * 4,
+            "n_pos": [1] * 4,
+            "n_neg": [1] * 4,
+            "target_mass": [0.1] * 4,
+            "q_npeaks": [math.log1p((3 + 1) / 2)] * 4,
+        },
+    )
+
+
+def test_crossed_columns_link_each_evidence_to_the_model_rank() -> None:
+    assert_base_columns(
+        {
+            "lib_x_fz": [0.5 * 2 / 3, 0.0, 0.25 / 3, 0.0],
+            "ap_x_fz": [0.64 * 2 / 3, 0.25, 0.64 / 3, 0.0],
+            "fr_x_fz": [0.5 * 2 / 3, 0.9, 0.0, 0.0],
+            "agree_lib": [2 / 3] * 4,
+            "agree_ap": [2 / 3] * 4,
+        },
+    )
+
+
+def test_generation_columns_describe_only_the_generated_rows() -> None:
+    assert_base_columns(
+        {
+            "is_gen": [0, 0, 1, 1],
+            "gen_parent_sim": [0, 0, 0.75, 0.5],
+            "gen_steps": [0, 0, 1, 2],
+            "gen_parent_tan": [0, 0, 0.5, 0.25],
+            "n_gen": [2] * 4,
+            "gen_rank_fz": [0, 0, 0, 1],
+        },
+    )
+
+
+def test_the_cross_encoder_columns_are_declared_but_never_filled() -> None:
+    names = [name for name in main_feature_names() if name.startswith("xs_")]
+    assert len(names) == 8
+    assert_base_columns({name: [0.0] * 4 for name in names})
+
+
+@pytest.mark.parametrize("logit", [-100.0, 100.0])
+def test_saturated_logits_keep_a_bounded_likelihood(logit: float) -> None:
+    hand = hand_views()
+    logits = np.full_like(hand.single, logit)
+    views = replace(hand, single=logits, merged=logits)
+    bits = np.array([2, 3, 2, 1])
+    agreeing = bits if logit > 0 else 7 - bits
+    column = hand_features(views)[:, main_feature_names().index("fp_ll")]
+    expected = (7 - agreeing) * math.log(1e-6) / 7 * 100
+    np.testing.assert_allclose(column, expected, rtol=2e-3)
+
+
+def assert_base_columns(
+    expected: Mapping[str, Sequence[float] | NDArray[np.float64]],
+) -> None:
+    """Compare columns of two pool and two generated candidates by name."""
+    features, names = hand_features(hand_views()), main_feature_names()
+    assert features.dtype == np.float32
+    for name, wanted in expected.items():
+        np.testing.assert_allclose(
+            features[:, names.index(name)],
+            wanted,
+            rtol=2e-6,
+            atol=2e-7,
+            err_msg=name,
+        )
+
+
+def hand_features(views: ModelViews) -> NDArray[np.float32]:
+    """Compute the base columns of the hand-made rows and evidence."""
+    return main_features(
+        hand_rows(),
+        target=100.0,
+        spectra=[
+            {**observed([1, 2, 3], intensity=[1, 1, 1]), "mode": "positive"},
+            {**observed([1], intensity=[1]), "mode": -1},
+        ],
+        library=hand_library(),
+        analogs=(
+            Analog(sid=0, similarity=0.8, shift=0.5),
+            Analog(sid=1, similarity=0.5, shift=0.005, natural_product=True),
+        ),
+        train_fingerprints=np.array([[0b11000000], [0b01110000]], np.uint8),
+        views=views,
+        fragments=np.array(
+            [
+                [0.5, 0.4, 0.3, 0.2, 0.1],
+                [0.9, 0.1, 0.7, 0.6, 0.55],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.25, 0.8, 0.35, 0.45, 0.05],
+            ],
+            np.float32,
+        ),
+        fragment_counts=np.array([1, 3, 0, 7], np.float32),
+        subformulas=np.array(
+            [
+                [0.2, 0.6, 0.3, 0.4],
+                [0.2, 0.7, 0.5, 0.6],
+                [0.1, 0.8, 0.2, 0.3],
+                [0.0, 0.9, 0.0, 0.1],
+            ],
+            np.float32,
+        ),
+        similarity_power=2.0,
+    )
+
+
+def hand_library() -> MainLibraryEvidence:
+    """Match the pool and the generated methane in the library."""
+    return MainLibraryEvidence(
+        maximum=np.array([0.5, 0.0, 0.25, 0.0]),
+        mean=np.array([0.25, 0.0, 0.125, 0.0]),
+        top3=np.array([0.375, 0.0, 0.2, 0.0]),
+        count=np.array([2.0, 0.0, 1.0, 0.0]),
+        cosine=np.array([0.4, 0.0, 0.3, 0.0]),
+        same_adduct=np.array([0.45, 0.0, 0.0, 0.0]),
+    )
+
+
+def hand_rows() -> CandidateRows:
+    """Return a pool and a generated methane beside a pool and a generated ethane."""
+    _, pool, _ = retrieval_inputs()
+    rows = candidates(
+        pool,
+        target=100.0,
+        generated=generated_candidates(),
+        drop_row=2,
+        ppm=10.0,
+        fallback_ppm=30.0,
+    )
+    assert rows.candidates.formulas == ("CH4", "C2H6", "CH4", "C2H6")
+    return replace(
+        rows,
+        fingerprints=np.array(
+            [
+                [1, 1, 0, 0, 0, 0, 0],
+                [0, 1, 1, 1, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 1, 0, 0],
+            ],
+            np.float32,
+        ),
+        mass=np.array([99.5, 100.0, 101.0, 100.25]),
+    )
+
+
+def hand_views() -> ModelViews:
+    """Predict logits averaging (1, 1, 2, 0, -1, 0, 0) from two unequal spectra."""
+    single = np.array([2, 0, 4, 0, -2, 0, 0], np.float32)
+    merged = np.array([0, 2, 0, 0, 0, 0, 0], np.float32)
+    elements = np.array([0.6, 0, 0.4, 0.1, *[0] * 6], np.float32)
+    merged_elements = np.array([0.4, 0, 0.2, 0.1, *[0] * 6], np.float32)
+    return ModelViews(
+        single=np.stack([single - 1, single + 1])[None],
+        merged=np.stack([merged + 2, merged - 2])[None],
+        single_elements=np.stack([elements * 2, elements * 0])[None],
+        merged_elements=np.stack([merged_elements * 0, merged_elements * 2])[None],
+        modes=np.array([1, -1], np.float32),
+    )
 
 
 def test_halogen_subformulas_skip_unavailable_iodine() -> None:

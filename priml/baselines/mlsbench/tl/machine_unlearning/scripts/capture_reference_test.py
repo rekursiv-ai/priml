@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
+import functools
+
 from torch import Tensor
 
 import torch
 
 from priml.baselines.mlsbench.dl.vision.reference import Captured
 from priml.baselines.mlsbench.dl.vision.testing import (
-    Recording,
+    Keyed,
     Returning,
     ScriptedSides,
     help_text,
@@ -28,7 +30,10 @@ from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
+
+    from priml.baselines.mlsbench.dl.vision.sides import CaptureSides
 
 
 def drawing_main(
@@ -39,7 +44,6 @@ def drawing_main(
 
     ``upstream_test`` runs the harness's ``main``; here only the glue is tested.
     """
-    del script
     edited = hasattr(module.UnlearningMethod(), "teacher")
     batches = (torch.zeros(1),) * 4
     trace = MainTrace(
@@ -47,7 +51,7 @@ def drawing_main(
         pretrained=state(0),
         steps=[Step(loss=0.0, state=state(0), batches=batches)],
         teachers={"teacher": state(0)} if edited else {},
-        sites={"randperm@harness:f": 1},
+        sites={f"randperm@{script}:f": 1},
     )
     return trace, not edited
 
@@ -71,10 +75,16 @@ def port_method_lockstep(
     return {f"methods/{name}/probe": torch.zeros(2)}, []
 
 
+def port_main_in(name: str, directory: Path) -> MainTrace:
+    """Stand in for the port's ``main``: two steps, and a site named by the run."""
+    step = Step(loss=0.0, state=state(0), batches=(torch.zeros(1),) * 4)
+    return MainTrace(steps=[step, step], sites={f"{name} in {directory}": 1})
+
+
 def full_forward_differs(script: object, key: str, *, sides: object) -> list[str]:
-    """Stand in for a full network's forward comparison: one line naming the setting."""
-    del script, sides
-    return [f"full/{key}/train: differs"]
+    """Stand in for a full network's forward comparison: one line naming its inputs."""
+    del sides
+    return [f"full/{key}/train: {script} differs"]
 
 
 def test_capture_runs_every_harness_comparison_against_the_port(tmp_path: Path) -> None:
@@ -84,39 +94,24 @@ def test_capture_runs_every_harness_comparison_against_the_port(tmp_path: Path) 
     scratch.mkdir()
     no_values: dict[str, Tensor] = {}
     driver = upstream.driver(root)
-    harness = Returning(driver)
-    port_lockstep = Recording(port_method_lockstep)
-    step = Step(loss=0.0, state=state(0), batches=(torch.zeros(1),) * 4)
-    port_main = Returning(MainTrace(steps=[step, step], sites={"port:site": 1}))
-    port_record = Returning((no_values, dict.fromkeys(reference.SETTINGS, no_values)))
-    harness_main = Recording(drawing_main)
-    harness_lockstep = Recording(method_lockstep)
-    full_forward = Recording(full_forward_differs)
     sides = ScriptedSides(
         {
-            upstream.driver: harness,
-            reference.method_lockstep: port_lockstep,
-            reference.port_main: port_main,
-            reference.port_record: port_record,
-            upstream.upstream_main: harness_main,
-            upstream.upstream_method_lockstep: harness_lockstep,
-            capture_reference.compare_full_forward: full_forward,
+            upstream.driver: {root: driver}.__getitem__,
+            reference.method_lockstep: port_method_lockstep,
+            reference.port_main: port_main_in,
+            reference.port_record: Returning(
+                (no_values, dict.fromkeys(reference.SETTINGS, no_values)),
+            ),
+            upstream.upstream_main: drawing_main,
+            upstream.upstream_method_lockstep: method_lockstep,
+            capture_reference.compare_full_forward: full_forward_differs,
         },
     )
     captured = capture_reference.capture(root, scratch, sides=sides)
     variants = list(reference.VARIANTS)
-    assert harness.calls == [((root,), {})]
-    assert port_lockstep.calls == [((name,), {}) for name in variants]
-    assert port_main.calls == [((name, scratch), {}) for name in variants]
-    assert port_record.calls == [((), {"sides": sides})]
-    assert full_forward.calls == [
-        ((driver, key), {"sides": sides}) for key in reference.SETTINGS
-    ]
-    assert all(args[0] is driver for args, _ in harness_main.calls)
-    assert all(args[0] is driver for args, _ in harness_lockstep.calls)
-    assert [line for line in captured.report if line.endswith("/train: differs")] == [
-        f"full/{key}/train: differs" for key in reference.SETTINGS
-    ]
+    assert {f"full/{key}/train: {driver} differs" for key in reference.SETTINGS} <= set(
+        captured.report,
+    )
     assert {k.split("/")[0] for k in captured.record} == {
         "recipe",
         "split",
@@ -129,8 +124,8 @@ def test_capture_runs_every_harness_comparison_against_the_port(tmp_path: Path) 
     for name in variants:
         assert f"methods/{name}/probe" in captured.record
         assert f"main/{name}/loss" in captured.record
-        assert captured.sites[f"port-{name}"] == {"port:site": 1}
-        assert captured.sites[f"reference-{name}"] == {"randperm@harness:f": 1}
+        assert captured.sites[f"port-{name}"] == {f"{name} in {scratch}": 1}
+        assert captured.sites[f"reference-{name}"] == {f"randperm@{driver}:f": 1}
     report = captured.report
     port_side = ("missing methods/", "missing main/", "unexpected ")
     assert not [line for line in report if line.startswith(port_side)]
@@ -168,33 +163,39 @@ def state(value: float) -> dict[str, torch.Tensor]:
 
 
 def flattened(model: torch.nn.Module, draws: Tensor, *, key: str) -> dict[str, Tensor]:
-    """Stand in for a full network's values: its weight under the setting's key."""
-    del draws
+    """Stand in for a full network's values: its draws and weight under the key."""
     weight = cast(Tensor, model.get_parameter("weight"))
-    return {f"full/{key}/train": weight.detach()}
+    return {f"full/{key}/draws": draws, f"full/{key}/train": weight.detach()}
 
 
 def test_the_full_forward_compares_each_sides_full_network() -> None:
     torch.manual_seed(0)
     ours, theirs = torch.nn.Linear(4, 3), torch.nn.Linear(4, 3)
+    script = cast("upstream.Driver", object())
+    key = "resnet20-cifar10-class0"
     port = ScriptedSides(
         {
-            reference.full_network: Returning((ours, torch.empty(0))),
+            reference.full_network: {key: (ours, torch.zeros(2))}.__getitem__,
             reference.full_size_values: flattened,
         },
     )
-    script = cast("upstream.Driver", object())
-    key = "resnet20-cifar10-class0"
+    networks = {(script, key): (theirs, torch.ones(2))}
     sides = port.replacing(
-        {upstream.upstream_full_network: Returning((theirs, torch.empty(0)))},
+        {upstream.upstream_full_network: functools.partial(looked_up, networks)},
     )
     assert capture_reference.compare_full_forward(script, key, sides=sides) == [
+        f"full/{key}/draws: 2/2 differ",
         f"full/{key}/train: 12/12 differ",
     ]
     sides = port.replacing(
-        {upstream.upstream_full_network: Returning((ours, torch.empty(0)))},
+        {upstream.upstream_full_network: Returning((ours, torch.zeros(2)))},
     )
     assert capture_reference.compare_full_forward(script, key, sides=sides) == []
+
+
+def looked_up[*Ts, T](values: Mapping[tuple[*Ts], T], *inputs: *Ts) -> T:
+    """Stand in for a step: the value kept for its inputs."""
+    return values[inputs]
 
 
 def test_compare_lockstep_reports_counts_and_tensors() -> None:
@@ -256,16 +257,17 @@ def test_the_golden_holds_every_value(tmp_path: Path) -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_golden(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.zeros(2), "settings/y": torch.ones(2)}
-    stand_in = Returning(Captured(record=record, sites={}, report=[]))
-    sides = ScriptedSides({capture_reference.capture: stand_in})
+    sides = ScriptedSides({capture_reference.capture: captured_from})
     root, out = tmp_path / "root", tmp_path / "out"
     argv = ["--root", str(root), "--out", str(out)]
     assert capture_reference.main(argv, sides=sides) == 0
-    [((given, scratch), keywords)] = stand_in.calls
-    assert "capture-reference-" in str(scratch)
-    assert (given, keywords) == (root, {"sides": sides})
-    assert read_tensors(out / "reference.pt").keys() == record.keys()
+    assert read_tensors(out / "reference.pt").keys() == {f"x/{root}/True"}
+
+
+def captured_from(root: Path, scratch: Path, *, sides: CaptureSides) -> Captured:
+    """Stand in for the capture: a value named by the root and if scratch exists."""
+    del sides
+    return Captured(record=Keyed("x")(root, scratch.is_dir()), sites={}, report=[])
 
 
 def test_help_describes_this_capture() -> None:

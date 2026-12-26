@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import count
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import TypedDict, cast
@@ -12,7 +13,9 @@ import random
 import statistics
 import subprocess
 import sys
+import time
 
+from torch import Tensor
 from treekle import json_loads
 
 import pytest
@@ -138,14 +141,21 @@ def test_the_sampler_times_every_repeat_of_every_point_after_one_warm_request(
 ) -> None:
     synchronize = Mock()
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    monkeypatch.setattr(time, "perf_counter", Mock(side_effect=count(start=5)))
     sampler = Mock(spec=PagedTransformerSampler)
     model = Mock(spec=Qwen3)
     points = [_repeated(2, repeats=3), _repeated(1, repeats=3)]
     seconds = bench_sampler._priml(model, sampler, points)
-    assert [len(seconds[2]), len(seconds[1])] == [3, 3]
-    assert all(value >= 0 for values in seconds.values() for value in values)
+    assert seconds == {2: [1, 1, 1], 1: [1, 1, 1]}
     budgets = [call.kwargs["max_new_tokens"] for call in sampler.call_args_list]
     assert budgets == [1, *(point["budgets"] for group in points for point in group)]
+    calls = [
+        cast(tuple[object, list[Tensor]], call.args) for call in sampler.call_args_list
+    ]
+    assert all(sampled is model for sampled, _ in calls)
+    assert [[prompt.tolist() for prompt in prompts] for _, prompts in calls[1:]] == [
+        point["prompts"] for group in points for point in group
+    ]
     assert synchronize.call_count == 2 * 6
 
 

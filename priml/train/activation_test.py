@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import override
+from typing import cast, override
 
 import contextlib
+import copy
+import math
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -739,6 +741,33 @@ def test_quantized_module_activation_storage_rejects_unsupported_types() -> None
         QuantizedModuleActivationStorage.Config(module_types=(nn.Linear,)).make()
 
 
+def test_quantized_module_activation_storage_refuses_non_zero_padding_modes() -> None:
+    """The replaced forward pads with zeros, which is another function here."""
+    conv = nn.Conv2d(2, 3, kernel_size=3, padding=1, padding_mode="reflect")
+    strategy = QuantizedModuleActivationStorage.Config(module_types=(nn.Conv2d,)).make()
+    with pytest.raises(ValueError, match="padding_mode='reflect'"):
+        strategy(conv)
+
+
+@pytest.mark.parametrize("min_size", [2, 1_000])
+@pytest.mark.parametrize("padding", [0, "valid"])
+def test_a_quantized_conv_that_pads_nothing_takes_any_padding_mode(
+    padding: int | str,
+    min_size: int,
+) -> None:
+    plain = nn.Conv2d(2, 3, kernel_size=3, padding=padding, padding_mode="reflect")
+    wrapped = copy.deepcopy(plain)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        min_size=min_size,
+    ).make()(wrapped)
+    x = _fp8_exact(3, 2, 4, 5)
+    assert torch.equal(wrapped(x), plain(x))
+    expected, actual = (_gradients(model, x, scale=1.0) for model in (plain, wrapped))
+    for gradient, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(gradient, reference)
+
+
 def test_quantized_module_conv_below_min_size_matches_plain_conv() -> None:
     """An input under ``min_size`` is saved unquantized, so gradients are exact."""
     torch.manual_seed(0)
@@ -776,6 +805,189 @@ def test_quantized_module_conv_backward_rejects_string_padding() -> None:
         out.sum().backward()
 
 
+@pytest.mark.parametrize("magnitude", [2.0**-20, 1.0, 2.0**20])
+@pytest.mark.parametrize("bias", [False, True])
+def test_quantized_module_conv_gradients_match_plain_conv(
+    magnitude: float,
+    *,
+    bias: bool,
+) -> None:
+    """Values FP8 holds exactly once scaled lose nothing, whatever their magnitude."""
+    plain = nn.Conv2d(
+        4,
+        6,
+        kernel_size=(3, 2),
+        stride=(2, 1),
+        padding=(1, 2),
+        dilation=(1, 2),
+        groups=2,
+        bias=bias,
+    )
+    wrapped = copy.deepcopy(plain)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        min_size=2,
+    ).make()(wrapped)
+    x = _fp8_exact(3, 4, 5, 7) * magnitude
+    expected, actual = (
+        _gradients(model, x, scale=1 / magnitude) for model in (plain, wrapped)
+    )
+    assert len(actual) == 2 + bias
+    for gradient, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(gradient, reference)
+
+
+@pytest.mark.parametrize("magnitude", [2.0**-20, 1.0, 2.0**20])
+def test_quantized_activations_give_the_plain_gradients(magnitude: float) -> None:
+    plain = NestedModule()
+    plain.layer1.weight.data = _fp8_exact(10, 10)
+    wrapped = copy.deepcopy(plain)
+    QuantizedActivationStorage.Config(min_size=2).make()(wrapped.layer1)
+    x = _fp8_exact(3, 10) * magnitude
+    expected, actual = (
+        _gradients(model, x, scale=1 / magnitude) for model in (plain, wrapped)
+    )
+    for gradient, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(gradient, reference)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "kept"),
+    [(torch.float8_e4m3fn, 1.125), (torch.float8_e5m2, 1.0)],
+)
+def test_an_activation_is_kept_at_the_precision_of_its_storage(
+    dtype: torch.dtype,
+    kept: float,
+) -> None:
+    """Two bits of mantissa round 1.125 to 1, where three hold it."""
+    x = torch.tensor([1.75, 1.125], requires_grad=True)
+    square = _Square()
+    QuantizedActivationStorage.Config(dtype_storage=dtype, min_size=2).make()(square)
+    square(x).sum().backward()
+    assert x.grad is not None
+    assert x.grad.tolist() == [3.5, 2 * kept]
+
+    conv = nn.Conv2d(1, 1, kernel_size=1, bias=False)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        dtype_storage=dtype,
+        min_size=2,
+    ).make()(conv)
+    conv(x.detach()[None, None, None]).sum().backward()
+    assert conv.weight.grad is not None
+    assert conv.weight.grad.item() == 1.75 + kept
+
+
+def test_an_activation_is_quantized_from_min_size_elements() -> None:
+    """1.05 is no FP8 value of a tensor whose largest is 1.75."""
+    square = _Square()
+    QuantizedActivationStorage.Config(min_size=3).make()(square)
+    conv = nn.Conv2d(1, 1, kernel_size=1, bias=False)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        min_size=3,
+    ).make()(conv)
+    for size, exact in ((2, True), (3, False)):
+        x = torch.tensor([1.75, 1.05, 1.75][:size], requires_grad=True)
+        (gradient,) = torch.autograd.grad(square(x).sum(), [x])
+        (weight,) = torch.autograd.grad(
+            conv(x.detach()[None, None, None]).sum(),
+            [conv.weight],
+        )
+        assert torch.equal(gradient, 2 * x) == exact
+        assert torch.allclose(weight, x.sum(), rtol=1e-6) == exact
+
+
+@pytest.mark.parametrize("min_size", [2, 100])
+def test_a_conv_of_one_channel_trains_its_bias(min_size: int) -> None:
+    conv = nn.Conv2d(1, 1, kernel_size=1)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        min_size=min_size,
+    ).make()(conv)
+    # QuantizedModuleActivationStorage is under test on a conv of one channel.
+    conv(torch.randn(2, 1, 3, 4)).sum().backward()
+    assert conv.bias is not None
+    assert conv.bias.grad is not None
+    assert conv.bias.grad.tolist() == [2 * 3 * 4]
+
+
+def test_an_integer_activation_is_saved_as_it_is() -> None:
+    """Rounded to FP8, an embedding's indices would send gradients to other rows."""
+    embedding = nn.Embedding(1_000, 2)
+    QuantizedActivationStorage.Config(min_size=2).make()(embedding)
+    embedding(torch.tensor([999, 501, 3])).sum().backward()
+    assert embedding.weight.grad is not None
+    rows = embedding.weight.grad.sum(dim=1).nonzero().flatten()
+    assert rows.tolist() == [3, 501, 999]
+
+
+def test_an_activation_is_restored_in_the_dtype_of_computation() -> None:
+    """float32 holds 1.1 closer than bfloat16 does; FP8 holds the largest exactly."""
+    x = torch.tensor([1.1, 1.1], requires_grad=True)
+    for dtype in (None, torch.bfloat16):
+        square = _Square()
+        QuantizedActivationStorage.Config(dtype_compute=dtype, min_size=2).make()(
+            square,
+        )
+        (gradient,) = torch.autograd.grad(square(x).sum(), [x])
+        torch.testing.assert_close(gradient, 2 * x.to(dtype or x.dtype).float())
+
+
+def test_a_quantized_module_takes_its_keyword_arguments() -> None:
+    square = _Square()
+    QuantizedActivationStorage.Config().make()(square)
+    assert square(torch.tensor([2.0, 3.0]), scale=10.0).tolist() == [40.0, 90.0]
+
+
+def test_an_all_zero_conv_input_gives_a_zero_weight_gradient() -> None:
+    conv = nn.Conv2d(2, 3, kernel_size=2)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        min_size=2,
+    ).make()(conv)
+    conv(torch.zeros(3, 2, 4, 5)).sum().backward()
+    assert conv.weight.grad is not None
+    assert torch.equal(conv.weight.grad, torch.zeros_like(conv.weight))
+
+
+def test_a_subclass_of_a_named_type_is_not_quantized() -> None:
+    """Its forward may be its own; 1.05 is no FP8 value of a largest of 1.75."""
+    convs = nn.Conv2d(1, 1, 1, bias=False), _OwnConv(1, 1, 1, bias=False)
+    QuantizedModuleActivationStorage.Config(
+        module_types=(nn.Conv2d,),
+        min_size=2,
+    ).make()(nn.Sequential(*convs))
+    x = torch.tensor([[[[1.75, 1.05]]]])
+    for conv, exact in zip(convs, (False, True), strict=True):
+        (weight,) = torch.autograd.grad(conv(x).sum(), [conv.weight])
+        assert torch.allclose(weight, x.sum(), rtol=1e-6) == exact
+
+
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_checkpointing_is_reentrant_only_on_request(*, reentrant: bool) -> None:
+    layer = LayerActivationCheckpointing.Config(reentrant=reentrant).make()
+    selective = SelectiveActivationCheckpointing.Config(
+        module_types=(nn.Linear,),
+        reentrant=reentrant,
+    ).make()
+    for strategy in (layer, selective):
+        model = nn.Sequential(nn.Linear(2, 3))
+        strategy(model)
+        output = model(torch.randn(4, 2, requires_grad=True))
+        assert output.grad_fn is not None
+        assert ("Checkpoint" in output.grad_fn.name()) == reentrant
+
+
+@pytest.mark.parametrize("fraction", [-0.5, math.nan])
+def test_a_checkpoint_fraction_that_is_no_fraction_is_rejected(fraction: float) -> None:
+    with pytest.raises(ValueError, match="checkpoint_fraction"):
+        SelectiveActivationCheckpointing.Config(
+            module_types=(BlockModule,),
+            checkpoint_fraction=fraction,
+        ).make()
+
+
 @pytest.mark.parametrize("interval", [0, -1])
 def test_layer_activation_checkpointing_rejects_nonpositive_interval(
     interval: int,
@@ -785,6 +997,30 @@ def test_layer_activation_checkpointing_rejects_nonpositive_interval(
         LayerActivationCheckpointing(
             LayerActivationCheckpointing.Config(interval=interval),
         )
+
+
+class _Square(nn.Module):
+    @override
+    def forward(self, x: Tensor, *, scale: float = 1.0) -> Tensor:
+        return x.square() * scale
+
+
+class _OwnConv(nn.Conv2d): ...
+
+
+def _fp8_exact(*shape: int) -> Tensor:
+    """Values an FP8 format holds exactly when scaled to its largest, 1.75 * 2^k."""
+    values = 1.75 * 2.0 ** torch.randint(-3, 1, shape) * torch.randn(shape).sign()
+    values.flatten()[0] = 1.75
+    return values
+
+
+def _gradients(model: nn.Module, x: Tensor, *, scale: float) -> tuple[Tensor, ...]:
+    """Gradients of a loss whose gradient by the output depends on the output."""
+    x = x.clone().requires_grad_()
+    output = cast(Tensor, model(x))
+    loss = (output * scale).square().sum() * scale
+    return torch.autograd.grad(loss, [x, *model.parameters()])
 
 
 if __name__ == "__main__":

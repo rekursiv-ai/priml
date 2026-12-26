@@ -316,6 +316,9 @@ def _fake_checkout(tmp_path: Path) -> Generator[Path]:
     libraries.mkdir()
     for name, source in LIBRARIES.items():
         (libraries / f"{name}.py").write_text(source)
+    (libraries / "babilong.py").write_text(
+        "raise ImportError('An installed babilong shadowed the checkout.')",
+    )
     fakes = {"babilong", *LIBRARIES}
     with import_isolation():
         for name in [m for m in sys.modules if m.split(".")[0] in fakes]:

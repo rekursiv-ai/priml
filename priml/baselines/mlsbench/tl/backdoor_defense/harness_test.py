@@ -43,11 +43,12 @@ class Corner(torch.nn.Module):
 
 
 class Fixed:
-    """A defense whose scores are given."""
+    """A defense whose float32 scores are given, keeping what it was handed."""
 
     def __init__(self, scores: list[float]) -> None:
-        self.scores = np.array(scores)
-        self.seen: tuple[NDArray[np.float32], NDArray[np.int64], float] | None = None
+        self.scores = np.array(scores, dtype=np.float32)
+        self.fitted: tuple[object, ...] = ()
+        self.scored: tuple[object, ...] = ()
 
     def fit(
         self,
@@ -55,14 +56,14 @@ class Fixed:
         labels: NDArray[np.int64],
         poison_fraction: float,
     ) -> None:
-        self.seen = (features, labels, poison_fraction)
+        self.fitted = (features, labels, poison_fraction)
 
     def score_samples(
         self,
         features: NDArray[np.float32],
         logits: NDArray[np.float32],
-    ) -> NDArray[np.float64]:
-        del features, logits
+    ) -> NDArray[np.float32]:
+        self.scored = (features, logits)
         return self.scores
 
 
@@ -87,11 +88,14 @@ def test_features_need_a_feature_map() -> None:
 def test_the_filter_removes_the_top_scores_and_keeps_the_rest_in_order() -> None:
     defense = Fixed([0.5, 3.0, 0.1, 2.0, 0.2, 1.0, 0.3, 0.4])
     is_poison = np.array([0, 1, 0, 1, 0, 0, 0, 0], dtype=bool)
+    features = np.zeros((8, 2), dtype=np.float32)
+    logits = np.zeros((8, 3), dtype=np.float32)
+    labels = np.arange(8)
     filtered = filter_poison(
         defense,
-        features=np.zeros((8, 2), dtype=np.float32),
-        logits=np.zeros((8, 2), dtype=np.float32),
-        labels=np.arange(8),
+        features=features,
+        logits=logits,
+        labels=labels,
         is_poison=is_poison,
         poison_fraction=0.25,
         multiplier=1.5,
@@ -99,23 +103,35 @@ def test_the_filter_removes_the_top_scores_and_keeps_the_rest_in_order() -> None
     assert filtered.removed.tolist() == [5, 3, 1]
     assert filtered.kept.tolist() == [0, 2, 4, 6, 7]
     assert filtered.poison_recall == 1.0
-    assert defense.seen is not None
-    assert defense.seen[2] == 0.25
+    assert filtered.scores.dtype == np.float64
+    np.testing.assert_array_equal(filtered.scores, defense.scores)
+    for given, want in (
+        (defense.fitted, (features, labels, 0.25)),
+        (defense.scored, (features, logits)),
+    ):
+        assert all(a is b for a, b in zip(given, want, strict=True))
 
 
-def test_the_filter_removes_at_least_one_image_and_never_all() -> None:
-    for fraction, removed in ((0.01, 1), (1.0, 1)):
-        filtered = filter_poison(
-            Fixed([1.0, 2.0]),
-            features=np.zeros((2, 3), dtype=np.float32),
-            logits=np.zeros((2, 3), dtype=np.float32),
-            labels=np.zeros(2, dtype=np.int64),
-            is_poison=np.zeros(2, dtype=bool),
-            poison_fraction=fraction,
-            multiplier=1.5,
-        )
-        assert len(filtered.removed) == removed
-        assert filtered.poison_recall == 0.0
+@pytest.mark.parametrize(("fraction", "removed"), [(0.01, 1), (1.0, 2)])
+@pytest.mark.parametrize(("poisoned", "recall"), [(True, 1.0), (False, 0.0)])
+def test_the_filter_removes_at_least_one_image_and_never_all(
+    fraction: float,
+    removed: int,
+    *,
+    poisoned: bool,
+    recall: float,
+) -> None:
+    filtered = filter_poison(
+        Fixed([1.0, 2.0, 3.0]),
+        features=np.zeros((3, 2), dtype=np.float32),
+        logits=np.zeros((3, 4), dtype=np.float32),
+        labels=np.zeros(3, dtype=np.int64),
+        is_poison=np.array([False, False, poisoned]),
+        poison_fraction=fraction,
+        multiplier=1.5,
+    )
+    assert len(filtered.removed) == removed
+    assert filtered.poison_recall == recall
 
 
 def test_clean_accuracy_counts_correct_predictions() -> None:

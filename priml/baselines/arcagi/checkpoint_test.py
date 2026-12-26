@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import pickle
 
@@ -57,14 +57,13 @@ def test_native_and_historical_ema_import(
     shadow = {
         name: torch.full_like(value, 0.375) for name, value in model.named_parameters()
     }
+    old_live = {canonical_name(name): value for name, value in live.items()}
+    old_shadow = {canonical_name(name): value for name, value in shadow.items()}
     payloads = [
         {"step": {"model": live, "ema": {"shadow_params": shadow}}},
-        {
-            "step": {
-                "model": {canonical_name(name): value for name, value in live.items()},
-                "ema": {canonical_name(name): value for name, value in shadow.items()},
-            },
-        },
+        {"step": {"model": old_live, "ema": old_shadow}},
+        {"step": {"model": old_live, "ema": {"shadow_params": old_shadow}}},
+        {"step": {"model": old_live, "ema": {"shadow_model": old_live | old_shadow}}},
     ]
     for index, payload in enumerate(payloads):
         path = tmp_path / f"checkpoint-{index}.pt"
@@ -98,15 +97,73 @@ def test_historical_ema_restores_native_module_shadow(tmp_path: Path) -> None:
         name: torch.full_like(value, 0.25) for name, value in model.named_parameters()
     }
     path = tmp_path / "historical.pt"
-    torch.save({"model": live, "ema": shadow}, path)
+    torch.save({"model": live, "ema": shadow, "global_step": 3}, path)
     ema = EMA.Config().make()
     state = read_step_state(path, model=model, ema=ema)
     ema.load_state_dict(from_plain(state["ema"], dict[str, object]))
+    assert ema.state_dict()["global_step"] == 3
     with ema.apply_to(model):
         _assert_state_equal(
             model.state_dict(),
             expected={name: shadow.get(name, value) for name, value in live.items()},
         )
+
+
+@pytest.mark.parametrize(
+    ("saved", "ema", "progress", "ema_step"),
+    [
+        ({}, {}, {"global_count": 0, "global_sec": 0.0}, 0),
+        ({}, {"global_step": 7}, {"global_count": 7, "global_sec": 0.0}, 7),
+        ({"global_step": 9}, {}, {"global_count": 9, "global_sec": 0.0}, 9),
+        (
+            {"global_step": 9, "timer_step": {"global_count": 9, "global_sec": 2.5}},
+            {"global_step": 8},
+            {"global_count": 9, "global_sec": 2.5},
+            8,
+        ),
+    ],
+)
+def test_progress_comes_from_the_most_specific_saved_counter(
+    tmp_path: Path,
+    saved: dict[str, object],
+    ema: dict[str, object],
+    progress: dict[str, object],
+    ema_step: int,
+) -> None:
+    """The step's timer, else its count, else the average's own count."""
+    model = port_config("exp006").model.make()
+    shadow = {name: value.detach() for name, value in model.named_parameters()}
+    path = tmp_path / "checkpoint.pt"
+    torch.save(
+        {"model": model.state_dict(), "ema": {"shadow_params": shadow, **ema}, **saved},
+        path,
+    )
+
+    state = read_step_state(path, model=model, ema=EMA.Config().make())
+
+    assert state["timer_step"] == progress
+    assert cast(dict[str, object], state["ema"])["global_step"] == ema_step
+
+
+def test_a_checkpoint_saved_on_a_gpu_reads_onto_the_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = port_config("exp006").model.make()
+    path = tmp_path / "checkpoint.pt"
+
+    def cuda_tag(storage: object) -> str:
+        del storage
+        return "cuda:0"
+
+    with monkeypatch.context() as patched:
+        patched.setattr(torch.serialization, "location_tag", cuda_tag)
+        torch.save({"model": model.state_dict()}, path)
+
+    state = read_step_state(path, model=model, ema=NoEMA.Config().make())
+
+    weights = cast(dict[str, torch.Tensor], state["model"])
+    assert {value.device.type for value in weights.values()} == {"cpu"}
 
 
 def test_native_module_ema_overlays_parameters_and_retains_live_buffers(
@@ -132,8 +189,10 @@ def test_native_module_ema_overlays_parameters_and_retains_live_buffers(
     )
 
 
+@pytest.mark.parametrize("historical", [False, True])
 def test_checkpoint_step_loads_before_eval_without_restoring_training(
     tmp_path: Path,
+    historical: bool,
 ) -> None:
     """Restore evaluation progress and EMA while leaving the optimizer fresh."""
     source = port_config("exp006").make()
@@ -147,7 +206,7 @@ def test_checkpoint_step_loads_before_eval_without_restoring_training(
         {
             "step": {
                 "model": live,
-                "ema": {"shadow_params": shadow},
+                "ema": shadow if historical else {"shadow_params": shadow},
                 "optimizer": {"must_not_be_loaded": True},
                 "global_step": 280_000,
             },
@@ -155,6 +214,8 @@ def test_checkpoint_step_loads_before_eval_without_restoring_training(
         path,
     )
     config = CheckpointActTrainStep.Config().update(port_config("exp006"))
+    assert isinstance(config.ema, EMA.Config)
+    config.ema.shadow_kind = "module" if historical else "param_dict"
     config.checkpoint = LocalFile.Config(path=path)
     loaded = config.make()
     assert loaded.global_step == 280_000
@@ -238,7 +299,21 @@ def test_checkpoint_rejects_incompatible_state(tmp_path: Path, edit: str) -> Non
         state["embed_tokens.weight"] = state[key]
     path = tmp_path / "checkpoint.pt"
     torch.save({"model": state}, path)
-    with pytest.raises(ValueError, match=edit):
+    with pytest.raises(ValueError, match=f"^model checkpoint .*{edit}"):
+        _read_eval_state(path, model=model)
+
+
+@pytest.mark.parametrize("kind", ["shadow_params", "shadow_model", None])
+def test_checkpoint_names_the_average_when_it_is_the_incompatible_state(
+    tmp_path: Path,
+    kind: str | None,
+) -> None:
+    model = port_config("exp006").model.make()
+    shadow = {"unknown.weight": torch.zeros(2, 3)}
+    path = tmp_path / "checkpoint.pt"
+    ema = shadow if kind is None else {kind: shadow}
+    torch.save({"model": model.state_dict(), "ema": ema}, path)
+    with pytest.raises(ValueError, match=r"^EMA checkpoint has unexpected key"):
         _read_eval_state(path, model=model)
 
 
@@ -441,6 +516,21 @@ def test_released_checkpoint_maps_source_minted_tensors(
     assert loaded.global_step == 3
     with loaded._eval_weights():
         _assert_state_equal(loaded.model.state_dict(), expected=actual)
+
+
+def test_released_checkpoint_may_already_use_native_composition_names(
+    tmp_path: Path,
+) -> None:
+    model = _released_model_config().make()
+    live = model.state_dict()
+    saved = {
+        name.replace("prefix.composition.", "model.inner.puzzle_emb."): value
+        for name, value in live.items()
+    }
+    path = tmp_path / "checkpoint.pt"
+    torch.save({"model": saved}, path)
+
+    _assert_state_equal(_read_eval_state(path, model=model), expected=live)
 
 
 def _fail_model_build(

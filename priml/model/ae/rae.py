@@ -18,7 +18,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import field
-from typing import TYPE_CHECKING, Final, Self, cast, override
+from typing import TYPE_CHECKING, Final, Self, override
 
 import math
 
@@ -41,9 +41,16 @@ from priml.model.ae.checkpoint import (
 )
 from priml.model.ae.distribution import PointMass
 from priml.model.ae.latent_norm import ElementwiseLatentStats, LatentNormalizer
+from priml.model.attention.attention import Attention
+from priml.model.attention.kernel import SdpaNaive, divide_by_root
 from priml.model.conv import Conv2d
+from priml.model.custom_types import chain, stream
 from priml.model.linear import Linear
 from priml.model.norm import LayerNorm
+from priml.model.special import LayerScale
+from priml.model.state_dict import fuse_heads
+from priml.model.swiglu import SwiGLU
+from priml.model.transformer.block import TransformerBlock
 
 
 if TYPE_CHECKING:
@@ -196,24 +203,32 @@ class Encoder(nn.Module):
         self.register_tokens = nn.Parameter(
             torch.zeros(1, config.num_register_tokens, channels),
         )
-        self.layers = nn.ModuleList(
-            _Block(
-                channels=channels,
-                channels_mlp=channels * config.expansion,
-                num_heads=config.heads,
-                activation=config.activation,
-                eps=config.eps,
-                layer_scale=True,
-            )
-            for _ in range(config.num_layers)
+        block = TransformerBlock.Config(channels)
+        block.norm1 = LayerNorm.Config(eps=config.eps, elementwise_affine=True)
+        block.attn = LayerScale.Config(init_scale=nn.init.ones_)
+        block.attn.module = Attention.Config(
+            num_heads=config.heads,
+            bias=True,
+            split_qkv_projection=True,
+            attn_kernel=SdpaNaive.Config(),
         )
+        block.norm2 = LayerNorm.Config(eps=config.eps, elementwise_affine=True)
+        block.ffn = LayerScale.Config(init_scale=nn.init.ones_)
+        block.ffn.module = SwiGLU.Config(
+            channels_hidden=channels * config.expansion,
+            gate=False,
+            act=config.activation,
+            up_proj=Linear.Config(bias=True),
+            down_proj=Linear.Config(bias=True),
+        )
+        self.layers = nn.ModuleList(block.make() for _ in range(config.num_layers))
         self.norm = LayerNorm.Config(channels, eps=config.eps).make()
         if config.checkpoint is not None:
             state = read_state(
                 config.checkpoint.make().path(),
                 prefixes=("embeddings.", "encoder.", "layernorm."),
             )
-            self.load_state_dict(remap_encoder_state_dict(state))
+            self.load_state_dict(remap_encoder_state_dict(state, heads=config.heads))
 
     @override
     def forward(self, image: Tensor) -> Tensor:
@@ -235,9 +250,8 @@ class Encoder(nn.Module):
             (tokens[:, :1], self.register_tokens.expand(batch, -1, -1), tokens[:, 1:]),
             dim=1,
         )
-        for layer in self.layers:
-            tokens = layer(tokens)
-        return self.norm(tokens)[:, self.num_leading_tokens :]
+        tokens = self.norm(stream(chain(self.layers, tokens)))
+        return tokens[:, self.num_leading_tokens :]
 
     def _positions(self, tokens: Tensor, *, height: int, width: int) -> Tensor:
         """Return the position table, resized to the input's patch grid when it differs."""
@@ -347,32 +361,48 @@ class Decoder(nn.Module):
         self.grid_size = math.isqrt(n)
         channels = config.channels_hidden
         # Registration order is the reference's, trainable CLS token last.
-        self.decoder_embed = _linear(config.channels_in, channels)
+        self.decoder_embed = Linear.Config(
+            config.channels_in,
+            channels,
+            bias=True,
+        ).make()
         self.decoder_pos_embed = nn.Parameter(
             sincos_position_table(channels, grid=self.grid_size).unsqueeze(0),
             requires_grad=False,
         )
+        block = TransformerBlock.Config(channels)
+        block.norm1 = LayerNorm.Config(eps=config.eps, elementwise_affine=True)
+        block.attn = Attention.Config(
+            num_heads=config.heads,
+            bias=True,
+            split_qkv_projection=True,
+            attn_kernel=SdpaNaive.Config(scale_logits=divide_by_root),
+        )
+        block.norm2 = LayerNorm.Config(eps=config.eps, elementwise_affine=True)
+        block.ffn = SwiGLU.Config(
+            channels_hidden=config.channels_hidden_mlp,
+            gate=False,
+            act=config.activation,
+            up_proj=Linear.Config(bias=True),
+            down_proj=Linear.Config(bias=True),
+        )
         self.decoder_layers = nn.ModuleList(
-            _Block(
-                channels=channels,
-                channels_mlp=config.channels_hidden_mlp,
-                num_heads=config.heads,
-                activation=config.activation,
-                eps=config.eps,
-                layer_scale=False,
-            )
-            for _ in range(config.num_layers)
+            block.make() for _ in range(config.num_layers)
         )
         self.decoder_norm = LayerNorm.Config(
             channels,
             eps=config.eps,
             elementwise_affine=True,
         ).make()
-        self.decoder_pred = _linear(channels, config.patch_size**2 * 3)
+        self.decoder_pred = Linear.Config(
+            channels,
+            config.patch_size**2 * 3,
+            bias=True,
+        ).make()
         self.trainable_cls_token = nn.Parameter(torch.zeros(1, 1, channels))
         if config.checkpoint is not None:
             state = read_state(config.checkpoint.make().path())
-            self.load_state_dict(remap_decoder_state_dict(state))
+            self.load_state_dict(remap_decoder_state_dict(state, heads=config.heads))
 
     @override
     def forward(self, tokens: Tensor) -> Tensor:
@@ -396,8 +426,7 @@ class Decoder(nn.Module):
         embedded = self.decoder_embed(tokens)
         cls_token = self.trainable_cls_token.expand(embedded.shape[0], -1, -1)
         hidden = torch.cat([cls_token, embedded], dim=1) + self.decoder_pos_embed
-        for layer in self.decoder_layers:
-            hidden = layer(hidden)
+        hidden = stream(chain(self.decoder_layers, hidden))
         logits = self.decoder_pred(self.decoder_norm(hidden))[:, 1:, :]
         grid, patch = self.grid_size, self.patch_size
         patches = logits.reshape(logits.shape[0], grid, grid, patch, patch, 3)
@@ -650,13 +679,18 @@ class RAE(nn.Module):
         return pixels.clamp(0, 1).reshape(*z.shape[:-3], *pixels.shape[1:])
 
 
-def remap_encoder_state_dict(state: Mapping[str, Tensor]) -> dict[str, Tensor]:
+def remap_encoder_state_dict(
+    state: Mapping[str, Tensor],
+    *,
+    heads: int,
+) -> dict[str, Tensor]:
     """Rename HF ``Dinov2WithRegistersModel`` tensors to :class:`Encoder`'s names.
 
     The final norm's weight and bias are dropped.
 
     Args:
       state: The published safetensors.
+      heads: Attention heads of the encoder.
 
     Returns:
       state: :class:`Encoder`'s ``state_dict``.
@@ -676,14 +710,24 @@ def remap_encoder_state_dict(state: Mapping[str, Tensor]) -> dict[str, Tensor]:
         if name is None:
             raise KeyError(f"No encoder parameter takes {key}.")
         remapped[name] = tensor
-    return remapped
+    return fuse_heads(
+        remapped,
+        layers=("query", "key", "value"),
+        fused="proj_qkv",
+        heads=heads,
+    )
 
 
-def remap_decoder_state_dict(state: Mapping[str, Tensor]) -> dict[str, Tensor]:
+def remap_decoder_state_dict(
+    state: Mapping[str, Tensor],
+    *,
+    heads: int,
+) -> dict[str, Tensor]:
     """Rename published RAE decoder tensors to :class:`Decoder`'s names.
 
     Args:
       state: The published decoder state dict.
+      heads: Attention heads of the decoder.
 
     Returns:
       state: :class:`Decoder`'s ``state_dict``.
@@ -702,7 +746,12 @@ def remap_decoder_state_dict(state: Mapping[str, Tensor]) -> dict[str, Tensor]:
         if name is None:
             raise KeyError(f"No decoder parameter takes {key}.")
         remapped[f"decoder_layers.{index}.{name}"] = tensor
-    return remapped
+    return fuse_heads(
+        remapped,
+        layers=("query", "key", "value"),
+        fused="proj_qkv",
+        heads=heads,
+    )
 
 
 _ENCODER_NAMES: Final = {
@@ -719,125 +768,36 @@ _ENCODER_LAYER_NAMES: Final = {
     **{
         f"{prefix}{role}.{kind}": f"{block}.{kind}"
         for prefix, role, block in (
-            ("attention.attention.", "query", "attention.query"),
-            ("attention.attention.", "key", "attention.key"),
-            ("attention.attention.", "value", "attention.value"),
-            ("attention.output.", "dense", "attention.out"),
-            ("attention.", "q_proj", "attention.query"),
-            ("attention.", "k_proj", "attention.key"),
-            ("attention.", "v_proj", "attention.value"),
-            ("attention.", "o_proj", "attention.out"),
+            ("attention.attention.", "query", "attn.module.query"),
+            ("attention.attention.", "key", "attn.module.key"),
+            ("attention.attention.", "value", "attn.module.value"),
+            ("attention.output.", "dense", "attn.module.proj_out"),
+            ("attention.", "q_proj", "attn.module.query"),
+            ("attention.", "k_proj", "attn.module.key"),
+            ("attention.", "v_proj", "attn.module.value"),
+            ("attention.", "o_proj", "attn.module.proj_out"),
             ("", "norm1", "norm1"),
             ("", "norm2", "norm2"),
-            ("mlp.", "fc1", "mlp_in"),
-            ("mlp.", "fc2", "mlp_out"),
+            ("mlp.", "fc1", "ffn.module.up_proj"),
+            ("mlp.", "fc2", "ffn.module.down_proj"),
         )
         for kind in ("weight", "bias")
     },
-    "layer_scale1.lambda1": "scale1",
-    "layer_scale2.lambda1": "scale2",
+    "layer_scale1.lambda1": "attn.scale",
+    "layer_scale2.lambda1": "ffn.scale",
 }
 
 _DECODER_LAYER_NAMES: Final = {
     f"{published}.{kind}": f"{ours}.{kind}"
     for published, ours in (
-        ("attention.attention.query", "attention.query"),
-        ("attention.attention.key", "attention.key"),
-        ("attention.attention.value", "attention.value"),
-        ("attention.output.dense", "attention.out"),
+        ("attention.attention.query", "attn.query"),
+        ("attention.attention.key", "attn.key"),
+        ("attention.attention.value", "attn.value"),
+        ("attention.output.dense", "attn.proj_out"),
         ("layernorm_before", "norm1"),
         ("layernorm_after", "norm2"),
-        ("intermediate.dense", "mlp_in"),
-        ("output.dense", "mlp_out"),
+        ("intermediate.dense", "ffn.up_proj"),
+        ("output.dense", "ffn.down_proj"),
     )
     for kind in ("weight", "bias")
 }
-
-
-def _linear(channels_in: int, channels_out: int) -> Linear:
-    """Return a biased priml ``Linear``."""
-    return Linear.Config(channels_in, channels_out, bias=True).make()
-
-
-class _Attention(nn.Module):
-    """Multi-head attention as plain matmul, scale, softmax, matmul."""
-
-    # Not priml's ``Attention``: its fused query-key-value projection and fused
-    # kernel round differently, which moves latents off the published weights'.
-
-    def __init__(self, channels: int, *, num_heads: int, divide: bool) -> None:
-        super().__init__()
-        if channels % num_heads:
-            raise ValueError(f"{num_heads} heads do not divide width {channels}.")
-        self.num_heads = num_heads
-        self.channels_head = channels // num_heads
-        self.divide = divide
-        self.query = _linear(channels, channels)
-        self.key = _linear(channels, channels)
-        self.value = _linear(channels, channels)
-        self.out = _linear(channels, channels)
-
-    @override
-    def forward(self, hidden: Tensor) -> Tensor:
-        query, key, value = (
-            self._heads(projection(hidden))
-            for projection in (self.query, self.key, self.value)
-        )
-        scores = torch.matmul(query, key.transpose(-1, -2))
-        # The decoder's reference divides by the correctly rounded root, the
-        # encoder's multiplies by ``d ** -0.5``: at width 72 the two disagree in
-        # most elements, so each half keeps its own.
-        if self.divide:
-            scores = scores / math.sqrt(self.channels_head)  # noqa: TID251 -- The reference's correctly rounded root; ``** 0.5`` goes through ``pow``, which need not round the same.
-        else:
-            scores = scores * cast(float, self.channels_head**-0.5)
-        context = torch.matmul(functional.softmax(scores, dim=-1), value)
-        context = context.transpose(1, 2).contiguous()
-        return self.out(context.reshape(*context.shape[:-2], -1))
-
-    def _heads(self, projected: Tensor) -> Tensor:
-        """Split ``[N, T, C]`` into ``[N, heads, T, channels_head]``."""
-        return projected.view(
-            *projected.shape[:-1],
-            self.num_heads,
-            self.channels_head,
-        ).transpose(1, 2)
-
-
-class _Block(nn.Module):
-    """Pre-norm attention then MLP, each added to the residual, optionally scaled."""
-
-    def __init__(
-        self,
-        *,
-        channels: int,
-        channels_mlp: int,
-        num_heads: int,
-        activation: TensorFn,
-        eps: float,
-        layer_scale: bool,
-    ) -> None:
-        super().__init__()
-        self.norm1 = LayerNorm.Config(channels, eps=eps, elementwise_affine=True).make()
-        self.attention = _Attention(
-            channels,
-            num_heads=num_heads,
-            divide=not layer_scale,
-        )
-        self.norm2 = LayerNorm.Config(channels, eps=eps, elementwise_affine=True).make()
-        self.mlp_in = _linear(channels, channels_mlp)
-        self.activation = activation
-        self.mlp_out = _linear(channels_mlp, channels)
-        self.scale1 = nn.Parameter(torch.ones(channels)) if layer_scale else None
-        self.scale2 = nn.Parameter(torch.ones(channels)) if layer_scale else None
-
-    @override
-    def forward(self, hidden: Tensor) -> Tensor:
-        attended = self.attention(self.norm1(hidden))
-        if self.scale1 is not None:
-            attended = attended * self.scale1
-        hidden = attended + hidden
-        expanded = self.mlp_out(self.activation(self.mlp_in(self.norm2(hidden))))
-        if self.scale2 is not None:
-            expanded = expanded * self.scale2
-        return expanded + hidden

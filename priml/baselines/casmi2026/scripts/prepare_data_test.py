@@ -346,14 +346,25 @@ def test_second_engine_commands_keep_explicit_prepared_asset_paths(
     ]
     _usage_error(monkeypatch, "second-library", "train.parquet", "--output", "o")
     _usage_error(monkeypatch, "second-pool", "train.parquet", "--output", "o")
-    pool = prepare_data._provided("prvsiyan/coconut-casmi26-candidates")
+    provided = Path(DATASET_ROOT) / "inputs/datasets/prvsiyan"
     flags = _parse("second-pool", "t.parquet", "--fingerprints", "f", "--output", "o")
-    assert flags.coconut == pool
-    assert flags.bio == prepare_data._provided("prvsiyan/chebi-lipidmaps-casmi26")
+    assert flags.coconut == provided / "coconut-casmi26-candidates"
+    assert flags.bio == provided / "chebi-lipidmaps-casmi26"
     assert (
         _parse("second-fingerprints", "t.parquet", "--output", "o").bits
-        == pool / "fp_bits.npy"
+        == provided / "coconut-casmi26-candidates/fp_bits.npy"
     )
+
+
+def test_help_prints_the_module_description_as_written(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        _run(monkeypatch, "--help")
+    assert error.value.code == 0
+    assert prepare_data.__doc__ is not None
+    assert prepare_data.__doc__.strip() in capsys.readouterr().out
 
 
 def test_derivations_command_retains_explicit_pairs_and_identity_input(

@@ -40,7 +40,8 @@ MMDiTGraft.Config(
         │   │               eps=1e-06,
         │   │               elementwise_affine=True,
         │   │               device=None,
-        │   │               dtype=None
+        │   │               dtype=None,
+        │   │               dtype_autocast=None
         │   │           ),
         │   │           share_qk_norm=False,
         │   │           norm_out=None,
@@ -49,7 +50,9 @@ MMDiTGraft.Config(
         │   │           proj_out=None,
         │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │           depth_index=((0, 1),),
-        │   │           attn_kernel=SdpaNaive.Config(),
+        │   │           attn_kernel=SdpaNaive.Config(
+        │   │               scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+        │   │           ),
         │   │           compiler=None
         │   │       ),
         │   │       ffn=SwiGLU.Config(
@@ -78,7 +81,8 @@ MMDiTGraft.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=True,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       norm2=RMSNorm.Config(
         │   │           channels_in=8,
@@ -86,7 +90,8 @@ MMDiTGraft.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=True,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       prenorm=True,
         │   │       checkpoint=False,
@@ -110,7 +115,8 @@ MMDiTGraft.Config(
         │               eps=1e-06,
         │               elementwise_affine=True,
         │               device=None,
-        │               dtype=None
+        │               dtype=None,
+        │               dtype_autocast=None
         │           ),
         │           Linear.Config(
         │               channels_in=8,
@@ -239,7 +245,8 @@ MMDiTGraft.Config(
         │       │   │           eps=1e-06,
         │       │   │           elementwise_affine=True,
         │       │   │           device=None,
-        │       │   │           dtype=None
+        │       │   │           dtype=None,
+        │       │   │           dtype_autocast=None
         │       │   │       ),
         │       │   │       share_qk_norm=False,
         │       │   │       norm_out=None,
@@ -280,7 +287,9 @@ MMDiTGraft.Config(
         │       │   norm_qk=None,
         │       │   share_qk_norm=True,
         │       │   norm_out=None,
-        │       │   attn_kernel=SdpaNaive.Config(),
+        │       │   attn_kernel=SdpaNaive.Config(
+        │       │       scale_logits=priml.model.attention.kernel.multiply_by_inverse_root
+        │       │   ),
         │       │   init_weight=priml.model.init.kaiming_uniform,
         │       │   depth_index=((0, 1),)
         │       ),
@@ -309,7 +318,8 @@ MMDiTGraft.Config(
         │       │               eps=1e-06,
         │       │               elementwise_affine=True,
         │       │               device=None,
-        │       │               dtype=None
+        │       │               dtype=None,
+        │       │               dtype_autocast=None
         │       │           ),
         │       │           share_qk_norm=False,
         │       │           norm_out=None,
@@ -325,7 +335,8 @@ MMDiTGraft.Config(
         │       │           eps=1e-06,
         │       │           elementwise_affine=True,
         │       │           device=None,
-        │       │           dtype=None
+        │       │           dtype=None,
+        │       │           dtype_autocast=None
         │       │       ),
         │       │       norm2=RMSNorm.Config(
         │       │           channels_in=8,
@@ -333,7 +344,8 @@ MMDiTGraft.Config(
         │       │           eps=1e-06,
         │       │           elementwise_affine=True,
         │       │           device=None,
-        │       │           dtype=None
+        │       │           dtype=None,
+        │       │           dtype_autocast=None
         │       │       ),
         │       │       ffn=SwiGLU.Config(
         │       │           channels_in=8,

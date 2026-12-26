@@ -1,5 +1,6 @@
 """Check batched generated episodes and the invalid-cell rule."""
 
+from collections.abc import Callable
 from typing import cast
 
 import dataclasses
@@ -13,6 +14,7 @@ import torch
 from priml.baselines.craftax.world_model.dream import Rollout, dream, invalid_cells
 from priml.baselines.craftax.world_model.engine import (
     Control,
+    Decision,
     Engine,
     Prefix,
     StartResult,
@@ -45,6 +47,64 @@ def test_dream_from_start_records_every_frame_and_decision() -> None:
         assert bool((logp <= 0).all())
     assert bool((rollout.frame_logp < 0).all())
     assert rollout.invalid.shape == (2, 4, 3)
+
+
+def test_a_rollout_holds_what_each_decision_generated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = Engine(
+        tiny_model(small_schema()),
+        rows=3,
+        t_max=16,
+        generator=torch.Generator().manual_seed(0),
+    )
+    decisions: list[Decision] = []
+    decide = functools.partial(_kept, engine.decide, decisions)
+    monkeypatch.setattr(engine, "decide", decide)
+    rollout = dream(engine, decisions=4)
+    for t, decision in enumerate(decisions):
+        outcome = engine.outcome(decision.job.tokens)
+        assert torch.equal(rollout.action[:, t].long(), decision.action)
+        assert torch.equal(rollout.reward[:, t].long(), outcome.reward)
+        assert torch.equal(rollout.done[:, t], outcome.done)
+        assert torch.equal(rollout.action_logp[:, t], decision.action_logp)
+        assert torch.equal(rollout.reward_logp[:, t], decision.job.logp[:, 0])
+        assert torch.equal(rollout.done_logp[:, t], decision.job.logp[:, 1])
+
+
+def test_a_rollouts_frames_are_its_starts_and_else_its_decisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = Engine(
+        tiny_model(small_schema()),
+        rows=3,
+        t_max=16,
+        generator=torch.Generator().manual_seed(0),
+    )
+    decisions: list[Decision] = []
+    starts: list[StartResult] = []
+    decide = functools.partial(_kept, engine.decide, decisions)
+    monkeypatch.setattr(engine, "decide", decide)
+    for name, step in (("start", engine.start), ("skip_start", engine.skip_start)):
+        monkeypatch.setattr(engine, name, functools.partial(_kept, step, starts))
+    rollout = dream(engine, decisions=4)
+    assert torch.equal(rollout.frame_logp[:, 0], starts[0].job.logp[:, 2:])
+    for t, (decision, begun) in enumerate(
+        zip(decisions, starts[1:], strict=True),
+        start=1,
+    ):
+        for row, began in enumerate(begun.started):
+            job = begun.job if began else decision.job
+            frame = engine.outcome(job.tokens)
+            assert torch.equal(rollout.frame_logp[row, t], job.logp[row, 2:])
+            assert torch.equal(rollout.cells[row, t].long(), frame.cells[row])
+            assert torch.equal(rollout.aux[row, t].long(), frame.aux[row])
+
+
+def _kept[T](step: Callable[[Control], T], results: list[T], control: Control) -> T:
+    """Run ``step``, keeping its result."""
+    results.append(step(control))
+    return results[-1]
 
 
 def test_a_rollout_moves_every_tensor_to_the_cpu() -> None:
@@ -199,6 +259,30 @@ def test_dream_reprefills_a_full_row_from_its_recorded_decisions(
     assert torch.equal(kept.cells[0], cells[count - keep : count + 1].long())
     assert torch.equal(kept.aux[0], aux[count - keep : count + 1].long())
     assert torch.equal(kept.actions[0], actions[count - keep : count])
+
+
+def test_a_dream_longer_than_its_window_never_runs_a_row_past_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = Engine(
+        tiny_model(small_schema()),
+        rows=1,
+        t_max=8,
+        generator=torch.Generator().manual_seed(0),
+    )
+    unending = functools.partial(row_zero_done, engine.control, done=False)
+    monkeypatch.setattr(engine, "control", unending)
+    lengths: list[int] = []
+    decide = engine.decide
+
+    def noting(control: Control) -> Decision:
+        decision = decide(control)
+        lengths.append(int(engine.state.length[0]))
+        return decision
+
+    monkeypatch.setattr(engine, "decide", noting)
+    dream(engine, decisions=9)
+    assert max(lengths) == 8
 
 
 def test_dream_feeds_a_policy_decoded_observations(

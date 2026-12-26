@@ -6,12 +6,15 @@ from types import SimpleNamespace
 from typing import Final, cast
 
 import argparse
+import platform
 import re
 import shutil
+import stat
 
 from treekle import from_plain, json_loads
 
 import pytest
+import torch
 
 from priml.baselines.oscillator import experiments
 from priml.baselines.oscillator.benchmark import ForecastStudy
@@ -33,9 +36,10 @@ def test_smoke_run_writes_configs_records_and_provenance(
     assert isinstance(smoke.method, DLinearForecast.Config)
     smoke.method.updates = 1
     monkeypatch.setattr(experiments, "exp_smoke", lambda: smoke)
-    directory = tmp_path / "run"
+    directory = tmp_path / "nested" / "run"
     argv = ["--directory", str(directory), "--experiments", "exp_smoke", "--seeds", "7"]
     assert comparison.main(argv) == 0
+    assert not directory.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH)
     labels = [f"{case}-exp_smoke-7" for case in ("matched", "mismatched")]
     assert sorted(path.name for path in directory.iterdir()) == sorted(
         [f"{label}.{suffix}" for label in labels for suffix in ("json", "txt")]
@@ -44,11 +48,19 @@ def test_smoke_run_writes_configs_records_and_provenance(
     report = json_loads((directory / "comparison.json").read_text(), dict[str, object])
     assert report["experiments"] == ["exp_smoke"]
     assert report["seeds"] == [7]
-    assert isinstance(report["torch"], str)
+    assert report["python"] == platform.python_version()
+    assert report["platform"] == platform.platform()
+    assert report["torch"] == str(torch.__version__)
+    assert report["torch_threads"] == torch.get_num_threads()
     assert report["git_head"] == "rev-parse HEAD"
     assert report["git_status"] == "status --short"
     runs = from_plain(report["runs"], list[dict[str, object]])
     assert [run["case"] for run in runs] == ["matched", "mismatched"]
+    for run in runs:
+        elapsed = run["elapsed_seconds"]
+        assert isinstance(elapsed, float)
+        assert 0 <= elapsed < 60
+    assert "sample_seed=606" in (directory / f"{labels[1]}.txt").read_text()
     assert runs[0] == json_loads(
         (directory / f"{labels[0]}.json").read_text(),
         dict[str, object],
@@ -57,6 +69,7 @@ def test_smoke_run_writes_configs_records_and_provenance(
     assert "priml/baselines/oscillator/scripts/comparison.py" in hashes
     assert "priml/baselines/etth1/model.py" in hashes
     assert "priml/train/train_step.py" in hashes
+    assert "priml/baselines/oscillator/scripts/prepare_assets.py" in hashes
     assert capsys.readouterr().out.splitlines() == [
         *(f"Finished {label}" for label in labels),
         str(directory / "comparison.json"),
@@ -99,10 +112,8 @@ def test_every_case_seed_and_recipe_is_run_labelled_and_recorded(
     assert all(run["reference_cubic"] == 0.0 for run in runs[:4])
     assert all(run["reference_cubic"] == 0.4 for run in runs[4:])
     assert report["git_head"] == "rev-parse HEAD"
-    assert [call[1:] for call in calls] == [
-        ["rev-parse", "HEAD"],
-        ["status", "--short"],
-    ]
+    git = shutil.which("git")
+    assert calls == [[git, "rev-parse", "HEAD"], [git, "status", "--short"]]
     assert "seed=8," in (directory / "mismatched-exp000-8.txt").read_text()
 
 
@@ -199,6 +210,12 @@ def test_cli_defaults_name_the_pilot_recipes_and_seeds() -> None:
     assert flags.seeds == [2021, 2022, 2023]
     assert flags.data_seed_offsets == [0]
     assert flags.cases == ["matched", "mismatched"]
+    assert flags.directory == Path("/opt/scratch/artifacts/oscillator/pilot")
+    chosen = ["--directory", "run", "--cases", "matched"]
+    flags = cast(comparison._Flags, parser.parse_args(chosen))
+    assert (flags.directory, flags.cases) == (Path("run"), ["matched"])
+    with pytest.raises(SystemExit, match="2"):
+        parser.parse_args(["--cases", "other"])
 
 
 def test_cli_can_run_only_the_requested_simulator_case(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from priml.math.quantization.nearest import dequantize, midpoints, quantize
+from priml.testing.devices import fake_accelerator
 
 
 def test_midpoints_of_finite_levels_never_overflow() -> None:
@@ -40,6 +41,17 @@ def test_quantize_and_dequantize_apply_one_table_per_row() -> None:
         [0.0, 2.0, 1.0],
         [10.0, 30.0, 30.0],
     ]
+
+
+def test_a_host_table_codes_values_on_an_accelerator() -> None:
+    levels = torch.tensor([[0.0, 1.0, 2.0], [10.0, 20.0, 30.0]])
+    with fake_accelerator("nearest-level coding") as device:
+        indices = quantize(
+            torch.ones(2, 4, device=device),
+            thresholds=midpoints(levels),
+        )
+        assert indices.device.type == "cuda"
+        assert dequantize(indices, levels=levels).device.type == "cuda"
 
 
 if __name__ == "__main__":

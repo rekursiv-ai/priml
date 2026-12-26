@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import sys
 
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from types import ModuleType
+    from importlib.machinery import ModuleSpec
 
 
 @contextmanager
@@ -57,9 +57,11 @@ def import_isolation() -> Generator[None]:
         sys.path = path
 
 
-def _reachable(module: ModuleType, roots: tuple[Path, ...]) -> bool:
+# ``sys.modules`` may hold what is no module: ``None`` blocks an import, and a test
+# may bind any object as a fake.
+def _reachable(module: object, roots: tuple[Path, ...]) -> bool:
     """Report whether ``module`` is built in or loaded from beneath ``roots``."""
-    spec = module.__spec__
+    spec = cast("ModuleSpec | None", getattr(module, "__spec__", None))
     if spec is None:
         return False
     if spec.origin in {"built-in", "frozen"}:

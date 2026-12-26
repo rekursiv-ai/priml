@@ -47,11 +47,20 @@ def test_empty_correction_matches_original_bit_for_bit() -> None:
     )
 
 
-def test_extra_drag_is_applied_inside_the_integrator() -> None:
+def test_a_zero_strength_correction_is_allowed_and_adds_no_force() -> None:
+    states = torch.tensor([[0.3, -0.2], [-0.8, 0.5], [1.1, 0.4]])
+    cfg = CorrectedOscillator.Config()
+    plain = cfg.make().forecast(states, steps=4)
+    cfg.corrections = [WeightedForce.Config(coefficient=0.0)]
+    assert torch.equal(cfg.make().forecast(states, steps=4), plain)
+
+
+def test_extra_drag_and_spring_are_applied_inside_the_integrator() -> None:
     cfg = CorrectedOscillator.Config()
     cfg.substeps = 1
     cfg.corrections = [
         WeightedForce.Config(term=PowerForce.Config(axis=1, power=2), coefficient=0.3),
+        WeightedForce.Config(term=PowerForce.Config(axis=0, power=3), coefficient=0.7),
     ]
     model = cfg.make()
     states = torch.tensor([[0.3, -0.2], [-0.8, 0.5], [1.1, 0.4]])
@@ -60,6 +69,7 @@ def test_extra_drag_is_applied_inside_the_integrator() -> None:
         -cfg.stiffness * position
         - cfg.damping * velocity
         - 0.3 * velocity * velocity.abs()
+        - 0.7 * position**3
     )
     next_velocity = velocity + cfg.step_size * force
     next_position = position + cfg.step_size * next_velocity

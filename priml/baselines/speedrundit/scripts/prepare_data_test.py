@@ -6,7 +6,7 @@ from dataclasses import field
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Final, override
+from typing import Final, TypedDict, override
 from unittest.mock import Mock
 
 import hashlib
@@ -28,7 +28,11 @@ from priml.baselines.speedrundit.corpus import (
     save_stored,
 )
 from priml.baselines.speedrundit.data import PairedImageLatentDataset
-from priml.baselines.speedrundit.latent_codec import FloatCodec, ScalarTableCodec
+from priml.baselines.speedrundit.latent_codec import (
+    FloatCodec,
+    LatentCodec,
+    ScalarTableCodec,
+)
 from priml.baselines.speedrundit.scripts import prepare_data
 from priml.model.ae.distribution import PointMass
 from priml.model.ae.invae import INVAE
@@ -80,7 +84,11 @@ def test_center_crop_resizes_short_axis_and_centers_both_axes() -> None:
 
 @pytest.mark.parametrize(
     ("source_size", "resized_size", "crop_box"),
-    [((14, 8), (7, 4), (1, 0, 5, 4)), ((8, 14), (4, 7), (0, 1, 4, 5))],
+    [
+        ((14, 8), (7, 4), (1, 0, 5, 4)),
+        ((8, 14), (4, 7), (0, 1, 4, 5)),
+        ((8, 16), (4, 8), (0, 2, 4, 6)),
+    ],
 )
 def test_center_crop_floors_odd_center_offsets(
     source_size: tuple[int, int],
@@ -101,6 +109,23 @@ def test_images_are_center_cropped_to_the_autoencoder_size(tmp_path: Path) -> No
         assert image.size == (_SIZE, _SIZE)
 
 
+def test_a_grayscale_image_is_read_as_rgb_new_or_stored(tmp_path: Path) -> None:
+    gray = Image.new("L", (_SIZE, _SIZE), 90)
+    gray.save(tmp_path / "gray.png")
+    record = prepare_data.Record(
+        source=str(tmp_path / "gray.png"),
+        label=0,
+        stem="00000000",
+    )
+    stored = tmp_path / "stored" / "images" / "00000" / "img00000000.png"
+    stored.parent.mkdir(parents=True)
+    gray.save(stored)
+    for root in (tmp_path / "new", tmp_path / "stored"):
+        [(_, images)] = prepare_data.batches([record], root, size=_SIZE, batch_size=2)
+        # ``batches`` yields the one record as a batch of one square RGB image.
+        assert torch.equal(images, torch.full((1, 3, _SIZE, _SIZE), 90).byte())
+
+
 def test_a_rerun_keeps_what_is_already_encoded(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=2)
     config = _source(tmp_path)
@@ -119,6 +144,45 @@ def test_a_second_corpus_reuses_the_shared_images(tmp_path: Path) -> None:
     prepare_data.prepare(other, imagenet=raw, device="cpu")
     assert image.stat().st_mtime_ns == before
     assert len(other.make()) == 2
+
+
+def test_receipt_details_state_how_the_corpus_was_made(tmp_path: Path) -> None:
+    raw = _imagenet(tmp_path, count=3)
+    config = _source(tmp_path, seed=11)
+    prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2, limit=2)
+    assert _receipt(config)["details"] == {
+        "provenance": "encoded",
+        "preparation": {"seed": 11, "batch_size": 2},
+        "fit": None,
+        "images": {
+            "source": str(raw.resolve()),
+            "split": "train",
+            "selected": 2,
+            "resolution": _SIZE,
+            "crop": "adm_center_crop",
+        },
+        "encoding": {"device": "cpu", "torch": torch.__version__, "newly_encoded": 2},
+        "error": {"mse": 0.0, "max_abs": 0.0, "saturated_fraction": 0.0},
+    }
+
+
+def test_receipt_error_pools_every_stored_latent(tmp_path: Path) -> None:
+    config = _source(tmp_path, codec=ScalarTableCodec.Config(num_fit_images=1))
+    raw = _imagenet(tmp_path, count=3)
+    prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2)
+    dataset = config.make()
+    samples = [dataset[index] for index in range(3)]
+    encoded = _MeanAutoencoder.Config().make()(
+        torch.stack([s["image"] for s in samples]),
+    )
+    error = (torch.stack([s["latent"] for s in samples]) - encoded).double()
+    assert _receipt(config)["details"]["error"] == pytest.approx(
+        {
+            "mse": float(error.square().mean()),
+            "max_abs": float(error.abs().max()),
+            "saturated_fraction": float((error != 0).double().mean()),
+        },
+    )
 
 
 def test_receipt_records_the_producers_and_error(tmp_path: Path) -> None:
@@ -167,12 +231,18 @@ def _interrupted(*args: object, **kwargs: object) -> None:
     raise OSError("interrupted")
 
 
+@pytest.mark.parametrize(
+    "codec",
+    [FloatCodec.Config(), ScalarTableCodec.Config(num_fit_images=2)],
+    ids=["float", "fitted"],
+)
 def test_an_interrupted_preparation_never_loads_as_a_finished_corpus(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    codec: Makeable[LatentCodec],
 ) -> None:
     raw = _imagenet(tmp_path, count=6)
-    config = _source(tmp_path)
+    config = _source(tmp_path, codec=codec)
     prepare_data.prepare(config, imagenet=raw, device="cpu", limit=2)
     saves: list[Path] = []
     with monkeypatch.context() as scoped:
@@ -233,14 +303,69 @@ def test_a_limited_run_fits_the_table_on_the_whole_source(tmp_path: Path) -> Non
     assert tables[0] == tables[1]
 
 
-def test_a_rerun_keeps_the_fit_record(tmp_path: Path) -> None:
+def test_a_rerun_keeps_the_fit_and_error_records(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=3)
     config = _source(tmp_path, codec=ScalarTableCodec.Config(num_fit_images=2))
     prepare_data.prepare(config, imagenet=raw, device="cpu")
-    fit = from_plain(_receipt(config)["details"], dict[str, object])["fit"]
+    first = _receipt(config)["details"]
     prepare_data.prepare(config, imagenet=raw, device="cpu")
-    assert from_plain(_receipt(config)["details"], dict[str, object])["fit"] == fit
-    assert from_plain(fit, dict[str, object])["num_images"] == 2
+    second = _receipt(config)["details"]
+    chosen = ",".join(map(str, prepare_data.fit_sample_indices(3, num_images=2)))
+    assert first["fit"] == {
+        "num_images": 2,
+        "indices_sha256": hashlib.sha256(chosen.encode()).hexdigest(),
+    }
+    assert (second["fit"], second["error"]) == (first["fit"], first["error"])
+
+
+def test_fitting_and_encoding_run_on_the_named_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    autoencoder = _RecordingAutoencoder()
+    monkeypatch.setattr(_MeanAutoencoder.Config, "make", Mock(return_value=autoencoder))
+    prepare_data.prepare(
+        _source(tmp_path, codec=ScalarTableCodec.Config(num_fit_images=1)),
+        imagenet=_imagenet(tmp_path, count=2),
+        device="meta",
+    )
+    assert autoencoder.devices["encode"] == {"meta"}
+
+
+def test_the_fit_and_each_window_draw_from_the_seed_and_their_first_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    autoencoder = _RecordingAutoencoder()
+    monkeypatch.setattr(_MeanAutoencoder.Config, "make", Mock(return_value=autoencoder))
+    prepare_data.prepare(
+        _source(tmp_path, seed=7, codec=ScalarTableCodec.Config(num_fit_images=1)),
+        imagenet=_imagenet(tmp_path, count=3),
+        device="cpu",
+        batch_size=2,
+    )
+    assert autoencoder.seeds == [7, 7 + 0, 7 + 2]
+
+
+def test_a_corpus_seed_draws_the_autoencoder_s_random_weights(tmp_path: Path) -> None:
+    raw = _imagenet(tmp_path, count=1)
+    first = _source(tmp_path / "first", seed=1, sample=False)
+    second = _source(tmp_path / "second", seed=2, sample=False)
+    first.autoencoder = tiny()
+    second.autoencoder = first.autoencoder.copy_tree()
+    for config in (first, second):
+        prepare_data.prepare(config, imagenet=raw, device="cpu")
+    assert not torch.equal(first.make()[0]["latent"], second.make()[0]["latent"])
+
+
+def test_a_sampled_corpus_stores_draws_and_not_modes(tmp_path: Path) -> None:
+    raw = _imagenet(tmp_path, count=1)
+    drawn, mode = _source(tmp_path / "drawn"), _source(tmp_path / "mode", sample=False)
+    drawn.autoencoder = tiny()
+    mode.autoencoder = drawn.autoencoder.copy_tree()
+    for config in (drawn, mode):
+        prepare_data.prepare(config, imagenet=raw, device="cpu")
+    assert not torch.equal(drawn.make()[0]["latent"], mode.make()[0]["latent"])
 
 
 def test_latents_of_the_wrong_shape_are_refused_before_publication(
@@ -368,6 +493,30 @@ def test_shared_images_accept_the_same_source_at_another_path(tmp_path: Path) ->
     assert prepare_data.prepare(other, imagenet=second, device="cpu") == 2
 
 
+def test_an_image_source_is_named_by_its_catalog_and_crop(tmp_path: Path) -> None:
+    """``source.json`` persists this, so a change orphans every existing corpus."""
+    listed = [
+        prepare_data.Record(source=str(tmp_path / name), label=label, stem="unused")
+        for name, label in (("train/a/1.JPEG", 3), ("train/b/2.JPEG", 5))
+    ]
+    identity = prepare_data.image_source_identity(tmp_path, listed, size=_SIZE)
+    assert identity == {
+        "records_sha256": hashlib.sha256(
+            b"train/a/1.JPEG:3\ntrain/b/2.JPEG:5",
+        ).hexdigest(),
+        "resolution": _SIZE,
+        "crop": "adm_center_crop",
+    }
+
+
+def test_a_corpus_root_not_made_yet_is_bound_to_its_source(tmp_path: Path) -> None:
+    root = tmp_path / "corpora" / "new"
+    prepare_data.ensure_image_source(root, identity={"resolution": 4})
+    prepare_data.ensure_image_source(root, identity={"resolution": 4})
+    with pytest.raises(CorpusMismatchError, match="resolution"):
+        prepare_data.ensure_image_source(root, identity={"resolution": 5})
+
+
 def test_crops_that_record_no_source_are_refused_until_adopted(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=2)
     config = _source(tmp_path)
@@ -492,14 +641,14 @@ def test_main_hands_the_experiment_corpus_to_the_preparer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    called: list[tuple[PairedImageLatentDataset.Config, Path]] = []
+    called: list[tuple[PairedImageLatentDataset.Config, Path, dict[str, object]]] = []
 
     def fake(
         config: PairedImageLatentDataset.Config,
         imagenet: Path,
-        **_: object,
+        **options: object,
     ) -> int:
-        called.append((config, imagenet))
+        called.append((config, imagenet, options))
         return 0
 
     raw = tmp_path / "raw"
@@ -508,12 +657,16 @@ def test_main_hands_the_experiment_corpus_to_the_preparer(
     monkeypatch.setattr(prepare_data, "prepare", fake)
     monkeypatch.setattr(
         "sys.argv",
-        ["prepare_data", "--source", str(raw), "--directory", str(tmp_path / "c")],
+        [
+            *("prepare_data", "--source", str(raw), "--directory", str(tmp_path / "c")),
+            *("--device", "cpu", "--batch-size", "3", "--limit", "2"),
+        ],
     )
     assert prepare_data.main() == 0
-    config, source = called[0]
+    config, source, options = called[0]
     assert source == raw
     assert Path(config.working_dir) == tmp_path / "c"
+    assert options == {"device": "cpu", "batch_size": 3, "limit": 2}
 
 
 def test_main_refuses_a_partial_imagenet_before_preparing(
@@ -579,6 +732,23 @@ def test_main_records_a_receipt_without_encoding(
     assert called == [(tmp_path / "c", None)]
     assert capsys.readouterr().out == "5\n"
     prepare.assert_not_called()
+
+
+def test_main_binds_a_receipt_s_crops_to_the_named_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = tmp_path / "raw"
+    for synset in _two_synsets(monkeypatch):
+        (raw / "train" / synset).mkdir(parents=True)
+    record = Mock(return_value=5)
+    monkeypatch.setattr(prepare_data, "record_receipt", record)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prepare_data", "--receipt-only", "--source", str(raw), "--directory", "c"],
+    )
+    assert prepare_data.main() == 0
+    assert record.call_args.kwargs == {"imagenet": raw}
 
 
 def test_receipt_only_needs_the_latent_directory(tmp_path: Path) -> None:
@@ -689,6 +859,27 @@ class _MeanAutoencoder(nn.Module):
         return self.encode(image).mode()
 
 
+class _RecordingAutoencoder(_MeanAutoencoder):
+    """Returns host zeros, recording where each call ran and the seed it drew from."""
+
+    def __init__(self) -> None:
+        super().__init__(_MeanAutoencoder.Config())
+        self.weight = nn.Parameter(torch.zeros(2))
+        self.devices: dict[str, set[str]] = {"encode": set(), "decode": set()}
+        self.seeds: list[int] = []
+
+    @override
+    def encode(self, image: Tensor, /) -> PointMass:
+        self.devices["encode"] |= {self.weight.device.type, image.device.type}
+        self.seeds.append(torch.initial_seed())
+        return PointMass(torch.zeros(image.shape[0], 4, *_GRID))
+
+    @override
+    def decode(self, latent: Tensor, /) -> Tensor:
+        self.devices["decode"] |= {self.weight.device.type, latent.device.type}
+        return torch.zeros(latent.shape[0], 3, _SIZE, _SIZE)
+
+
 def _gradient(size: tuple[int, int]) -> Image.Image:
     """Return an RGB image whose every pixel differs, so a misplaced crop shows."""
     image = Image.new("RGB", size)
@@ -737,9 +928,19 @@ def _source(root: Path, **fields: object) -> PairedImageLatentDataset.Config:
     return config
 
 
-def _receipt(config: PairedImageLatentDataset.Config) -> dict[str, object]:
+def _receipt(config: PairedImageLatentDataset.Config) -> _Receipt:
     path = Path(config.working_dir) / config.latent_subdir / RECEIPT
-    return json_loads(path.read_text(), dict[str, object])
+    return json_loads(path.read_text(), _Receipt)
+
+
+class _Receipt(TypedDict):
+    """The file ``write_receipt`` leaves beside a corpus."""
+
+    format: int
+    identity: dict[str, object]
+    config: dict[str, str]
+    suggested_latent_norm: str
+    details: dict[str, object]
 
 
 if __name__ == "__main__":

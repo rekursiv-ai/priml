@@ -43,6 +43,7 @@ from priml.baselines.rsna_knee.train_loop import (
     selected_series,
     split_studies,
     verify_inventory,
+    verify_members,
 )
 from priml.metrics.roc_auc import MacroRocAuc
 from priml.runtime import SingleProcess
@@ -160,6 +161,38 @@ def test_inventory_rejects_a_receipt_without_an_object_schema(tmp_path: Path) ->
         )
 
 
+def test_a_member_longer_than_one_read_verifies(tmp_path: Path) -> None:
+    # `verify_members` reads 2**20 bytes at a time; a shorter file checks one read.
+    row = _write_member(tmp_path / "series/a.dcm", payload=bytes(2**20 + 1))
+    verify_members(tmp_path, members={"series/a.dcm": row}, selected={Path("series")})
+
+
+@pytest.mark.parametrize("wrong", ["bytes", "crc32", "sha256"])
+def test_a_member_must_match_every_recorded_identity(
+    tmp_path: Path,
+    wrong: str,
+) -> None:
+    row = _write_member(tmp_path / "series/a.dcm", payload=b"pixels")
+    row[wrong] = "0"
+    with pytest.raises(ValueError, match="member differs"):
+        verify_members(
+            tmp_path,
+            members={"series/a.dcm": row},
+            selected={Path("series")},
+        )
+
+
+def _write_member(path: Path, *, payload: bytes) -> dict[str, str]:
+    """Write one series member; return its inventory row."""
+    path.parent.mkdir()
+    path.write_bytes(payload)
+    return {
+        "bytes": str(len(payload)),
+        "crc32": str(zlib.crc32(payload)),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
 def _skip_flush(descriptor: int) -> None:
     del descriptor
 
@@ -232,6 +265,23 @@ def test_normalization_clips_intensity_and_handles_constant_slices() -> None:
     ).all()
 
 
+def test_normalization_clips_at_the_quantiles_resizes_then_standardizes() -> None:
+    config = DicomPreparation.Config(size=4)
+    config.lower, config.upper = 0.25, 0.75
+    config.mean, config.std = (0.5, 0.25, 0.0), (0.5, 0.25, 2.0)
+    image = torch.tensor([[2.0, 4.0], [6.0, 8.0]], dtype=torch.float64)
+    scaled = (image.clamp(3.5, 6.5) - 3.5) / (6.5 - 3.5)
+    bilinear = torch.tensor(
+        [[1, 0], [0.75, 0.25], [0.25, 0.75], [0, 1]],
+        dtype=torch.float64,
+    )
+    resized = bilinear @ scaled @ bilinear.T
+    torch.testing.assert_close(
+        normalize_slice(image, config=config),
+        torch.stack([(resized - 0.5) / 0.5, (resized - 0.25) / 0.25, resized / 2]),
+    )
+
+
 @pytest.mark.parametrize("patient", ["P1", ""])
 @pytest.mark.parametrize("image_tree", ["train_images", "train_series"])
 @pytest.mark.parametrize("suffix", [".dcm", ".DCM", ".dCm"])
@@ -255,6 +305,7 @@ def test_cold_rendering_reads_headers_and_pixels(
     result = config.make().run()
     # DicomPreparation.run emits RGB and a fixed square image bag.
     assert result.media.shape == (2, 6, 3, 5, 5)
+    assert result.labels == {"gold": [0.0, 1.0] * 6, "other": [1.0, 0.0] * 6}
     assert result.groups == {
         uid: "patient:P1" if patient else f"study:{uid}" for uid in ("gold", "other")
     }
@@ -266,6 +317,45 @@ def test_cold_rendering_reads_headers_and_pixels(
             config=DicomPreparation.Config(size=5),
         ),
     )
+
+
+def test_cold_rendering_spans_a_series_in_acquisition_order(tmp_path: Path) -> None:
+    config = _raw_fixture(tmp_path)
+    config.planes = ["Sagittal"]
+    directory = tmp_path / "train_images/gold/series"
+    directory.mkdir(parents=True)
+    frames = {
+        instance: dicom_file(
+            np.roll(np.arange(15, dtype=np.uint16), 4 * instance).reshape(3, 5),
+            position=(0.0, 0.0, 0.0),
+            instance=instance,
+        )
+        for instance in range(3)
+    }
+    for name, instance in (("a", 1), ("b", 2), ("c", 0)):
+        (directory / f"{name}.dcm").write_bytes(frames[instance])
+    _publish_inventory(config)
+    expected = [normalize_slice(_pixels(frames[i]), config=config) for i in (0, 2)]
+    assert torch.equal(config.make().run().media[0], torch.stack(expected))
+
+
+def test_one_file_without_a_patient_leaves_the_identities_incomplete(
+    tmp_path: Path,
+) -> None:
+    config = _raw_fixture(tmp_path)
+    with (tmp_path / "train.csv").open("a") as handle:
+        csv.writer(handle).writerow(["other", *([1, 0] * 6)])
+    with (tmp_path / "train_series.csv").open("a") as handle:
+        csv.writer(handle).writerow(["other", "series", "Sagittal"])
+    for uid, patients in (("gold", ("P1", "")), ("other", ("P2", "P2"))):
+        directory = tmp_path / "train_images" / uid / "series"
+        directory.mkdir(parents=True)
+        for name, patient in zip("ab", patients, strict=True):
+            (directory / f"{name}.dcm").write_bytes(_payload(patient))
+    _publish_inventory(config)
+    result = config.make().run()
+    assert result.groups == {"gold": "patient:P1", "other": "patient:P2"}
+    assert not result.patient_ids_complete
 
 
 def test_cold_rendering_refuses_missing_pixels_and_planes(tmp_path: Path) -> None:
@@ -771,7 +861,7 @@ def test_export_writes_exact_weights_holdout_rows_and_split(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     ("gpus", "name"),
-    [(0, ""), (2, "H200"), (1, "T4"), (1, "H200")],
+    [(0, ""), (2, "H200"), (1, "T4"), (1, "H200"), (1, "NVIDIA H100 PCIe")],
 )
 def test_gpu_qualification_checks_actual_device_and_hardware(
     monkeypatch: pytest.MonkeyPatch,
@@ -785,7 +875,7 @@ def test_gpu_qualification_checks_actual_device_and_hardware(
         return name
 
     monkeypatch.setattr(torch.cuda, "get_device_name", get_name)
-    if gpus == 1 and name == "H200":
+    if gpus == 1 and name != "T4":
         assert qualifying_gpu(torch.device("cuda")) == name
     else:
         with pytest.raises(ValueError, match="requires"):

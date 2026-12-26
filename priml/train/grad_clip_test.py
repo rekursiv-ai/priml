@@ -265,11 +265,13 @@ def test_global_norm_clip_rejects_a_negative_or_nan_ceiling(max_norm: float) -> 
 
 
 @pytest.mark.parametrize("max_norm", [1.0, math.inf])
+@pytest.mark.parametrize("requested", [None, False, True])
 def test_global_norm_clip_forwards_foreach(
     monkeypatch: pytest.MonkeyPatch,
     max_norm: float,
+    requested: bool | None,
 ) -> None:
-    """``foreach=None`` reaches torch on both paths, so MPS can run either one."""
+    """The choice reaches torch on both paths, so MPS can run either one."""
     seen: list[bool | None] = []
 
     def get_total_norm(
@@ -285,11 +287,11 @@ def test_global_norm_clip_forwards_foreach(
     monkeypatch.setattr(torch.nn.utils, "get_total_norm", get_total_norm)
     config = GlobalNormClip.Config()
     config.max_norm = max_norm
-    config.foreach = None
+    config.foreach = requested
 
     config.make()(_random_grad_params(seed=1))
 
-    assert seen == [None]
+    assert seen == [requested]
 
 
 @pytest.fixture

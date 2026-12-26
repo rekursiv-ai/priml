@@ -40,7 +40,8 @@ Qwen3MMDiTGraft.Config(
         │   │               eps=1e-06,
         │   │               elementwise_affine=True,
         │   │               device=None,
-        │   │               dtype=None
+        │   │               dtype=None,
+        │   │               dtype_autocast=None
         │   │           ),
         │   │           share_qk_norm=False,
         │   │           norm_out=None,
@@ -78,7 +79,8 @@ Qwen3MMDiTGraft.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=True,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       norm2=RMSNorm.Config(
         │   │           channels_in=8,
@@ -86,7 +88,8 @@ Qwen3MMDiTGraft.Config(
         │   │           eps=1e-06,
         │   │           elementwise_affine=True,
         │   │           device=None,
-        │   │           dtype=None
+        │   │           dtype=None,
+        │   │           dtype_autocast=None
         │   │       ),
         │   │       prenorm=True,
         │   │       checkpoint=False,
@@ -110,7 +113,8 @@ Qwen3MMDiTGraft.Config(
         │               eps=1e-06,
         │               elementwise_affine=True,
         │               device=None,
-        │               dtype=None
+        │               dtype=None,
+        │               dtype_autocast=None
         │           ),
         │           Linear.Config(
         │               channels_in=8,
@@ -224,7 +228,8 @@ Qwen3MMDiTGraft.Config(
         │       │   │           eps=1e-06,
         │       │   │           elementwise_affine=True,
         │       │   │           device=None,
-        │       │   │           dtype=None
+        │       │   │           dtype=None,
+        │       │   │           dtype_autocast=None
         │       │   │       ),
         │       │   │       share_qk_norm=False,
         │       │   │       norm_out=None,
@@ -294,7 +299,8 @@ Qwen3MMDiTGraft.Config(
         │       │               eps=1e-06,
         │       │               elementwise_affine=True,
         │       │               device=None,
-        │       │               dtype=None
+        │       │               dtype=None,
+        │       │               dtype_autocast=None
         │       │           ),
         │       │           share_qk_norm=False,
         │       │           norm_out=None,
@@ -310,7 +316,8 @@ Qwen3MMDiTGraft.Config(
         │       │           eps=1e-06,
         │       │           elementwise_affine=True,
         │       │           device=None,
-        │       │           dtype=None
+        │       │           dtype=None,
+        │       │           dtype_autocast=None
         │       │       ),
         │       │       norm2=RMSNorm.Config(
         │       │           channels_in=8,
@@ -318,7 +325,8 @@ Qwen3MMDiTGraft.Config(
         │       │           eps=1e-06,
         │       │           elementwise_affine=True,
         │       │           device=None,
-        │       │           dtype=None
+        │       │           dtype=None,
+        │       │           dtype_autocast=None
         │       │       ),
         │       │       ffn=SwiGLU.Config(
         │       │           channels_in=8,

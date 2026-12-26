@@ -7,6 +7,7 @@ from functools import partial
 from typing import Protocol, cast, override
 
 import logging
+import math
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -159,7 +160,11 @@ class SelectiveActivationCheckpointing:
         self.reentrant = config.reentrant
         self.checkpoint_fn = config.checkpoint_fn
 
-        if self.checkpoint_fraction < 0 or self.checkpoint_fraction > 1:
+        if (
+            math.isnan(self.checkpoint_fraction)
+            or self.checkpoint_fraction < 0
+            or self.checkpoint_fraction > 1
+        ):
             raise ValueError(
                 f"checkpoint_fraction must be in [0, 1], got {self.checkpoint_fraction}",
             )
@@ -385,6 +390,11 @@ class QuantizedModuleActivationStorage:
 
     def _wrap_conv2d(self, module: torch.nn.Conv2d) -> None:
         """Wrap Conv2d with quantized activation storage."""
+        if module.padding_mode != "zeros" and module.padding not in {(0, 0), "valid"}:
+            raise ValueError(
+                "Quantized Conv2d pads with zeros, not "
+                f"padding_mode={module.padding_mode!r}.",
+            )
 
         class QuantizedConv2dFunction(torch.autograd.Function):
             @classmethod
@@ -426,7 +436,7 @@ class QuantizedModuleActivationStorage:
                     ctx.quantized = False
 
                 ctx.stride = stride
-                ctx.padding = padding
+                ctx.padding = (0, 0) if padding == "valid" else padding
                 ctx.dilation = dilation
                 ctx.groups = groups
                 ctx.input_dtype = input.dtype

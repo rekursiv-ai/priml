@@ -1,5 +1,6 @@
 """Tests for the ETTh1 training step."""
 
+from functools import partial
 from pathlib import Path
 from typing import Final, cast
 
@@ -85,7 +86,7 @@ def test_unsupported_controls_fail_before_training(name: str, value: object) -> 
     cfg = tiny_config()
     setattr(cfg, name, value)
     before = torch.get_rng_state()
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=rf"does not support {name}\."):
         cfg.make()
     assert torch.equal(before, torch.get_rng_state())
 
@@ -134,6 +135,7 @@ def test_worsening_validation_stops_after_patience(tmp_path: Path) -> None:
     cfg.patience = 2
     loop = cfg.make()
     try:
+        assert loop.bad_validation_epochs == 0
         for value in (0.5, 0.6):
             loop._publish_eval_metrics(
                 {"total_loss": value},
@@ -157,6 +159,36 @@ def test_worsening_validation_stops_after_patience(tmp_path: Path) -> None:
     finally:
         loop._training = False
         loop.close()
+
+
+def test_a_patience_of_one_stops_at_the_first_worse_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _loop_config(tmp_path)
+    cfg.max_epochs = 3
+    cfg.patience = 1
+    loop = cfg.make()
+    losses = iter([{"total_loss": loss} for loss in (0.5, 0.6, 0.7)])
+    monkeypatch.setattr(loop, "eval", partial(next, losses))
+    loop.train()
+    assert loop.validation_losses == [0.5, 0.6]
+
+
+@pytest.mark.parametrize(("cadence", "validations"), [(2, 5 // 2 + 1), (5, 1)])
+def test_a_step_cadence_adds_validations_within_an_epoch_but_not_at_its_end(
+    tmp_path: Path,
+    cadence: int,
+    validations: int,
+) -> None:
+    cfg = _loop_config(tmp_path)
+    cfg.max_epochs = 1
+    cfg.num_steps_eval = cadence
+    cfg.patience = 10
+    loop = cfg.make()
+    loop.train()
+    assert loop.step.global_step == 5
+    assert len(loop.validation_losses) == validations
 
 
 def test_failed_epoch_validation_saves_before_raising(

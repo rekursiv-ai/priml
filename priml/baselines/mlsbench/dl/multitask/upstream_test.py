@@ -12,7 +12,7 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, cast, override
 from unittest import mock
 
 import sys
@@ -30,7 +30,8 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
-from priml.testing.golden import read_tensors
+from priml.baselines.mlsbench.dl.vision.testing import Recording
+from priml.testing.golden import read_tensors, rng_fingerprint
 
 
 if TYPE_CHECKING:
@@ -191,7 +192,8 @@ class MultiTaskLoss(nn.Module):
 EDITED: Final = {
     "uncertainty": LOSS.replace(
         "super().__init__()\n",
-        "super().__init__()\n        self.log_vars = nn.Parameter(torch.zeros(2))\n",
+        "super().__init__()\n"
+        "        self.log_vars = nn.Parameter(torch.zeros(num_tasks))\n",
     ).replace(
         "return fine_loss + coarse_loss",
         "return fine_loss * torch.exp(-self.log_vars[0]) + coarse_loss",
@@ -268,6 +270,13 @@ def test_main_is_traced_for_every_epoch_with_the_combinations_parameters(
     assert plain.numels == [4 * 3 * 3 * 3, 4, 400, 100, 80, 20]
     assert learned.numels == [*plain.numels, 2]
     assert plain.settings["initial_lr"] == 0.1
+
+
+def test_main_is_traced_before_its_first_epoch(tmp_path: Path) -> None:
+    trace = upstream.trace_main(scripts(tmp_path)["sum"])
+    assert trace.settings["lr"] == trace.rates[0] != trace.rates[-1]
+    assert [value.numel() for value in trace.state.values()] == trace.numels
+    assert trace.draws.shape == rng_fingerprint().shape
 
 
 class RecordingMain:
@@ -376,6 +385,37 @@ def test_check_walk_reports_parameters_the_port_misses(tmp_path: Path) -> None:
     assert "extra.weight" in line
 
 
+class LargeKernel(nn.Module):
+    """A two-head network whose kernel is larger than ``reference.fixed_media``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(3, 4, 11)
+        self.fc_fine = nn.Linear(4, 100)
+        self.fc_coarse = nn.Linear(4, 20)
+
+    @override
+    def forward(self, media: Tensor) -> tuple[Tensor, Tensor]:
+        features = self.conv(media).amax(dim=(-2, -1))
+        return self.fc_fine(features), self.fc_coarse(features)
+
+
+def test_check_walk_takes_the_fine_loss_on_the_images_it_is_given(
+    tmp_path: Path,
+) -> None:
+    pcgrad, media = scripts(tmp_path)["pcgrad"], reference.full_size_media()
+    assert upstream.check_walk(pcgrad, LargeKernel(), media=media) == []
+
+
+def test_check_walk_combines_two_tasks(tmp_path: Path) -> None:
+    pcgrad = scripts(tmp_path)["pcgrad"]
+    combination = Recording(pcgrad.MultiTaskLoss)
+    media = reference.full_size_media()
+    with mock.patch.object(pcgrad, "MultiTaskLoss", combination):
+        upstream.check_walk(pcgrad, LargeKernel(), media=media)
+    assert combination.calls == [((2,), {})]
+
+
 def test_lockstep_records_two_updates_per_variant(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     trace = upstream.trace_main(variants["sum"])
@@ -398,8 +438,18 @@ def test_the_record_holds_every_key_the_port_writes(tmp_path: Path) -> None:
         for name, s in variants.items()
     }
     record = upstream.upstream_record(variants, traces, lockstep)
-    assert record.keys() == read_tensors(_DATA / "reference.pt").keys()
+    golden = read_tensors(_DATA / "reference.pt")
+    assert {k: v.dtype for k, v in record.items()} == {
+        k: v.dtype for k, v in golden.items()
+    }
+    learned = "combination/uncertainty/grad"
+    assert record[learned].shape == golden[learned].shape
     assert record["data/coarse_of_fine"].tolist()[:3] == [0, 1, 2]
+    assert record["schedule/lr"].tolist() == traces["sum"].rates
+    assert record["best/accuracy"].item() == traces["sum"].best
+    for name, trace in traces.items():
+        assert record[f"draws/{name}"] is trace.draws
+        assert record[f"optimizer/{name}/numels"].tolist() == trace.numels
 
 
 def test_a_setting_is_traced_per_variant_and_its_vgg_trained_two_updates(
@@ -415,6 +465,33 @@ def test_a_setting_is_traced_per_variant_and_its_vgg_trained_two_updates(
     assert f"{prefix}lockstep/sum/loss" in record
     # The stand-in's VGG reads its table at build: the shallowest one is used.
     assert vars(variants["sum"].VGG)["VGG16_CFG"] == [4, "M"]
+
+
+def test_a_settings_record_holds_the_keys_the_port_writes_and_each_mains_trace(
+    tmp_path: Path,
+) -> None:
+    prefix = "settings/vgg16bn-cifar100mt/"
+    traces, record, _ = upstream.upstream_setting(
+        scripts(tmp_path),
+        "vgg16bn-cifar100mt",
+    )
+    golden = read_tensors(_DATA / "reference_settings.pt")
+    assert {k: v.dtype for k, v in record.items()} == {
+        k: v.dtype for k, v in golden.items() if k.startswith(prefix)
+    }
+    for name, trace in traces.items():
+        assert record[f"{prefix}draws/{name}"] is trace.draws
+        assert record[f"{prefix}optimizer/{name}/numels"].tolist() == trace.numels
+
+
+def test_a_setting_builds_its_own_arch_for_main_the_forwards_and_the_lockstep(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["sum"]
+    building = Recording(script.build_model)
+    with mock.patch.object(script, "build_model", building):
+        upstream.upstream_setting({"sum": script}, "vgg16bn-cifar100mt")
+    assert building.calls == [(("vgg16bn",), {})] * 3
 
 
 def test_a_resnet_setting_runs_no_lockstep(tmp_path: Path) -> None:
@@ -435,6 +512,21 @@ def test_tiny_model_patches_the_vgg_table_only_while_building(tmp_path: Path) ->
     assert isinstance(features, torch.nn.Conv2d)
     assert features.weight.shape[0] == first
     assert vars(script.VGG)["VGG16_CFG"] == [4, "M"]
+
+
+def test_lockstep_trains_a_resnet_of_one_block_per_stage_on_the_cpu(
+    tmp_path: Path,
+) -> None:
+    script = scripts(tmp_path)["sum"]
+    building, training = Recording(script.ResNet), Recording(script.train_epoch)
+    trace = upstream.trace_main(script)
+    with (
+        mock.patch.object(script, "ResNet", building),
+        mock.patch.object(script, "train_epoch", training),
+    ):
+        upstream.upstream_lockstep(script, "sum", trace)
+    assert building.calls == [((script.BasicBlock, [1, 1, 1]), {})]
+    assert [args[4] for args, _ in training.calls] == [torch.device("cpu")] * 2
 
 
 def write_greedy_clone(tmp_path: Path) -> dict[str, upstream.Script]:
@@ -499,6 +591,7 @@ def test_batches_carry_the_superclass_of_each_label(tmp_path: Path) -> None:
     )
     assert len(train) == len(evaluation) == reference.LOADER_PASSES
     for batch in train[0] + evaluation[0]:
+        assert batch.keys() == {"media", "label", "label_coarse"}
         assert torch.equal(batch["label_coarse"], batch["label"] % 20)
 
 

@@ -218,7 +218,7 @@ class TrainLoop:
         """Optimizer steps between train-metric logs, after startup."""
 
         early_train_log_steps: int = 100
-        """Log every optimizer step up to this step for startup diagnostics."""
+        """Optimizer steps logged one by one when a run starts or resumes."""
 
         eval_every_epoch: bool = True
         """Run eval at epoch boundaries. Disable to save time."""
@@ -474,9 +474,6 @@ class TrainLoop:
             self.num_steps_log = config.num_steps_log
             self.early_train_log_steps = config.early_train_log_steps
             self.num_steps_garbage_collect = config.num_steps_garbage_collect
-            self._start_time = time.perf_counter()
-            self._train_clock_base = self._start_time
-            self._eval_sec = 0.0
 
             if self.checkpointer is not None:
                 self.checkpointer.load(
@@ -502,6 +499,7 @@ class TrainLoop:
                 self._gc_disabled = True
 
             self._last_eval_step = self.step.global_step
+            self._start_step = self.step.global_step
 
             self.train_loader: Iterable[dict[str, object]] | None = None
             self.train_iter: Iterator[dict[str, object]] | None = None
@@ -842,7 +840,7 @@ class TrainLoop:
                     self.current_epoch,
                 )
                 self.train_iter = None
-                if getattr(self, "_training", False):
+                if self._training:
                     self._on_epoch_boundary()
                     if self.current_epoch >= self.max_epochs:
                         raise
@@ -913,8 +911,7 @@ class TrainLoop:
         # Cadences count optimizer updates, but this method runs per microbatch.
         log_step = self.step.global_step != before and (
             self.step.global_step == 1
-            or self.local_step <= self.early_train_log_steps
-            or self.step.global_step <= self.early_train_log_steps
+            or self.step.global_step - self._start_step <= self.early_train_log_steps
             or self.step.global_step % self.num_steps_log == 0
         )
         if not log_step:
@@ -1041,8 +1038,7 @@ class TrainLoop:
                 elapsed = time.perf_counter() - self._start_time
                 parts = [f"steps={self.step.global_step}", f"time={elapsed:.1f}s"]
                 parts.extend(self._time_account(elapsed))
-                for k, v in sorted(scalar_metrics.items()):
-                    parts.append(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}")
+                parts.extend(f"{k}={v:.4f}" for k, v in sorted(scalar_metrics.items()))
                 logger.info("RESULT: %s", " | ".join(parts))
             else:
                 logger.info(
@@ -1398,6 +1394,7 @@ class TrainLoop:
             if name in self.metrics_train:
                 self.metrics_train[name].load_state_dict(metric_state)
         self.local_step = 0
+        self._start_step = self.step.global_step
 
         if self.restore_rng_state and "rng" in state:
             set_rng_state(state["rng"])

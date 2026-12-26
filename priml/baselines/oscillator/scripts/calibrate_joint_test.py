@@ -286,7 +286,10 @@ def test_main_forwards_defaults_and_explicit_flags(
 ) -> None:
     calibrate = Mock(return_value=[])
     monkeypatch.setattr(calibrate_joint, "calibrate", calibrate)
+    threads: list[int] = []
+    monkeypatch.setattr(torch, "set_num_threads", threads.append)
     assert calibrate_joint.main([]) == 0
+    assert threads == [1]
     assert isinstance(calibrate.call_args.args[0], ChainedData)
     assert calibrate.call_args.kwargs == {
         "episodes": 8,

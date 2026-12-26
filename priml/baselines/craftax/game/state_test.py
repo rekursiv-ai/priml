@@ -205,6 +205,8 @@ def test_semantic_bytes_excludes_exactly_the_c_padding() -> None:
     assert padding == sorted([*mobs_padding, 80_244, 80_245, 80_246, 80_247])
     assert semantic_bytes(MOBS_DTYPE).tolist() == [*[True] * 39, False, *[True] * 24]
     assert semantic_bytes(INVENTORY_DTYPE).all()
+    nested = np.dtype([("one", MOBS_DTYPE)])
+    assert semantic_bytes(nested).tolist() == semantic_bytes(MOBS_DTYPE).tolist()
 
 
 def _method_copy(states: np.ndarray) -> np.ndarray:
@@ -327,6 +329,8 @@ def test_record_readers_return_writable_views_into_the_array() -> None:
     stats = new_stats(3, TRAINING_STATS_DTYPE)
     training_stats(stats, 0).stall_limit = 7
     assert stats["stall_limit"].tolist() == [7, 0, 0]
+    env_stats(stats, 2).steps = 6
+    assert stats["steps"].tolist() == [0, 0, 6]
 
 
 def test_layout_helpers_refuse_an_unstructured_dtype() -> None:

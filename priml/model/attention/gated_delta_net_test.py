@@ -1284,6 +1284,41 @@ def test_paged_rows_keep_the_layer_dtype_around_a_float32_convolution() -> None:
     assert state.conv.dtype == torch.float32
 
 
+@pytest.mark.parametrize(
+    ("device", "dtype", "expected"),
+    [
+        (None, None, ("cpu", torch.bfloat16)),
+        ("meta", torch.float16, ("meta", torch.float16)),
+    ],
+    ids=["weights", "placed"],
+)
+def test_a_state_pool_follows_the_weights_unless_placed(
+    device: str | None,
+    dtype: torch.dtype | None,
+    expected: tuple[str, torch.dtype],
+) -> None:
+    native = _qwen().make().to(dtype=torch.bfloat16)
+    state = native.alloc_paged_state(
+        num_states=2,
+        slots=PageSlots(),
+        device=device,
+        dtype=dtype,
+    )
+    assert (state.conv.device.type, state.conv.dtype) == expected
+    assert state.recurrent.device == state.conv.device
+
+
+def test_a_recurrent_state_pool_is_float32_whatever_the_default_dtype() -> None:
+    native = _qwen().make()
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        state = native.alloc_paged_state(num_states=2, slots=PageSlots())
+    finally:
+        torch.set_default_dtype(default)
+    assert state.recurrent.dtype == torch.float32
+
+
 @pytest.mark.parametrize("decode", [False, True])
 def test_paged_rows_run_wholly_on_the_pool_s_device(
     monkeypatch: pytest.MonkeyPatch,

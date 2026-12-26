@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NoReturn, cast
 
 from torch import Tensor
@@ -16,7 +16,7 @@ from priml.baselines.tmax.scripts.runner import (
     UpstreamApi,
     vllm_weight_name_mapper,
 )
-from priml.baselines.tmax.scripts.testing import session, unused, upstream_api
+from priml.baselines.tmax.scripts.testing import FakeRay, session, unused, upstream_api
 from priml.baselines.tmax.scripts.weight_sync import WeightSync
 
 
@@ -99,6 +99,7 @@ class _FakeTransferEngine:
     """vLLM's trainer-side NCCL engine; records every tensor it sends."""
 
     sent: list[tuple[str, Tensor]]
+    trainer_args: list[object] = field(default_factory=list[object])
 
     def trainer_init(self, init_info: Mapping[str, object], /) -> object:
         return _trainer_init(init_info)
@@ -109,7 +110,7 @@ class _FakeTransferEngine:
         iterator: Iterator[tuple[str, Tensor]],
         trainer_args: object,
     ) -> None:
-        del trainer_args
+        self.trainer_args.append(trainer_args)
         self.sent.extend(iterator)
 
 
@@ -124,12 +125,19 @@ class _FakeTransferNccl:
     NCCLTrainerSendWeightsArgs: Callable[..., object] = _init_request
 
 
-def _sync_api(sent: list[tuple[str, torch.Tensor]]) -> UpstreamApi:
+def _sync_api(
+    sent: list[tuple[str, torch.Tensor]],
+    transfer: _FakeTransferEngine | None = None,
+    *,
+    ray: FakeRay | None = None,
+) -> UpstreamApi:
+    engine = transfer or _FakeTransferEngine(sent=sent)
     return upstream_api(
         object(),
+        ray=ray,
         weight_transfer=(
             _FakeTransferBase(),
-            _FakeTransferNccl(NCCLWeightTransferEngine=_FakeTransferEngine(sent=sent)),
+            _FakeTransferNccl(NCCLWeightTransferEngine=engine),
         ),
     )
 
@@ -287,20 +295,81 @@ def test_weight_sync_cannot_reinitialize_after_a_failed_transfer() -> None:
 
 
 def test_weight_sync_assigns_each_engine_its_rank_offset() -> None:
+    """The learner is rank 0; two engines of two GPUs each follow it."""
     engines = [_Engine(), _Engine()]
-    sync = WeightSync(_sync_session(engines, _sync_api([])), tensor_parallel_size=2)
+    transfer = _FakeTransferEngine(sent=[])
+    api = _sync_api([], transfer)
+    sync = WeightSync(_sync_session(engines, api), tensor_parallel_size=2)
     sync.initialize(node_ip="10.0.0.9", port=1234)
-    requests = [
-        cast("dict[str, object]", payload)
-        for engine in engines
-        for name, payload in engine.events
-        if name == "init"
-    ]
-    assert [
-        cast("dict[str, object]", request["init_info"])["rank_offset"]
-        for request in requests
-    ] == [1, 3]
-    assert cast("dict[str, object]", requests[0]["init_info"])["world_size"] == 5
+    group = {"master_address": "10.0.0.9", "master_port": 1234, "world_size": 5}
+    for engine, rank_offset in zip(engines, (1, 3), strict=True):
+        assert engine.events == [
+            ("init", {"init_info": {**group, "rank_offset": rank_offset}}),
+            ("step", 0),
+        ]
+    sync([("weight", torch.zeros(2))], model_step=1)
+    assert transfer.trainer_args == [{"group": {"info": group}, "packed": True}]
+
+
+def test_weight_sync_wakes_engines_when_one_fails_to_sleep() -> None:
+    engines = [_Engine(), _Engine()]
+    sync = WeightSync(_sync_session(engines, _sync_api([])), tensor_parallel_size=1)
+    sync.initialize(node_ip="127.0.0.1", port=29_500)
+    engines[1].sleep = _Rpc(_raise_primary)
+    for engine in engines:
+        engine.events.clear()
+    with pytest.raises(RuntimeError, match="primary"):
+        sync([("weight", torch.zeros(2))], model_step=1)
+    assert [event for event, _ in engines[0].events] == ["sleep", "wake"]
+    assert [event for event, _ in engines[1].events] == ["wake"]
+
+
+def test_weight_sync_raises_a_remote_initialization_error() -> None:
+    engine = _Engine()
+    engine.init_weight_transfer_engine = _Rpc(_failed_ref)
+    with pytest.raises(RuntimeError, match="primary"):
+        _remote_sync(engine)
+    assert engine.events == []
+
+
+def test_weight_sync_raises_a_remote_update_error() -> None:
+    engine = _Engine()
+    engine.update_weights = _Rpc(_failed_ref)
+    sync = _remote_sync(engine)
+    with pytest.raises(RuntimeError, match="primary"):
+        sync([("weight", torch.zeros(2))], model_step=1)
+    assert ("step", 1) not in engine.events
+
+
+def _failed_ref(*_args: object, **_kwargs: object) -> str:
+    return "failed"
+
+
+def _remote_sync(engine: _Engine) -> WeightSync:
+    """Initialize a sync whose engine errors surface only through ``ray.get``."""
+    api = _sync_api([], ray=FakeRay(resolve=_resolve_ref))
+    sync = WeightSync(_sync_session([engine], api), tensor_parallel_size=1)
+    sync.initialize(node_ip="127.0.0.1", port=29_500)
+    return sync
+
+
+def _resolve_ref(ref: object) -> object:
+    if ref == "failed":
+        raise RuntimeError("primary")
+    return ref
+
+
+def test_weight_sync_leaves_engines_alone_when_the_gate_fails() -> None:
+    engine = _Engine()
+    session = _sync_session([engine], _sync_api([]))
+    manager = cast(_ActorManager, session.actor_manager)
+    sync = WeightSync(session, tensor_parallel_size=1)
+    sync.initialize(node_ip="127.0.0.1", port=29_500)
+    manager.set_should_stop = _Rpc(_raise_primary)
+    engine.events.clear()
+    with pytest.raises(RuntimeError, match="primary"):
+        sync([("weight", torch.zeros(2))], model_step=1)
+    assert engine.events == []
 
 
 if __name__ == "__main__":

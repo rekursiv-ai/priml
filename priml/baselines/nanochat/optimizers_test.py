@@ -13,6 +13,8 @@ from torch import Tensor, nn
 from torch._dynamo import config as torch_dynamo_config
 from torch.optim import Optimizer
 from treekle import ReadError, from_plain
+from triton import language
+from triton.language.extra.cuda import libdevice
 
 import pytest
 import torch
@@ -20,6 +22,7 @@ import torch
 from priml.baselines.nanochat import optimizers
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.normuon import NorMuon
+from priml.testing.triton_interpreter import triton_interpreter
 
 
 def _state(optimizer: Optimizer, parameter: Tensor) -> dict[str, object]:
@@ -280,7 +283,7 @@ def test_ffn_multiplier_changes_both_rectangular_projections() -> None:
     )
 
 
-@pytest.mark.parametrize("progress", [0.0, 0.25, 0.5, 1.0])
+@pytest.mark.parametrize("progress", [0.0, 0.25, 0.375, 0.5, 1.0])
 def test_weight_decay_pulse_has_open_endpoints(progress: float) -> None:
     """A rectangular pulse modifies only its open interval."""
     config = optimizers.ScheduledOptimizerUpdate.Config()
@@ -333,16 +336,91 @@ def test_sparse_rmsprop_rejects_incompatible_tables() -> None:
         optimizer.step()
 
 
-def test_scheduled_update_drives_each_optimizer_family() -> None:
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Scheduled:
+    """What one update leaves in the optimizer groups at one point of the budget."""
+
+    progress: float
+    completed: int
+    muon_lr: float
+    adam_lr: float
+    momentum: float
+    muon_beta2: float
+    table_beta2: float
+    adam_beta1: float
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        pytest.param(
+            _Scheduled(
+                progress=0.25,
+                completed=1,
+                muon_lr=1.0,
+                adam_lr=1.0,
+                momentum=0.75 * 0.8 + 0.25 * 0.9,
+                muon_beta2=0.95,
+                table_beta2=0.99,
+                adam_beta1=0.8,
+            ),
+            id="momentum-warming-up",
+        ),
+        pytest.param(
+            _Scheduled(
+                progress=0.25,
+                completed=9,
+                muon_lr=1.0,
+                adam_lr=1.0,
+                momentum=0.9,
+                muon_beta2=0.95,
+                table_beta2=0.99,
+                adam_beta1=0.8,
+            ),
+            id="momentum-warm",
+        ),
+        pytest.param(
+            _Scheduled(
+                progress=0.5,
+                completed=1,
+                muon_lr=1.0,
+                adam_lr=1.0,
+                momentum=0.75 * 0.8 + 0.25 * 0.9,
+                muon_beta2=0.95,
+                table_beta2=0.99,
+                adam_beta1=0.8,
+            ),
+            id="matrix-warmdown-not-yet-begun",
+        ),
+        # The matrix warmdown is 3/4 done, the dense one and the table ramp 1/2.
+        pytest.param(
+            _Scheduled(
+                progress=0.875,
+                completed=9,
+                muon_lr=1 - 0.75 * 0.8,
+                adam_lr=1 - 0.5 * 0.8,
+                momentum=0.9 + 0.75**2 * 0.08,
+                muon_beta2=0.95 - 0.75 * 0.2,
+                table_beta2=0.99 + 0.5 * 0.009,
+                adam_beta1=0.8 - 0.5 * 0.3,
+            ),
+            id="every-warmdown-underway",
+        ),
+    ],
+)
+def test_scheduled_update_drives_each_optimizer_family(expected: _Scheduled) -> None:
     matrix = nn.Parameter(torch.ones(2, 3))
     table = nn.Parameter(torch.ones(3, 4))
     dense = nn.Parameter(torch.ones(4, 5))
+    skip = nn.Parameter(torch.ones(5, 6))
+    dense.grad = torch.ones_like(dense)
     # Eager: these parameters hold no gradients, so no update is ever issued,
     # and only wrapping the step in torch.compile would cost seconds.
     muon = NorMuon.Config(lr=0.1, weight_decay=0.01, compile=False).make()([matrix])
     rmsprop = optimizers.BiasCorrectedRMSProp.Config(lr=0.1).make()([table])
     adam = torch.optim.Adam([dense], lr=0.2, betas=(0.8, 0.99))
-    members = CompositeOptimizer([muon, rmsprop, adam])
+    skip_adam = torch.optim.Adam([skip], lr=0.3, betas=(0.96, 0.99))
+    members = CompositeOptimizer([muon, rmsprop, adam, skip_adam])
     for member in members.optimizers:
         for group in member.param_groups:
             group["initial_lr"] = group["lr"]
@@ -353,23 +431,53 @@ def test_scheduled_update_drives_each_optimizer_family() -> None:
                 group["initial_betas"] = group["betas"]
 
     class Config:
-        momentum_warmup_steps = 2
+        momentum_warmup_steps = 4
         momentum_start = 0.8
         momentum_end = 0.9
 
     class ScheduleStep:
         config = Config()
-        progress_learning_schedule = 0.75
-        completed_updates = 1
+        progress_learning_schedule = expected.progress
+        completed_updates = expected.completed
         optimizer = members
-        model = nn.Module()
+        model = nn.ParameterList([matrix, table, dense, skip])
 
     result = optimizers.ScheduledOptimizerUpdate.Config(
-        skip_member=2,
+        muon_warmdown=0.5,
+        adam_warmdown=0.25,
+        final_lr_fraction=0.2,
+        momentum_final=0.98,
+        muon_beta2_final=0.75,
+        adam_beta1_final=0.5,
+        ngram_beta2_final=0.999,
+        ngram_ramp_fraction=0.5,
+        skip_member=3,
         adam_beta1_members=(2,),
     ).make()(ScheduleStep())
-    assert result["lr/muon_multiplier"] < 1.0
-    assert result["lr/adam_multiplier"] < 1.0
+
+    assert result == pytest.approx(
+        {
+            "lr/muon_multiplier": expected.muon_lr,
+            "lr/adam_multiplier": expected.adam_lr,
+        },
+    )
+    muon_group, table_group, dense_group, skip_group = (
+        cast("dict[str, float]", member.param_groups[0])
+        for member in members.optimizers
+    )
+    assert muon_group["lr"] == pytest.approx(0.1 * expected.muon_lr)
+    assert muon_group["momentum"] == pytest.approx(expected.momentum)
+    assert muon_group["beta2"] == pytest.approx(expected.muon_beta2)
+    assert muon_group["weight_decay"] == pytest.approx(0.01 * (1 - expected.progress))
+    # A table keeps its rate; only its variance decay is scheduled.
+    assert table_group["lr"] == 0.1
+    assert table_group["beta2"] == pytest.approx(expected.table_beta2)
+    assert dense_group["lr"] == pytest.approx(0.2 * expected.adam_lr)
+    assert dense_group["betas"] == pytest.approx((expected.adam_beta1, 0.99))
+    assert skip_group["lr"] == pytest.approx(0.3 * expected.muon_lr)
+    assert skip_group["betas"] == (0.96, 0.99)
+    assert not torch.equal(dense.detach(), torch.ones_like(dense))
+    assert dense.grad is None
 
 
 def test_scheduled_update_applies_and_restores_the_recompile_limit() -> None:
@@ -580,6 +688,107 @@ def test_sparse_rmsprop_initializes_exact_row_state_and_errors() -> None:
         torch.tensor([1, 0, 0], dtype=torch.int32),
     )
     assert _tensor(state, "sparse_count").item() == 1
+    # A captured CUDA graph keeps writing to the buffers it was recorded with.
+    buffers = {name: _tensor(state, name) for name in expected}
+    optimizer.step()
+    assert all(_tensor(state, name) is buffer for name, buffer in buffers.items())
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_rmsprop_compiles_its_update_as_one_static_graph_only_when_asked(
+    compiled: bool,
+) -> None:
+    def ignore_update(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    parameter = nn.Parameter(torch.ones(2, 3))
+    parameter.grad = torch.ones_like(parameter)
+    with patch.object(torch, "compile", return_value=ignore_update) as compile_update:
+        config = optimizers.BiasCorrectedRMSProp.Config(compile=compiled)
+        config.make()([parameter]).step()
+    assert torch.equal(parameter.detach(), torch.ones(2, 3)) is compiled
+    assert compile_update.call_args_list == (
+        [call(optimizers._rmsprop_update, fullgraph=True, dynamic=False)]
+        if compiled
+        else []
+    )
+
+
+def test_rmsprop_scalars_ignore_the_ambient_device_and_dtype() -> None:
+    parameter = nn.Parameter(torch.ones(2, 3))
+    torch.set_default_dtype(torch.float64)
+    try:
+        with torch.device("meta"):
+            optimizer = optimizers.BiasCorrectedRMSProp.Config().make()([parameter])
+    finally:
+        torch.set_default_dtype(torch.float32)
+    assert {
+        (value.device.type, value.dtype) for value in optimizer.scalars.values()
+    } == {("cpu", torch.float32)}
+
+
+def _interpreted_pow(
+    base: language.tensor,
+    exponent: language.tensor,
+) -> language.tensor:
+    return language.exp(exponent * language.log(base))
+
+
+@pytest.mark.parametrize("beta2", [0.25, 0.9])
+def test_the_sparse_kernels_match_the_cpu_reference_under_the_triton_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+    beta2: float,
+) -> None:
+    """Triton's CPU interpreter runs the launcher and both kernel bodies.
+
+    Both sides of the kernels' ``lerp`` switch at one half are taken, two
+    programs share three marked rows, and one lane of each block is masked.
+    """
+    # libdevice's ``pow`` has no twin in ``triton.language`` to interpret.
+    monkeypatch.setattr(libdevice, "pow", _interpreted_pow)
+    torch.manual_seed(41)
+    parameter, gradient = torch.randn(5, 3), torch.randn(5, 3)
+    # sparse_rmsprop_rows keeps one FP32 second moment per row: [rows, 1].
+    moment = torch.rand(5, 1)
+    bitmap = torch.tensor([1, 0, 1, 1, 0], dtype=torch.uint8)
+    index = torch.zeros(5, dtype=torch.int32)
+    count = torch.zeros((), dtype=torch.int32)
+    scratch = torch.zeros(6, dtype=torch.int32)
+    scalars = {
+        name: torch.tensor(value, dtype=torch.float32)
+        for name, value in (("step", 3), ("lr", 0.1), ("beta2", beta2), ("eps", 0.01))
+    }
+    expected_parameter, expected_moment = parameter.clone(), moment.clone()
+    optimizers.sparse_rmsprop_rows(
+        expected_parameter,
+        gradient,
+        expected_moment,
+        bitmap,
+        index,
+        count,
+        scratch,
+        scalars,
+    )
+    with triton_interpreter(
+        optimizers._compiled_inactive_moment,
+        optimizers._compiled_sparse_rmsprop,
+    ):
+        optimizers._sparse_rmsprop_rows_cuda(
+            parameter,
+            gradient,
+            moment,
+            bitmap,
+            index,
+            count,
+            scalars["step"],
+            scalars["lr"],
+            scalars["beta2"],
+            scalars["eps"],
+            programs=2,
+            block_w=4,
+        )
+    torch.testing.assert_close(parameter, expected_parameter)
+    torch.testing.assert_close(moment, expected_moment)
 
 
 def test_sparse_rmsprop_requests_state_factory_dtype_and_device() -> None:

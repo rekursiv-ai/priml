@@ -166,17 +166,7 @@ def test_a_fixed_dataset_serves_random_batches_with_replacement() -> None:
         sampler.next(4)
 
 
-def test_on_the_fly_batches_pad_to_the_longest_hint_seen() -> None:
-    tracked = build_sampler("bfs", -1, seed=0, length=4, max_steps_samples=20)
-    assert tracked.max_steps > 1
-    batch = tracked.next(2)
-    assert batch.features.hints[0].data.shape[0] >= tracked.max_steps - 1
-    assert tracked.max_steps == max(
-        tracked.max_steps,
-        batch.features.hints[0].data.shape[0],
-    )
-    with pytest.raises(ValueError, match="no whole dataset"):
-        tracked.next()
+def test_an_untracked_sampler_keeps_no_longest_hint() -> None:
     untracked = build_sampler("bfs", -1, seed=0, length=4, track_max_steps=False)
     assert untracked.max_steps == -1
     untracked.next(2)
@@ -247,7 +237,7 @@ def test_convex_hull_points_are_redrawn_until_no_three_are_collinear() -> None:
     assert isinstance(ys, np.ndarray)
     assert np.hypot(xs, ys).max() < 2.0
     assert np.unique(np.arctan2(ys, xs)).size == 3
-    with pytest.raises(RuntimeError, match="Could not sample 3 stable points"):
+    with pytest.raises(RuntimeError, match="3 stable points within 2 tries"):
         samplers.convex_hull_data(
             _Collinear(bad=4),
             3,
@@ -507,6 +497,27 @@ def test_on_the_fly_samplers_estimate_the_longest_hint_from_1000_runs() -> None:
     assert (len(runs), sampler.max_steps) == (1000, 1000)
 
 
+def test_on_the_fly_batches_pad_to_the_longest_hint_seen() -> None:
+    steps = iter([2, 5, 3, 4, 7, 1, 2, 2])
+
+    def algorithm() -> Probes:
+        return _Hinted(next(steps))
+
+    def sample_data(sampler: Sampler) -> list[Value]:
+        del sampler
+        return []
+
+    sampler = Sampler(algorithm, sample_data, -1, seed=0, max_steps_samples=2)
+    assert sampler.max_steps == 5
+    for padded, lengths in [(5, [3, 4]), (7, [7, 1]), (7, [2, 2])]:
+        features = sampler.next(2).features
+        assert features.hints[0].data.shape == (padded, 2, 2)
+        assert features.lengths.tolist() == lengths
+        assert sampler.max_steps == padded
+    with pytest.raises(ValueError, match="no whole dataset"):
+        sampler.next()
+
+
 def test_convex_hull_gives_up_after_1000_collinear_draws() -> None:
     # Two draws per attempt: 2000 collinear draws spend all 1000 attempts.
     with pytest.raises(RuntimeError, match="Could not sample 3 stable points"):
@@ -588,6 +599,58 @@ class _Drawn(Sampler):
         return self.draws.pop(0)
 
 
+@pytest.mark.parametrize(
+    ("low", "high"),
+    # The generator draws from float64 bounds, where 2**62 and 2**62 + 1 are equal.
+    [(0.5, 0.5), (0.0, 1e-170), (2**62, 2**62 + 1)],
+)
+def test_segments_refuse_a_range_too_small_to_cross_in(low: float, high: float) -> None:
+    sampler = _Drawn([])
+    with pytest.raises(ValueError, match="too small"):
+        samplers.segments_data(sampler, 4, low=low, high=high)
+    assert sampler.rng.uniform() == np.random.RandomState(0).uniform()
+
+
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [
+        (np.float16(0), np.float16(1e-4)),
+        (np.float32(0), np.float32(1e-23)),
+        (np.uint8(0), np.uint8(16)),
+        (np.int32(0), np.int32(65_536)),
+    ],
+)
+def test_segments_take_a_range_whose_square_is_zero_in_its_own_dtype(
+    low: np.floating | np.integer,
+    high: np.floating | np.integer,
+) -> None:
+    typed, plain = (
+        build_sampler(
+            "segments_intersect",
+            -1,
+            seed=0,
+            length=4,
+            kwargs={"low": least, "high": bound},
+            track_max_steps=False,
+        )
+        for least, bound in ((low, high), (float(low), float(high)))
+    )
+    assert np.array_equal(np.stack(typed.sample()), np.stack(plain.sample()))
+
+
+def test_segments_span_a_range_centered_on_zero() -> None:
+    sampler = build_sampler(
+        "segments_intersect",
+        -1,
+        seed=0,
+        length=4,
+        kwargs={"low": -1.0, "high": 1.0},
+        track_max_steps=False,
+    )
+    coordinates = np.stack(sampler.sample())
+    assert -1.0 <= coordinates.min() < 0.0 < coordinates.max() < 1.0
+
+
 def test_convex_hull_coordinates_are_never_negative_zero() -> None:
     # Radius 0 at 3 pi / 2: cos and sin are negative, so 0 * each is -0.0.
     angles = np.full(2, 1.5 * np.pi)
@@ -599,7 +662,7 @@ def test_convex_hull_coordinates_are_never_negative_zero() -> None:
 def test_a_collinear_draw_names_its_tries() -> None:
     with pytest.raises(
         RuntimeError,
-        match=r"^Could not sample 3 stable points within 10000 tries\.$",
+        match=r"^Could not sample 3 stable points within 1 tries\.$",
     ):
         samplers.convex_hull_data(
             _Collinear(bad=2),

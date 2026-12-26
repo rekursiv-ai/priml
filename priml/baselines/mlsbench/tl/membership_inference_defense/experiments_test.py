@@ -153,8 +153,12 @@ def test_a_fork_changes_only_the_defense(
 
 @pytest.mark.parametrize(
     ("forks", "alpha"),
-    [((exp002, exp003, exp004), 1.0), ((exp007, exp008, exp009), 0.5)],
-    ids=["ten-classes", "hundred-classes"],
+    [
+        ((exp002, exp003, exp004), 1.0),
+        ((exp007, exp008, exp009), 0.5),
+        ((exp012, exp013, exp014), 1.0),
+    ],
+    ids=["exp000", "exp005", "exp010"],
 )
 def test_each_defense_carries_the_baselines_settings(
     forks: tuple[ExperimentFactory[MembershipTrainLoop], ...],

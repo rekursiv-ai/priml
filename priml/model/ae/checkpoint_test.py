@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 import hashlib
 import io
+import os
 import pickle
 import threading
 
 from safetensors.torch import save_file
+from treekle.types import ReadError
 
 import pytest
 import torch
@@ -134,13 +136,18 @@ def _local(digest: str) -> LocalFile.Config:
 
 
 @pytest.mark.parametrize("digest", ["A" * 64, "../../escape", "0" * 63])
-@pytest.mark.parametrize("source", [_hub, _url, _local], ids=["hub", "url", "local"])
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [(_hub, "HubFile"), (_url, "UrlFile"), (_local, "LocalFile")],
+    ids=["hub", "url", "local"],
+)
 def test_sources_refuse_a_malformed_digest(
     source: Callable[[str], Makeable[CheckpointFile]],
+    name: str,
     digest: str,
 ) -> None:
     """Refused at construction, before a full hash or a cache path uses it."""
-    with pytest.raises(ValueError, match="64 lowercase hex digits"):
+    with pytest.raises(ValueError, match=rf"^{name}\b.*64 lowercase hex digits"):
         source(digest).make()
 
 
@@ -217,10 +224,10 @@ def test_url_file_names_its_copy_by_the_url_path_alone(
     assert UrlFile.Config(url=url, sha256=digest).make().path() == cached
 
 
-@pytest.mark.parametrize("tail", ["", ".", ".."])
+@pytest.mark.parametrize("tail", ["", "/x/", "/x/.", "/x/.."])
 def test_url_file_refuses_a_url_naming_no_file(tail: str) -> None:
     with pytest.raises(ValueError, match="naming a file"):
-        UrlFile.Config(url=f"https://example.com/x/{tail}", sha256="0" * 64).make()
+        UrlFile.Config(url=f"https://example.com{tail}", sha256="0" * 64).make()
 
 
 def test_url_file_downloads_once_and_refuses_the_wrong_bytes(
@@ -285,12 +292,20 @@ def test_shards_are_verified_side_by_side_and_read_as_one(
     }
 
 
+@pytest.mark.parametrize(
+    ("payload", "later_ns"),
+    [(b"longer weights", 0), (b"WEIGHTS", 1_000_000_000)],
+    ids=["size", "mtime"],
+)
 def test_a_verified_file_is_hashed_once_until_it_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    later_ns: int,
 ) -> None:
     """Both halves of an autoencoder verify one weights file."""
     path, digest = _file(tmp_path)
+    written_ns = path.stat().st_mtime_ns
     hashed: list[Path] = []
 
     def counting_sha256(target: Path) -> str:
@@ -302,7 +317,8 @@ def test_a_verified_file_is_hashed_once_until_it_changes(
     for _ in range(2):
         source.make().path()
     assert len(hashed) == 1
-    path.write_bytes(b"other weights")
+    path.write_bytes(payload)
+    os.utime(path, ns=(written_ns, written_ns + later_ns))
     with pytest.raises(RuntimeError, match="hashes to"):
         source.make().path()
     assert len(hashed) == 2
@@ -339,6 +355,32 @@ def test_read_state_keeps_only_the_prefixed_tensors(
     assert read_state(path).keys() == state.keys()
 
 
+def test_read_state_places_every_tensor_on_the_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file saved from CUDA tensors reads on a host without a GPU."""
+    path = tmp_path / "weights.pt"
+
+    def cuda_tag(storage: object) -> str:
+        del storage
+        return "cuda:0"
+
+    with monkeypatch.context() as patched:
+        patched.setattr(torch.serialization, "location_tag", cuda_tag)
+        torch.save(_state(), path)
+    for name, tensor in read_state(path).items():
+        assert tensor.device.type == "cpu"
+        assert torch.equal(tensor, _state()[name])
+
+
+def test_read_state_refuses_arbitrary_pickles(tmp_path: Path) -> None:
+    path = tmp_path / "weights.pt"
+    torch.save({"weight": _Opaque()}, path)
+    with pytest.raises(pickle.UnpicklingError, match=r"^Weights only load failed"):
+        read_state(path)
+
+
 def test_hub_or_local_names_a_hub_file_when_no_directory_exists(tmp_path: Path) -> None:
     local = hub_or_local(tmp_path, "config.json", revision="0" * 40)
     assert local == LocalFile.Config(path=tmp_path / "config.json")
@@ -354,6 +396,9 @@ def test_read_json_parses_the_object_a_source_names(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
     path.write_text('{"hidden": 8, "name": "ae"}')
     assert read_json(LocalFile.Config(path=path)) == {"hidden": 8, "name": "ae"}
+    path.write_text("[8]")
+    with pytest.raises(ReadError):
+        read_json(LocalFile.Config(path=path))
 
 
 def _weights_config(

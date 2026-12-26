@@ -25,13 +25,15 @@ import torch
 
 from priml.baselines.craftax.accelerator import HostAccelerator, accelerator
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.env import CraftaxEnv, WorldPool
+from priml.baselines.craftax.env import BossFightReward, CraftaxEnv, StallCap, WorldPool
+from priml.baselines.craftax.evaluation import Evaluation
 from priml.baselines.craftax.experiments import exp013
 from priml.baselines.craftax.game.state import OBS_SIZE, new_stats
 from priml.baselines.craftax.learners.pqn_train_step import (
     CraftaxPQNTrainLoop,
     CraftaxPQNTrainStep,
 )
+from priml.baselines.craftax.learners.practice import FrontierPractice
 from priml.baselines.craftax.policies.pqn import EpsilonGreedy, GreedySampler
 from priml.baselines.craftax.rollout import PhiloxSampler, TorchPhiloxSampler
 from priml.baselines.craftax.testing import (
@@ -201,6 +203,23 @@ def test_the_network_is_sized_from_the_environment() -> None:
         assert step.model.head.out_features == ACTIONS
 
 
+def test_the_evaluation_copies_training_env_less_its_training_only_options() -> None:
+    config = _config(game=True)
+    env = config.env
+    assert isinstance(env, CraftaxEnv.Config)
+    env.stall_cap = StallCap.Config()
+    env.practice = FrontierPractice.Config()
+    env.boss_fight_reward = BossFightReward.Config()
+    final = config.copy_tree().finalize()
+    copied = final.evaluation.env
+    assert copied is not None
+    assert (copied.stall_cap, copied.practice, copied.boss_fight_reward) == (None,) * 3
+    assert copied.rules == env.rules
+    assert isinstance(final.env, CraftaxEnv.Config)
+    assert final.env.boss_fight_reward is not None
+    Evaluation.check(final.evaluation)
+
+
 def test_a_step_optimizes_and_reports_its_diagnostics() -> None:
     with _step() as step:
         result = step.train_step()
@@ -255,6 +274,16 @@ def test_the_minibatches_index_on_the_steps_device() -> None:
         torch.device("meta"),
         (2 * 2, ENVS // 2),
     )
+
+
+def test_a_step_on_another_device_scores_there() -> None:
+    config = _config()
+    config.parallelism.device = "meta"
+    with _step(config) as step:
+        scored = step.train_loss()
+        values = step.call_eval(torch.zeros(3, OBS_SIZE))
+    assert {scored["loss"].device.type, scored["model"].device.type} == {"meta"}
+    assert (values.device.type, values.shape) == ("meta", (3, ACTIONS))
 
 
 def test_a_step_changes_the_network() -> None:
@@ -494,6 +523,7 @@ def test_action_values_can_be_read_for_arbitrary_observations() -> None:
         assert values.shape == (3, ACTIONS)
         assert not values.requires_grad
         assert torch.equal(step.call_eval(observation), values)
+        assert step.call_eval(observation[:1]).shape == (1, ACTIONS)
 
 
 def test_a_checkpoint_resumes_where_the_run_left_off() -> None:

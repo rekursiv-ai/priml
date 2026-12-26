@@ -15,6 +15,7 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
 from priml.model.state_dict import (
     checkpoint_model,
+    fuse_heads,
     remap_state_dict,
     validate_state_dict,
 )
@@ -119,6 +120,43 @@ def test_remap_renames_each_tensor_and_rejects_a_collision() -> None:
     assert mapped["c.weight"] is state["a.weight"]
     with pytest.raises(ValueError, match=re.escape("collide at x")):
         remap_state_dict(state, lambda _: "x")
+
+
+def test_fuse_heads_stacks_separate_layers_head_by_head() -> None:
+    state = {
+        "blocks.0.k.weight": torch.arange(24.0).reshape(6, 4) + 100,
+        "blocks.0.q.weight": torch.arange(24.0).reshape(6, 4),
+        "blocks.0.q.bias": torch.arange(6.0),
+        "blocks.0.k.bias": torch.arange(6.0) + 10,
+        "blocks.0.seq.weight": torch.ones(3),
+    }
+    fused = fuse_heads(state, layers=("q", "k"), fused="qk", heads=2)
+    assert list(fused) == [
+        "blocks.0.qk.weight",
+        "blocks.0.qk.bias",
+        "blocks.0.seq.weight",
+    ]
+    weight = fused["blocks.0.qk.weight"]
+    assert weight.shape == (4, 3, 4)
+    assert torch.equal(weight[:2].flatten(0, 1), state["blocks.0.q.weight"])
+    assert torch.equal(weight[2:].flatten(0, 1), state["blocks.0.k.weight"])
+    assert fused["blocks.0.qk.bias"].tolist() == [
+        [0, 1, 2],
+        [3, 4, 5],
+        [10, 11, 12],
+        [13, 14, 15],
+    ]
+    assert fused["blocks.0.seq.weight"] is state["blocks.0.seq.weight"]
+
+
+def test_fuse_heads_names_a_layer_the_checkpoint_lacks() -> None:
+    with pytest.raises(KeyError, match=r"a\.k\.weight"):
+        fuse_heads(
+            {"a.q.weight": torch.zeros(2, 3)},
+            layers=("q", "k"),
+            fused="qk",
+            heads=2,
+        )
 
 
 if __name__ == "__main__":

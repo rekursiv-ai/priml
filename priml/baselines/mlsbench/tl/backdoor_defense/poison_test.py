@@ -78,6 +78,25 @@ def test_the_dataset_relabels_its_poisoned_images_to_the_target(tmp_path: Path) 
     assert torch.equal(data.eval_label, torch.tensor([0, 1, 2, 0, 1]))
 
 
+def test_the_dataset_never_poisons_the_target_class(tmp_path: Path) -> None:
+    data = poisoned(tmp_path, fraction=0.8)
+    assert data.is_poison.tolist() == [False, True, True, False, True]
+
+
+def test_the_dataset_picks_its_poison_with_the_configured_seed(tmp_path: Path) -> None:
+    config = poisoned(tmp_path).config
+    for seed in range(8):
+        config.poison_seed = seed
+        picked = select_poison_indices(
+            [0, 1, 2, 0, 1],
+            poison_fraction=0.4,
+            target_class=0,
+            rng=python_generator(seed),
+        )
+        chosen = config.make().is_poison.nonzero().flatten()
+        assert chosen.tolist() == sorted(picked)
+
+
 def test_the_analysis_pass_is_in_order_and_triggers_only_poisoned_images(
     tmp_path: Path,
 ) -> None:

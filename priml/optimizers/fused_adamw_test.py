@@ -21,27 +21,27 @@ if TYPE_CHECKING:
 # to perform, so an error in the module cannot hide here.
 def _reference(
     parameter: Tensor,
-    gradient: Tensor,
-    first: Tensor,
-    second: Tensor,
+    gradients: list[Tensor],
     *,
-    step: int,
     lr: float,
     beta1: float,
     beta2: float,
     eps: float,
     weight_decay: float,
 ) -> Tensor:
-    """One AdamW step written out longhand, in the fused spelling."""
-    decayed: Tensor = parameter.clone() * (1 - lr * weight_decay)
-    first = first.lerp(gradient, 1 - beta1)
-    second = second.lerp(gradient.square(), 1 - beta2)
-    denominator = (second / float(1 - beta2**step)).sqrt() + eps
-    update = first / denominator * float(lr / (1 - beta1**step))
-    return decayed - update
+    """One AdamW step per gradient written out longhand, in the fused spelling."""
+    first = torch.zeros_like(parameter)
+    second = torch.zeros_like(parameter)
+    for step, gradient in enumerate(gradients, start=1):
+        first = first.lerp(gradient, 1 - beta1)
+        second = second.lerp(gradient.square(), 1 - beta2)
+        denominator = (second / float(1 - beta2**step)).sqrt() + eps
+        update = first / denominator * float(lr / (1 - beta1**step))
+        parameter = parameter * (1 - lr * weight_decay) - update
+    return parameter
 
 
-def test_one_step_matches_the_longhand_arithmetic() -> None:
+def test_two_steps_match_the_longhand_arithmetic() -> None:
     """The compiled kernel computes what the module says it computes.
 
     Compared with a tolerance rather than ``torch.equal``: the reference runs
@@ -52,26 +52,32 @@ def test_one_step_matches_the_longhand_arithmetic() -> None:
     """
     torch.manual_seed(0)
     initial = torch.randn(8, 4)
-    gradient = torch.randn(8, 4)
+    gradients = [torch.randn(8, 4), torch.randn(8, 4)]
 
     parameter = initial.clone().requires_grad_(True)
-    parameter.grad = gradient.clone()
     # Eager: this asserts the arithmetic, which is the same either way, and
     # Dynamo traces the step on first use for 10s that is never cached. What
     # compiling changes is the last bits, which the goldens pin.
-    FusedAdamW([parameter], lr=0.6, betas=(0.8, 0.95), eps=1e-10, compile=False).step()
+    optimizer = FusedAdamW(
+        [parameter],
+        lr=0.6,
+        betas=(0.8, 0.95),
+        eps=0.1,
+        weight_decay=0.3,
+        compile=False,
+    )
+    for gradient in gradients:
+        parameter.grad = gradient.clone()
+        optimizer.step()
 
     expected = _reference(
         initial,
-        gradient,
-        torch.zeros_like(initial),
-        torch.zeros_like(initial),
-        step=1,
+        gradients,
         lr=0.6,
         beta1=0.8,
         beta2=0.95,
-        eps=1e-10,
-        weight_decay=0.0,
+        eps=0.1,
+        weight_decay=0.3,
     )
     torch.testing.assert_close(parameter.detach(), expected, rtol=0, atol=1e-6)
 
@@ -175,12 +181,21 @@ def test_compile_wraps_the_update_once_per_process(
     try:
         first = FusedAdamW([torch.zeros(2, requires_grad=True)])
         second = FusedAdamW([torch.zeros(3, requires_grad=True)])
-        FusedAdamW([torch.zeros(2, requires_grad=True)], compile=False)
     finally:
         _compiled_update.cache_clear()
 
     assert compiled == [(_adamw_update, False)]
     assert first._update is second._update
+
+
+def test_an_eager_optimizer_compiles_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(fn: object, *, dynamic: object) -> Callable[..., None]:
+        raise AssertionError((fn, dynamic))
+
+    monkeypatch.setattr(torch, "compile", refuse)
+    _compiled_update.cache_clear()
+
+    FusedAdamW([torch.zeros(2, requires_grad=True)], compile=False)
 
 
 def test_parameters_without_a_gradient_are_left_alone() -> None:
@@ -229,6 +244,41 @@ def test_invalid_hyperparameters_are_refused(
     """Every hyperparameter is bounded at construction, not at the first step."""
     with pytest.raises(ValueError, match=message):
         build([torch.zeros(2, requires_grad=True)])
+
+
+def test_the_constructor_defaults_are_the_configs() -> None:
+    config = FusedAdamW.Config()
+    config.compile = False
+    parameters = [torch.zeros(2, requires_grad=True)]
+    built = FusedAdamW(parameters, compile=False)
+    assert built.defaults == config.make()(parameters).defaults
+
+
+def test_every_hyperparameter_may_be_zero() -> None:
+    """With no memory and no floor the update is the gradient's sign."""
+    parameter = torch.tensor([0.5, -1.25], requires_grad=True)
+    parameter.grad = torch.tensor([2.0, -4.0])
+    FusedAdamW([parameter], lr=0.25, betas=(0.0, 0.0), eps=0.0, compile=False).step()
+    assert torch.equal(parameter.detach(), torch.tensor([0.25, -1.0]))
+    FusedAdamW([parameter], lr=0.0, compile=False).step()
+    assert torch.equal(parameter.detach(), torch.tensor([0.25, -1.0]))
+
+
+def test_the_step_ignores_the_global_default_dtype() -> None:
+    """Built under a half-precision default, the rate still holds its fp32 value."""
+    stepped: list[Tensor] = []
+    for dtype in (torch.float32, torch.bfloat16):
+        parameter = torch.tensor([0.5, -1.25], requires_grad=True)
+        parameter.grad = torch.tensor([0.3, -0.7])
+        original = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        try:
+            optimizer = FusedAdamW([parameter], lr=0.123, compile=False)
+        finally:
+            torch.set_default_dtype(original)
+        optimizer.step()
+        stepped.append(parameter.detach())
+    assert torch.equal(stepped[0], stepped[1])
 
 
 def test_the_config_builds_a_constructor_awaiting_parameters() -> None:

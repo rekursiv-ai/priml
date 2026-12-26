@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest import mock
+
 from configgle import PartialConfig
 
 import pytest
@@ -42,23 +44,46 @@ def test_scaled_sign_counts_zero_as_positive() -> None:
 
 
 def test_qsgd_rounds_up_exactly_when_the_draw_is_below_the_remainder() -> None:
-    grad = torch.tensor([0.375, -0.5, 0.0])
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(0)
-        draws = torch.rand(3)
-        torch.manual_seed(0)
-        out = qsgd(grad, name="w", levels=4, clip_norm=1.0)
-    norm = grad.norm()
-    level = 4 / norm * grad.abs()
-    expected = (level.floor() + (draws < level - level.floor()).float()) * grad.sign()
-    assert torch.equal(out, norm / 4 * expected)
+    grad = torch.tensor([1.0, 1.0, -1.0, -1.0])
+    draws = torch.tensor([0.5, 0.49, 0.51, 0.49])
+    with mock.patch.object(torch, "rand_like", return_value=draws):
+        out = qsgd(grad, name="w", levels=3, clip_norm=4.0)
+    norm = 2.0
+    assert torch.equal(out, norm / 3 * torch.tensor([1.0, 2.0, -1.0, -2.0]))
 
 
-def test_qsgd_clips_a_large_gradient_to_the_norm() -> None:
-    grad = torch.tensor([3.0, 4.0])
-    out = qsgd(grad, name="w", levels=8, clip_norm=1.0)
-    assert out.norm() <= 1.0
-    assert torch.equal(out.sign(), grad.sign())
+@pytest.mark.parametrize(
+    ("draws", "steps"),
+    [
+        ([0.9, 0.9], [4.0, -6.0]),
+        ([0.9, 0.0], [4.0, -7.0]),
+        ([0.0, 0.9], [5.0, -6.0]),
+        ([0.0, 0.0], [5.0, -7.0]),
+    ],
+)
+def test_qsgd_clips_a_large_gradient_before_rounding_it(
+    draws: list[float],
+    steps: list[float],
+) -> None:
+    grad = torch.tensor([3.0, -4.0])
+    with mock.patch.object(torch, "rand_like", return_value=torch.tensor(draws)):
+        out = qsgd(grad, name="w", levels=8, clip_norm=1.0)
+    clipped_norm = (grad * (1.0 / (grad.norm() + 1e-6))).norm()
+    assert torch.equal(out, clipped_norm / 8 * torch.tensor(steps))
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+)
+def test_qsgd_returns_one_dtype_whether_or_not_the_gradient_is_zero(
+    dtype: torch.dtype,
+) -> None:
+    zero, one = (
+        qsgd(grad, name="w", levels=4, clip_norm=1.0)
+        for grad in (torch.zeros(3, dtype=dtype), torch.ones(3, dtype=dtype))
+    )
+    assert zero.dtype == one.dtype
 
 
 def test_qsgd_returns_a_zero_gradient_without_drawing() -> None:
@@ -94,6 +119,18 @@ def test_error_feedback_weights_the_residual_by_beta() -> None:
         feedback(torch.tensor([0.0, 0.0]), name="w"),
         torch.tensor([0.0, 1.0]),
     )
+
+
+def test_error_feedback_names_the_parameter_to_the_compressor_it_wraps() -> None:
+    inner = ErrorFeedback.Config()
+    inner.compressor = PartialConfig(top_k, ratio=0.5)
+    config = ErrorFeedback.Config()
+    config.compressor = inner
+    feedback = config.make()
+    feedback(torch.tensor([3.0, 1.0]), name="w")
+    feedback(torch.tensor([5.0, 2.0]), name="b")
+    assert isinstance(feedback.compressor, ErrorFeedback)
+    assert feedback.compressor.residuals.keys() == {"w", "b"}
 
 
 def test_error_feedback_state_round_trips() -> None:

@@ -8,8 +8,11 @@ exact; there is no tolerance.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
+import functools
+
+import numpy as np
 import pytest
 import torch
 
@@ -50,6 +53,12 @@ def test_the_poisoned_positions_and_pythons_generator_match_the_driver() -> None
 
 def test_both_triggers_stamp_the_drivers_pixels() -> None:
     assert_exact(stored("trigger/"), reference.trigger_record())
+
+
+@pytest.mark.parametrize("name", list(reference.VARIANTS))
+def test_the_defense_inputs_are_float32_as_the_drivers(name: str) -> None:
+    features, logits, _ = reference.defense_inputs(name)
+    assert (features.dtype, logits.dtype) == (np.float32, np.float32)
 
 
 def test_z_score_inputs_spread_on_every_axis_and_svd_inputs_on_one() -> None:
@@ -190,6 +199,20 @@ def two_source_split(
     return first_two
 
 
+def test_decoding_rejects_a_batch_with_more_images_than_labels(
+    two_source_split: Callable[[str], tuple[torch.Tensor, torch.Tensor]],
+) -> None:
+    config = reference.SETTINGS[reference.FIRST].factory().dataset
+    image = normalize(
+        two_source_split("cifar10")[0][:1],
+        mean=torch.tensor(config.mean),
+        std=torch.tensor(config.std),
+    )
+    batch = {"media": torch.cat([image, image]), "label": torch.tensor([0])}
+    with pytest.raises(ValueError, match="shorter"):
+        reference.decode_record(reference.FIRST, ([[batch]], []))
+
+
 def test_decoding_rejects_a_matching_centre_with_an_off_centre_corruption(
     two_source_split: Callable[[str], tuple[torch.Tensor, torch.Tensor]],
 ) -> None:
@@ -223,10 +246,11 @@ def test_decoding_matches_clean_and_triggered_crops(
     height, width = source.shape[-2:]
     padded = torch.nn.functional.pad(source, (pad,) * 4)
     mean, std = torch.tensor(config.mean), torch.tensor(config.std)
+    last = 2 * pad
     cases = (
         ((0, 2, 3, 1, True), (1, 1, 2, 1, False)),
         ((0, 0, 1, 0, False), (1, 3, 4, 0, True)),
-        ((1, 4, 0, 1, False), (0, 1, 4, 0, True)),
+        ((1, last, 0, 1, False), (0, 1, last, 0, True)),
     )
     batches: list[list[dict[str, torch.Tensor]]] = []
     for pass_cases in cases:
@@ -280,29 +304,53 @@ def test_the_port_record_joins_every_component(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    def fake(name: str) -> Callable[..., dict[str, torch.Tensor]]:
-        def component(*args: object, **_options: object) -> dict[str, torch.Tensor]:
-            return {f"{name}/{args[:1]}": torch.zeros(1)}
+    whole = ("poison_record", "trigger_record", "defense_record", "lockstep_record")
+    for name in (*whole, "tiny_record", "main_record", "decode_record"):
+        monkeypatch.setattr(reference, name, functools.partial(named_record, name))
+    monkeypatch.setattr(reference, "loader_batches", "{} loaded in {}".format)
+    monkeypatch.setattr(
+        vision_reference,
+        "setting_record",
+        functools.partial(named_record, "setting_record"),
+    )
+    expected = {key for name in whole for key in named_record(name)}
+    for setting, spec in reference.SETTINGS.items():
+        loaded = f"{setting} loaded in {tmp_path}"
+        expected |= named_record("tiny_record", setting, tmp_path).keys()
+        expected |= named_record("main_record", setting).keys()
+        expected |= named_record("decode_record", setting, loaded).keys()
+        expected |= named_record(
+            "setting_record",
+            spec.vision,
+            spec.factory,
+            key=setting,
+        ).keys()
+    assert reference.port_record(tmp_path).keys() == expected
 
-        return component
 
-    for name in (
-        "poison_record",
-        "trigger_record",
-        "defense_record",
-        "lockstep_record",
-        "tiny_record",
-        "main_record",
-        "loader_batches",
-        "decode_record",
+def named_record(
+    name: str,
+    *args: object,
+    **options: object,
+) -> dict[str, torch.Tensor]:
+    """Stand in for a component: one value, named by the call that made it."""
+    return {f"{name}{args}{options}": torch.zeros(2)}
+
+
+def test_the_tiny_record_is_measured_on_its_datasets_images(tmp_path: Path) -> None:
+    reference.tiny_record("mobilenetv2-fmnist-badnets", tmp_path)
+    written = cast(dict[str, torch.Tensor], torch.load(tmp_path / "test.pt"))
+    assert torch.equal(written["media"], reference.synthetic("fmnist")[0])
+
+
+def test_each_dataset_has_its_own_synthetic_split_as_prepare_caches_it() -> None:
+    for dataset, split in (
+        ("cifar10", vision_reference.synthetic_split()),
+        ("fmnist", vision_reference.prepared_gray_split()),
     ):
-        monkeypatch.setattr(reference, name, fake(name))
-    monkeypatch.setattr(vision_reference, "setting_record", fake("setting_record"))
-    record = reference.port_record(tmp_path)
-    for setting in reference.SETTINGS:
-        assert f"main_record/{(setting,)}" in record
-        assert f"setting_record/{(reference.SETTINGS[setting].vision,)}" in record
-    assert "poison_record/()" in record
+        media, label = reference.synthetic(dataset)
+        assert torch.equal(media, split[0])
+        assert torch.equal(label, split[1])
 
 
 @pytest.mark.parametrize("setting", list(reference.SETTINGS))

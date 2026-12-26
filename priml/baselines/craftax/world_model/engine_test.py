@@ -31,23 +31,28 @@ from priml.baselines.craftax.world_model.engine import (
 )
 from priml.baselines.craftax.world_model.loss import cell_nll, scalar_nll
 from priml.baselines.craftax.world_model.model import DecoderBlock, WorldModel
-from priml.baselines.craftax.world_model.schema import done_id
+from priml.baselines.craftax.world_model.schema import done_id, number_id
 from priml.baselines.craftax.world_model.scripts.engine_checks import (
     forced_control,
     no_done,
     segment_prefix,
 )
 from priml.baselines.craftax.world_model.testing import (
+    FakeStream,
     ScriptedCuda,
     random_segment,
     row_state,
     small_schema,
+    tiny_config,
     tiny_model,
 )
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import Sdpa, SdpaNaive
+from priml.model.attention.rope import RoPE
+from priml.model.norm import RMSNorm
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden
 
 
@@ -109,6 +114,29 @@ def test_teacher_forced_log_probs_match_training_forward(untied_output: bool) ->
     assert bool(engine.state.needs_start[0])
 
 
+def test_a_decoder_with_grouped_key_heads_decodes_as_its_training_forward() -> None:
+    schema = small_schema()
+    config = tiny_config(schema)
+    block = config.decoder.stack.block
+    assert isinstance(block, DecoderBlock.Config)
+    assert isinstance(block.attn, Attention.Config)
+    block.attn.num_heads_kv = 2
+    torch.manual_seed(0)
+    model = config.make().eval()
+    attn = model.decoder.stack.blocks[0].get_submodule("attn")
+    assert isinstance(attn, Attention)
+    assert attn.num_heads > attn.num_heads_kv == 2
+    segment = random_segment(schema, 1, seed=1)
+    batch = pack_windows([[segment]], t_g=3, s_max=1)
+    with torch.no_grad():
+        local = model.logits(batch).local
+    expected = _local_log_probs(model, local, segment=segment)
+    engine = Engine(model, rows=1, t_max=8, generator=torch.Generator())
+    engine.start(forced_control(engine, segment, 0))
+    logp = engine.decide(forced_control(engine, segment, 0)).job.logp
+    torch.testing.assert_close(logp[0], expected[1], rtol=0, atol=1e-4)
+
+
 def test_the_engine_matches_its_golden(regenerate_b4b: bool) -> None:
     """A tiny model's first free-running decision in two rows, frozen.
 
@@ -118,8 +146,10 @@ def test_the_engine_matches_its_golden(regenerate_b4b: bool) -> None:
     hold on every host: the start and act jobs' tokens and log-probabilities,
     and the actions.
     """
+    # Outside the float64 mode: ``tiny_model`` caches the weights it draws, and the
+    # mode's would then reach every later test in the process.
+    model = tiny_model(small_schema())
     with host_agnostic_numerics():
-        model = tiny_model(small_schema())
         fill_portable(model, seed=73)
         engine = Engine(
             model,
@@ -140,6 +170,80 @@ def test_the_engine_matches_its_golden(regenerate_b4b: bool) -> None:
         },
         regenerate=regenerate_b4b,
     )
+
+
+def test_an_engine_runs_on_its_models_device_in_its_dtype() -> None:
+    """``meta`` stands in for a GPU: combining it with a host tensor raises."""
+    meta = torch.device("meta")
+    model = tiny_model(small_schema(), global_layers=2).to(meta, torch.bfloat16)
+    engine = Engine(model, rows=3, t_max=8, generator=torch.Generator())
+    engine.reset(torch.tensor([True, False, True]))
+    engine.prefill(
+        torch.tensor([0, 2]),
+        Prefix(
+            # small_schema shows 3 cells; Prefix holds one action fewer than frames.
+            cells=torch.zeros(2, 3, 3, 8, dtype=torch.uint8),
+            aux=torch.zeros(2, 3, 4, dtype=torch.int16),
+            actions=torch.zeros(2, 2, dtype=torch.uint8),
+            starts_episode=True,
+        ),
+    )
+    engine.start(engine.control())
+    decision = engine.decide(engine.control())
+    assert decision.action.device == decision.job.tokens.device == meta
+    outcome = engine.outcome(decision.job.tokens)
+    tokens = engine.job_tokens(
+        reward=outcome.reward,
+        done=outcome.done,
+        cells=outcome.cells,
+        aux=outcome.aux,
+    )
+    assert tokens.device == meta
+    assert engine.state.keys.dtype == engine.state.values.dtype == torch.bfloat16
+
+
+def test_rows_named_on_the_host_reset_on_the_engines_device() -> None:
+    model = tiny_model(small_schema())
+    with fake_accelerator("the engine"):
+        engine = Engine(model.cuda(), rows=2, t_max=8, generator=torch.Generator())
+        engine.reset(torch.tensor([True, False]))
+        assert engine.state.needs_start.device.type == "cuda"
+
+
+def test_a_control_forces_nothing_and_leaves_every_row_active() -> None:
+    engine = Engine(
+        tiny_model(small_schema()),
+        rows=2,
+        t_max=8,
+        generator=torch.Generator(),
+    )
+    control = engine.control()
+    assert control.active.all()
+    assert control.start_forced.shape == control.job_forced.shape == (2, 9)
+    for forced in (control.start_forced, control.action_forced, control.job_forced):
+        assert not forced.any()
+
+
+def test_job_tokens_are_the_ids_outcome_reads_back() -> None:
+    schema = small_schema()
+    engine = Engine(tiny_model(schema), rows=1, t_max=8, generator=torch.Generator())
+    segment = random_segment(schema, 2, seed=3)
+    reward, done = torch.tensor([-1, 234]), torch.tensor([False, True])
+    cells, aux = segment.cells[:2], segment.aux[:2]
+    tokens = engine.job_tokens(reward=reward, done=done, cells=cells, aux=aux)
+    assert tokens.shape == (2, schema.local_slots, len(schema.cell_fields))
+    assert tokens[:, 0, 0].tolist() == [number_id(-1), number_id(234)]
+    assert tokens[:, 1, 0].tolist() == [done_id(done=False), done_id(done=True)]
+    offsets = torch.tensor([field.offset for field in schema.cell_fields])
+    assert torch.equal(tokens[:, 2:5], cells.long() + offsets)
+    assert torch.equal(tokens[:, 5:, 0], aux.long() + number_id(0))
+    single = torch.cat([tokens[:, :2], tokens[:, 5:]], dim=1)
+    assert not single[..., 1:].any()
+    outcome = engine.outcome(tokens)
+    assert torch.equal(outcome.reward, reward)
+    assert torch.equal(outcome.done, done)
+    assert torch.equal(outcome.cells, cells.long())
+    assert torch.equal(outcome.aux, aux.long())
 
 
 @pytest.mark.parametrize("t_max", [4, 10])
@@ -202,21 +306,34 @@ def test_a_decoder_stack_with_an_input_projection_is_refused() -> None:
         Engine(model, rows=1, t_max=8, generator=torch.Generator())
 
 
-def test_a_post_norm_global_block_is_refused() -> None:
+@pytest.mark.parametrize("layout", ["post-norm", "split-projections", "normed-output"])
+def test_a_global_block_laid_out_otherwise_is_refused(layout: str) -> None:
     model = tiny_model(small_schema())
     block = model.transformer.blocks[0]
     assert isinstance(block, TransformerBlock)
-    block.prenorm = False
+    assert isinstance(block.attn, VarlenAttention)
+    if layout == "post-norm":
+        block.prenorm = False
+    elif layout == "split-projections":
+        block.attn.split_qkv_projection = True
+    else:
+        block.attn.norm_out = RMSNorm.Config(channels_in=2).make()
     with pytest.raises(ValueError, match="pre-norm global blocks"):
         Engine(model, rows=1, t_max=8, generator=torch.Generator())
 
 
-def test_a_decoder_self_attention_with_split_projections_is_refused() -> None:
+@pytest.mark.parametrize("layout", ["split-projections", "rotary", "normed-output"])
+def test_a_decoder_self_attention_laid_out_otherwise_is_refused(layout: str) -> None:
     model = tiny_model(small_schema())
     block = model.decoder.stack.blocks[0]
     assert isinstance(block, DecoderBlock)
     assert isinstance(block.attn, Attention)
-    block.attn.split_qkv_projection = True
+    if layout == "split-projections":
+        block.attn.split_qkv_projection = True
+    elif layout == "rotary":
+        block.attn.rope = RoPE.Config(channels_head=4).make()
+    else:
+        block.attn.norm_out = RMSNorm.Config(channels_in=2).make()
     with pytest.raises(ValueError, match="decoder self-attention with a fused QKV"):
         Engine(model, rows=1, t_max=8, generator=torch.Generator())
 
@@ -332,7 +449,16 @@ def test_a_graphed_step_captures_once_and_replays_eager_steps_into_its_buffers()
     graphed = Engine(model, rows=2, t_max=16, generator=torch.Generator())
     cuda = ScriptedCuda(generator=graphed.generator)
     cuda.engine = graphed
-    replay = GraphedStep(graphed, cuda=cuda.calls(), warmup=2)
+    waited: list[torch.device] = []
+
+    def current_stream(device: torch.device) -> FakeStream:
+        waited.append(device)
+        return cuda.current_stream(device)
+
+    calls = dataclasses.replace(cuda.calls(), current_stream=current_stream)
+    replay = GraphedStep(graphed, cuda=calls, warmup=2)
+    assert set(waited) == {torch.device("cpu")}
+    assert cuda.devices == [torch.device("cpu")]
     assert cuda.log == [
         "enter cpu",
         "side on cpu at 0",

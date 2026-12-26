@@ -7,7 +7,7 @@ run. ``reference_test.py`` checks every method's numbers against the scripts.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest import mock
 
 import pytest
@@ -20,6 +20,12 @@ from priml.baselines.mlsbench.tl.machine_unlearning.methods import (
     Scrub,
     reinitialize,
 )
+
+
+if TYPE_CHECKING:
+    from configgle import Makeable
+
+    from priml.baselines.mlsbench.tl.machine_unlearning.methods import UnlearningMethod
 
 
 CLASSES: Final = 3
@@ -77,23 +83,27 @@ def test_negative_gradient_subtracts_the_weighted_forget_loss() -> None:
 def test_reinitialize_resets_norms_and_redraws_every_weight() -> None:
     torch.manual_seed(0)
     model = torch.nn.Sequential(
-        torch.nn.Conv2d(3, 4, 3),
+        torch.nn.Conv2d(2, 4, (3, 5)),
         torch.nn.BatchNorm2d(4),
         torch.nn.Linear(4, CLASSES),
     )
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.fill_(7.0)
+    torch.manual_seed(1)
     reinitialize(model)
     conv, norm, linear = model
     assert isinstance(conv, torch.nn.Conv2d)
     assert isinstance(norm, torch.nn.BatchNorm2d)
     assert isinstance(linear, torch.nn.Linear)
-    assert (conv.weight != 7).all()
+    torch.manual_seed(1)
+    draws = torch.randn(4, 2, 3, 5), torch.randn(CLASSES, 4)
+    fan_out, fan_in = 4 * 3 * 5, 4
+    torch.testing.assert_close(conv.weight, draws[0] * (2 / fan_out) ** 0.5)
+    torch.testing.assert_close(linear.weight, draws[1] * (2 / fan_in) ** 0.5)
     assert (torch.as_tensor(conv.bias) == 7).all()
     assert torch.equal(norm.weight, torch.ones(4))
     assert torch.equal(norm.bias, torch.zeros(4))
-    assert (linear.weight != 7).all()
     assert torch.equal(torch.as_tensor(linear.bias), torch.zeros(CLASSES))
 
 
@@ -145,6 +155,57 @@ def test_bad_teacher_distills_retained_from_the_original_forget_from_the_random(
     assert loss > 0.01
 
 
+def doubled(model: torch.nn.Module) -> None:
+    """Double every parameter, so a linear network doubles its logits."""
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.mul_(2)
+
+
+def test_bad_teacher_divides_every_networks_logits_by_the_temperature() -> None:
+    retain, forget = batches()
+    model, optimizer = tiny()
+    with torch.no_grad():
+        student = model.forward(torch.cat([retain[0], forget[0]])) / 2
+    target = torch.softmax(torch.cat([student[:2], 2 * student[2:]]), dim=1)
+    config = BadTeacher.Config()
+    config.reinit = doubled
+    config.temperature = 2.0
+    loss = config.make().unlearn_step(model, retain, forget, optimizer, step=0, epoch=0)
+    torch.testing.assert_close(
+        loss,
+        torch.nn.functional.kl_div(
+            torch.log_softmax(student, dim=1),
+            target,
+            reduction="batchmean",
+        ),
+    )
+    assert loss > 0.001
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        RetainFinetune.Config(),
+        NegativeGradient.Config(),
+        BadTeacher.Config(),
+        Scrub.Config(),
+    ],
+    ids=["retain_finetune", "negative_gradient", "bad_teacher", "scrub"],
+)
+def test_every_method_stays_on_its_batches_device(
+    config: Makeable[UnlearningMethod],
+) -> None:
+    model = torch.nn.Linear(FEATURES, CLASSES, device="meta")
+    optimizer = torch.optim.Adam(model.parameters())
+    retain, forget = (
+        (media.to("meta"), label.to("meta")) for media, label in batches()
+    )
+    method = config.make()
+    loss = method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=0)
+    assert loss.device.type == "meta"
+
+
 @pytest.mark.parametrize(("epoch", "updates"), [(0, 2), (1, 2), (2, 1)])
 def test_scrub_runs_its_max_step_only_in_the_first_two_epochs(
     epoch: int,
@@ -168,6 +229,49 @@ def test_scrub_min_loss_is_gamma_times_cross_entropy_without_the_kl() -> None:
     config.alpha = 0.0
     loss = config.make().unlearn_step(model, retain, forget, optimizer, step=0, epoch=2)
     assert torch.equal(loss, 0.99 * ce)
+
+
+def distillation(
+    student: torch.Tensor,
+    teacher: torch.Tensor,
+    *,
+    temperature: float,
+) -> torch.Tensor:
+    """Return the squared temperature times the mean KL of the softened softmaxes."""
+    p = torch.softmax(teacher / temperature, dim=1)
+    q = torch.softmax(student / temperature, dim=1)
+    return temperature**2 * (p * (p / q).log()).sum(dim=1).mean()
+
+
+def test_scrub_min_loss_adds_alpha_times_the_softened_kl_to_its_teacher() -> None:
+    retain, forget = batches()
+    model, optimizer = tiny()
+    config = Scrub.Config()
+    config.alpha, config.gamma, config.temperature = 0.25, 0.5, 2.0
+    method = config.make()
+    teacher = method.teacher = torch.nn.Linear(FEATURES, CLASSES)
+    with torch.no_grad():
+        student = model.forward(retain[0])
+        kl = distillation(student, teacher.forward(retain[0]), temperature=2.0)
+        ce = torch.nn.functional.cross_entropy(student, retain[1])
+    assert kl > 0.01
+    loss = method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=2)
+    torch.testing.assert_close(loss, 0.5 * ce + 0.25 * kl)
+
+
+def test_scrub_max_step_pushes_the_forget_batch_away_from_the_teacher() -> None:
+    retain, forget = batches()
+    model, _ = tiny()
+    config = Scrub.Config()
+    config.alpha = config.gamma = 0.0
+    method = config.make()
+    teacher = method.teacher = torch.nn.Linear(FEATURES, CLASSES)
+    target = teacher.forward(forget[0])
+    before = distillation(model.forward(forget[0]), target, temperature=4.0)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=0)
+    after = distillation(model.forward(forget[0]), target, temperature=4.0)
+    assert after > before
 
 
 if __name__ == "__main__":

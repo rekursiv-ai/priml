@@ -23,7 +23,6 @@ import io
 import random
 import sys
 
-from PIL import Image
 from torch import Tensor, nn
 
 import numpy as np
@@ -37,6 +36,8 @@ from priml.testing.golden import rng_fingerprint
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
     from types import ModuleType
+
+    from PIL import Image
 
 PRISTINE: Final = Path(
     "harbor/tasks-docker/mls-bench__security-poison-robust-learning/tests/meta"
@@ -67,7 +68,7 @@ LOCKSTEP_EPOCHS: Final = 2
 """Epochs of a lockstep run, so the second runs at an annealed rate."""
 
 LOCKSTEP_BATCH: Final = reference.LOADER_IMAGES
-"""Batch size of a lockstep run: four batches per pass over the synthetic split."""
+"""Batch size of a lockstep run: one batch per pass over the synthetic split."""
 
 LOCKSTEP_FRACTION: Final = "0.5"
 """Poison fraction of a lockstep run: three of the synthetic split's seven images."""
@@ -569,9 +570,7 @@ class Served:
         image = self.media[index]
         if self.transform is None:
             return image, self.targets[index]
-        return self.transform(
-            Image.fromarray(image.permute(1, 2, 0).squeeze(-1).contiguous().numpy()),
-        ), self.targets[index]
+        return self.transform(upstream.pil(image)), self.targets[index]
 
 
 class _Splits:

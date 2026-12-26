@@ -9,6 +9,7 @@ import torch
 
 from priml.baselines.sudoku.views import (
     IDENTITY_DIGITS,
+    IDENTITY_LINES,
     NINE_VIEWS,
     View,
     validate_grid_permutation,
@@ -59,6 +60,39 @@ def test_a_transpose_only_view_moves_positions_on_the_grid_device(
     assert method(transpose, meta).device == meta.device
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    ("rows", "cols"),
+    [
+        ((4, 5, 3, 8, 6, 7, 1, 2, 0), IDENTITY_LINES),
+        (IDENTITY_LINES, (6, 7, 8, 0, 1, 2, 3, 4, 5)),
+        ((4, 5, 3, 8, 6, 7, 1, 2, 0), (6, 7, 8, 0, 1, 2, 3, 4, 5)),
+    ],
+    ids=["rows", "columns", "both"],
+)
+def test_a_view_reads_each_output_line_from_its_source_line(
+    rows: tuple[int, ...],
+    cols: tuple[int, ...],
+    *,
+    transpose: bool,
+) -> None:
+    """The grid is transposed first, then its rows and columns are picked."""
+    view = View("lines", IDENTITY_DIGITS, transpose, rows, cols)
+    grid = torch.arange(100, 100 + 2 * 81).reshape(2, 81)
+    # View.apply reads SudokuSpec's 9 x 9 board.
+    board = grid.reshape(2, 9, 9)
+    source = board.transpose(1, 2) if transpose else board
+    expected = torch.stack(
+        [source[:, rows[row], cols[col]] for row in range(9) for col in range(9)],
+        dim=1,
+    )
+    with torch.device("meta"):
+        out = view.apply(grid)
+        back = view.invert(out)
+    assert torch.equal(out, expected)
+    assert torch.equal(back, grid)
+
+
 def test_view_validation_rejects_a_non_permutation() -> None:
     bad = View("bad", (1, 1, 2, 3, 4, 5, 6, 7, 8), False)
     with pytest.raises(ValueError, match="digit_permutation"):
@@ -68,11 +102,11 @@ def test_view_validation_rejects_a_non_permutation() -> None:
 def test_view_validation_accepts_the_frozen_table_and_checks_both_line_axes() -> None:
     validate_views(NINE_VIEWS)
     bad_lines = (0, 1, 3, 2, 4, 5, 6, 7, 8)
-    with pytest.raises(ValueError, match="row_permutation"):
+    with pytest.raises(ValueError, match=r"^row_permutation must"):
         validate_views(
             (View("rows", IDENTITY_DIGITS, False, row_permutation=bad_lines),),
         )
-    with pytest.raises(ValueError, match="col_permutation"):
+    with pytest.raises(ValueError, match=r"^col_permutation must"):
         validate_views(
             (View("cols", IDENTITY_DIGITS, False, col_permutation=bad_lines),),
         )

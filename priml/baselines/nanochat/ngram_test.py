@@ -404,6 +404,12 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
         match=r"^Table width 10 must be half of heads x channels 24\.$",
     ):
         ngram_mix(value, [gate], [narrow, weight], [index, index], [narrow, sink], [])
+    # The CUDA kernel strides every table by the first one's width.
+    with pytest.raises(
+        ValueError,
+        match=r"^Table width 10 must be half of heads x channels 24\.$",
+    ):
+        ngram_mix(value, [gate], [weight, narrow], [index, index], [sink, narrow], [])
     strided = torch.zeros(12, 5).t()
     with pytest.raises(ValueError, match=r"^Tables must be contiguous\.$"):
         ngram_mix(value, [gate], [strided, weight], [index, index], [sink, sink], [])

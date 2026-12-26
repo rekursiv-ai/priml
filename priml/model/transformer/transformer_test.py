@@ -162,7 +162,11 @@ def test_a_shared_rotary_rotates_every_block_once_per_forward(
     monkeypatch.setattr(shared.rope, "forward", calls)
     tokens, positions = torch.randint(0, 128, (2, 4)), torch.arange(3, 7)
     expected = plain(tokens, positions=positions)
-    assert torch.equal(shared(tokens, positions=positions), expected)
+    own = Mock()
+    with monkeypatch.context() as context:
+        context.setattr(RoPE, "forward", own)
+        assert torch.equal(shared(tokens, positions=positions), expected)
+    own.assert_not_called()
     assert calls.call_count == 1
     assert torch.equal(shared(tokens), plain(tokens))
     assert calls.call_count == 1

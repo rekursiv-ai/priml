@@ -55,10 +55,10 @@ def test_preparation_is_atomic_and_hashes_the_downloaded_files(
 ) -> None:
     source = tmp_path / "cached-download"
     source.write_bytes(b"downloaded content")
+    cfg = ModelFiles.Config()
+    cfg.directory = tmp_path / "models" / "chronos" / "weights"
     downloads = _Downloads(source=source, interrupted=interrupted)
     monkeypatch.setattr(asset_preparation, "hf_hub_download", downloads.download)
-    cfg = ModelFiles.Config()
-    cfg.directory = tmp_path / "weights"
     if interrupted:
         with pytest.raises(OSError, match="interrupted"):
             asset_preparation.prepare_model(cfg)
@@ -83,7 +83,27 @@ def test_preparation_is_atomic_and_hashes_the_downloaded_files(
         (cfg.model_id, name, cfg.revision)
         for name in ("config.json", "model.safetensors")
     ]
-    assert not list(tmp_path.glob(".weights-*"))
+    assert not list(cfg.directory.parent.glob(".weights-*"))
+
+
+def test_files_are_staged_on_the_destination_s_filesystem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "cached-download"
+    source.write_bytes(b"downloaded content")
+    cfg = ModelFiles.Config()
+    cfg.directory = tmp_path / "models" / "weights"
+    staged: list[int] = []
+
+    def download(repo_id: str, filename: str, *, revision: str) -> str:
+        del repo_id, filename, revision
+        staged.append(len(list(cfg.directory.parent.iterdir())))
+        return str(source)
+
+    monkeypatch.setattr(asset_preparation, "hf_hub_download", download)
+    asset_preparation.prepare_model(cfg)
+    assert staged == [1, 1]
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

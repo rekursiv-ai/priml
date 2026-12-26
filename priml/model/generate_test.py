@@ -344,7 +344,8 @@ def test_generate_forwards_cache_metadata_and_stops_at_eos() -> None:
     assert model.block.attn.device == prompt.device
     assert model.block.attn.dtype == model.proj_in.weight.dtype
     assert len(model.block.seen_caches) == 2
-    assert model.block.seen_caches[0] is model.block.seen_caches[1]
+    for seen in model.block.seen_caches:
+        assert seen[model.block.attn.depth_index] is model.block.attn.cache
     assert len(model.proj_in.inputs) == 2
     assert torch.equal(model.proj_in.inputs[0], prompt)
     assert torch.equal(model.proj_in.inputs[1], torch.tensor([[2]]))

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
+from unittest import mock
 
 import math
 
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.mlsbench.dl.vision.testing import Returning
 from priml.baselines.name_that_llm import logistic
 from priml.baselines.name_that_llm.logistic import LBFGS, LogisticRegression
 from priml.testing.golden import mismatches
@@ -37,6 +39,24 @@ def test_logistic_rejects_misaligned_targets_before_mutating_fit_state(
         )
     assert model.n_features_in_ == 0
     assert model.classes_.size == 0
+    assert model.coef_.shape == (0, 0)
+    assert model.intercept_.size == model.n_iter_.size == 0
+
+
+def test_logistic_probabilities_normalize_each_row_by_its_own_maximum() -> None:
+    model = LogisticRegression.Config().make()
+    model.coef_ = np.full((3, 2), 1000, dtype=np.float32)
+    model.intercept_ = np.zeros(3, dtype=np.float32)
+    probabilities = model.predict_proba(np.array([[1, 1], [-1, -1]], dtype=np.float32))
+    assert np.array_equal(probabilities, a2=np.full((2, 3), np.float32(1) / 3))
+
+
+def test_logistic_scores_round_to_float32_before_they_are_compared() -> None:
+    model = LogisticRegression.Config().make()
+    model.coef_ = np.array([[2**12, 1], [2**12, 0], [0, 0]], dtype=np.float32)
+    model.intercept_ = np.zeros(3, dtype=np.float32)
+    probabilities = model.predict_proba(np.array([[2**12, 1]], dtype=np.float32))
+    assert probabilities.tolist() == [[0.5, 0.5, 0]]
 
 
 def test_logistic_probabilities_keep_underflow_subnormal_and_uniform_rows() -> None:
@@ -115,6 +135,39 @@ def test_fit_sums_gradients_in_float64_and_unpacks_the_solver_layout(
     assert model.coef_.tolist() == [[k + 4 * j for j in range(5)] for k in range(4)]
     assert model.intercept_.tolist() == [k + 4 * 5 for k in range(4)]
     assert model.n_iter_.tolist() == [7]
+    assert model.coef_.dtype == model.intercept_.dtype == np.float32
+    assert model.n_iter_.dtype == np.int32
+
+
+def test_fit_minimizes_the_mean_cross_entropy_plus_the_l2_penalty() -> None:
+    features = np.array(
+        [[1.0, -2.0], [0.5, 3.0], [-1.5, 0.25], [2.0, 1.0], [0.0, -1.0]],
+        dtype=np.float32,
+    )
+    targets = np.array([0, 2, 1, 2, 0], dtype=np.int64)
+    weights = np.array(
+        [[0.5, -1.0, 0.25], [1.5, 0.75, -0.5], [-0.25, 2.0, 1.0]],
+        dtype=np.float32,
+    )
+    config = LogisticRegression.Config(inverse_regularization=0.5)
+    solver = Returning((np.zeros(weights.size), 1))
+    with mock.patch.object(LBFGS, "minimize", solver):
+        config.make().fit(features, targets=targets)
+    [((objective,), _)] = solver.calls
+    loss, gradient = cast(_FitObjective, objective)(weights.ravel(order="F"))
+    leaf = torch.from_numpy(weights).double().requires_grad_()
+    logits = torch.from_numpy(features).double() @ leaf[:, :-1].T + leaf[:, -1]
+    entropy = torch.nn.functional.cross_entropy(logits, torch.from_numpy(targets))
+    penalty = leaf[:, :-1].square().sum() / (2 * 0.5 * len(features))
+    expected = entropy + penalty
+    expected.backward()
+    assert leaf.grad is not None
+    assert loss == pytest.approx(expected.item(), rel=1e-6)
+    np.testing.assert_allclose(
+        gradient.reshape(weights.shape, order="F"),
+        leaf.grad.numpy(),
+        rtol=1e-5,
+    )
 
 
 @pytest.mark.parametrize(
@@ -307,6 +360,21 @@ def test_solver_stops_before_a_slope_within_the_change_tolerance(
     np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize(("share", "expected"), [(1, 0), (0.9, 1)])
+def test_solver_stops_at_a_point_within_the_gradient_tolerance(
+    share: float,
+    expected: int,
+) -> None:
+    _, gradient = _quadratic(np.zeros(2))
+    largest = np.linalg.norm(gradient, ord=np.inf)
+    _, updates = (
+        LBFGS.Config(max_iter=1, tolerance_gradient=float(share * largest))
+        .make()
+        .minimize(_quadratic, initial=np.zeros(2))
+    )
+    assert updates == expected
+
+
 def test_solver_keeps_the_initial_point_when_search_fails() -> None:
     initial = np.array([2.0, -3.0])
     result, updates = (
@@ -337,6 +405,14 @@ def test_solver_converges_through_a_full_correction_history() -> None:
     assert updates > 10
     assert _rosenbrock(result)[0] < 1e-12
     np.testing.assert_allclose(result, [1.0, 1.0], rtol=0, atol=1e-6)
+
+
+class _FitObjective(Protocol):
+    def __call__(
+        self,
+        parameters: NDArray[np.float32],
+        /,
+    ) -> tuple[float, NDArray[np.float32]]: ...
 
 
 @dataclass(slots=True, kw_only=True)

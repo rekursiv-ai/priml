@@ -27,6 +27,7 @@ from priml.baselines.craftax.game.state import (
     NUM_LEVELS,
     OBS_SIZE,
     SYMBOLIC_OBS_SIZE,
+    Achievement,
     Action,
     env_state,
     env_stats,
@@ -37,6 +38,7 @@ from priml.baselines.craftax.testing import tiny_policy
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import Episode, Receipt
 from priml.baselines.craftax.world_model.capture.env import (
+    EPSILON_STREAM,
     BranchStart,
     Captured,
     CaptureEnv,
@@ -225,6 +227,23 @@ def test_the_previous_action_layout_reads_none_after_a_reset(short: None) -> Non
     env.actions[:, 0] = torch.tensor([5.0, 7.0])
     env.step_buffer(0)
     assert env.observations[:, -1].tolist() == [5.0, 7.0]
+    _play(env, decisions=_DECISIONS - 1)
+    assert env.observations[:, -1].tolist() == [43.0, 43.0]
+
+
+def test_each_buffer_steps_its_own_rows_alone(short: None) -> None:
+    del short
+    env = CaptureEnv(
+        CaptureEnv.Config(num_envs=6, num_buffers=3),
+        schedule=Schedule(budget=10**9),
+    )
+    assert [env.buffer_slice(b) for b in range(3)] == [
+        slice(0, 2),
+        slice(2, 4),
+        slice(4, 6),
+    ]
+    env.step_buffer(1)
+    assert [env.decisions(row) for row in range(6)] == [0, 0, 1, 1, 0, 0]
 
 
 @pytest.mark.parametrize("action", [-1.0, 43.0, float("nan")])
@@ -361,6 +380,37 @@ def test_the_summary_counts_floors_and_achievements_from_the_episode(
     assert "epsilon" not in summary
     assert "truncated" not in summary
     assert list(summary)[:5] == ["episode", "environment", "return", "death", "timeout"]
+    assert floors[0]["kills"] == 0
+
+
+def test_the_summary_holds_what_the_player_achieved(short: None) -> None:
+    del short
+    env = CaptureEnv(CaptureEnv.Config(num_envs=1), schedule=Schedule(budget=1))
+    for action in (Action.UP, Action.DO, Action.NOOP):
+        env.actions[0, 0] = float(action.value)
+        env.step_buffer(0)
+    (episode,) = env.episodes()
+    assert episode.summary["achievements"] == [Achievement.COLLECT_WOOD.value]
+    assert episode.summary["return"] == 1
+
+
+@pytest.mark.parametrize(
+    ("health", "died"),
+    [(0.0, True), (0.97, False)],
+    ids=["dead", "barely-alive"],
+)
+def test_an_episode_ends_in_death_only_once_health_runs_out(
+    short: None,
+    health: float,
+    died: bool,
+) -> None:
+    del short
+    env = CaptureEnv(CaptureEnv.Config(num_envs=1), schedule=Schedule(budget=1))
+    env_state(env.states, 0).player_health = np.float32(health)
+    (episode,) = _play(env, decisions=_DECISIONS)
+    summary = episode.summary
+    assert (summary["death"], summary["timeout"]) == (int(died), int(not died))
+    assert episode.floors.died == died
 
 
 def test_epsilon_one_replaces_every_action_by_a_legal_draw(short: None) -> None:
@@ -406,6 +456,9 @@ def test_an_epsilon_range_draws_each_episodes_epsilon_into_its_summary(
     drawn = [from_plain(e.summary["epsilon"], float) for e in episodes]
     assert all(0.25 <= value <= 0.75 for value in drawn)
     assert drawn[0] != drawn[1]
+    for episode, value in zip(episodes, drawn, strict=True):
+        _, draw = splitmix64(episode.receipt.sampling_seed ^ EPSILON_STREAM)
+        assert value == pytest.approx(0.25 + 0.5 * draw / (1 << 64), rel=1e-6)
 
 
 def test_the_stall_cap_truncates_training_episodes_that_replay() -> None:
@@ -420,6 +473,7 @@ def test_the_stall_cap_truncates_training_episodes_that_replay() -> None:
     assert episode.truncated
     assert not bool(frames.done[-1])
     assert episode.summary["truncated"] == 1
+    assert (episode.summary["death"], episode.summary["timeout"]) == (0, 0)
     assert episode.receipt.split == TRAIN
     assert len(episode.actions) == 2
     assert bool((frames.reward <= 0).all())
@@ -543,6 +597,25 @@ def test_a_branch_starts_from_its_parents_state_and_replays() -> None:
     assert status == replay.MATCHED
 
 
+def test_every_environment_records_a_branch_until_the_pool_is_used_up(
+    short: None,
+) -> None:
+    del short
+    unchanged = bytes(replay.SNAPSHOT_BYTES)
+    starts = _Starts(
+        starts=[
+            BranchStart(world_seed=seed, origin=unchanged, point={}) for seed in (3, 5)
+        ],
+    )
+    env = CaptureEnv(
+        CaptureEnv.Config(num_envs=3),
+        schedule=Schedule(budget=10**9),
+        branches=starts,
+    )
+    receipts = [env.receipt(row) for row in range(3)]
+    assert [r and r.world_seed for r in receipts] == [3, 5, None]
+
+
 @eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 1))
 def test_the_ports_rollout_captures_episodes_that_replay() -> None:
     # One one-step rollout of a tiny policy: every row's one-decision episode ends.
@@ -612,12 +685,16 @@ def test_a_drain_records_no_episode_after_the_ones_in_flight(short: None) -> Non
     assert [env.receipt(row) for row in range(2)] == [None, None]
 
 
-def test_a_reward_outside_the_schema_drops_its_episode_and_stops(short: None) -> None:
+@pytest.mark.parametrize("reward", [-2.0, 0.5, 235.0])
+def test_a_reward_outside_the_schema_drops_its_episode_and_stops(
+    short: None,
+    reward: float,
+) -> None:
     del short
     env = CaptureEnv(CaptureEnv.Config(num_envs=2), schedule=Schedule(budget=10**9))
     env.actions[:, 0] = 0.0
     env.step_buffer(0)
-    env._rows.chunk_rewards[0, 0] = 0.5
+    env._rows.chunk_rewards[0, 0] = reward
     episodes = _play(env, decisions=_DECISIONS)
     assert env.failure == "A reward lies outside the schema."
     assert [from_plain(e.summary["environment"], int) for e in episodes] == [1]
@@ -638,7 +715,7 @@ def test_an_ordinal_past_the_seed_range_stops_recording_at_the_reset(
 
 
 def test_the_summary_counts_descents_clears_and_health_snaps() -> None:
-    killed = np.zeros(9, dtype=np.int64)
+    killed = np.array([0, 1, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
     episode = _Open(
         receipt=Receipt(
             world_seed=1,
@@ -656,8 +733,8 @@ def test_the_summary_counts_descents_clears_and_health_snaps() -> None:
     )
     summary = _summary(
         episode,
-        floors=[0, 0, 1, 1, 2],
-        killed=np.array([0, 9, 2, 0, 0, 0, 0, 0, 0], dtype=np.int64),
+        floors=[0, 0, 1, 1, 2, 2],
+        killed=np.array([0, 8, 2, 0, 0, 0, 0, 0, 0], dtype=np.int64),
         achievements=[4, 7],
         returned=np.float32(1.5),
         health_snaps=3,
@@ -671,10 +748,31 @@ def test_the_summary_counts_descents_clears_and_health_snaps() -> None:
     floors = from_plain(summary["floors"], list[dict[str, int]])
     assert floors[:4] == [
         {"reached": 1, "decisions": 2, "kills": 0, "cleared": 0, "descended": 1},
-        {"reached": 1, "decisions": 2, "kills": 9, "cleared": 1, "descended": 1},
-        {"reached": 1, "decisions": 0, "kills": 2, "cleared": 0, "descended": 0},
+        {"reached": 1, "decisions": 2, "kills": 7, "cleared": 1, "descended": 1},
+        {"reached": 1, "decisions": 1, "kills": 2, "cleared": 0, "descended": 0},
         {"reached": 0, "decisions": 0, "kills": 0, "cleared": 0, "descended": 0},
     ]
+
+
+def test_an_episodes_floor_trace_marks_every_change_of_floor(short: None) -> None:
+    del short
+    env = CaptureEnv(CaptureEnv.Config(num_envs=1), schedule=Schedule(budget=1))
+    env.actions[0, 0] = float(Action.NOOP.value)
+    for floor in (1, 2, 2):
+        env_state(env.states, 0).player_level = floor
+        env.step_buffer(0)
+    (episode,) = env.episodes()
+    assert episode.floors.changes == ((0, 1), (1, 2))
+
+
+def test_the_summary_counts_the_decisions_with_health_off_its_token_grid(
+    short: None,
+) -> None:
+    del short
+    env = CaptureEnv(CaptureEnv.Config(num_envs=1), schedule=Schedule(budget=1))
+    env_state(env.states, 0).player_health = np.float32(0.97)
+    (episode,) = _play(env, decisions=_DECISIONS)
+    assert episode.summary["health_snaps"] == _DECISIONS
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)

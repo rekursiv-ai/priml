@@ -12,6 +12,12 @@ import pytest
 from priml.baselines.shakespeare_char.scripts import prepare_data
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test whose stand-in for the download is not the one used."""
+    monkeypatch.setattr("urllib.request.urlopen", pytest.fail)
+
+
 def test_a_download_with_the_pinned_digest_is_written(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 import logging
+import tempfile
 
 from treekle import ReadError, json_loads
 
@@ -15,6 +16,7 @@ import pytest
 
 from priml.baselines.arcagi.augmentation import ArcSpec
 from priml.baselines.arcagi.scripts import build_spatial_eval
+from priml.baselines.arcagi.scripts.build_dataset import RECIPE_FILE, stamp_recipe
 from priml.data.ensure import EnsureResult
 
 
@@ -403,6 +405,65 @@ def test_expanded_metadata_counts_the_expanded_puzzles(tmp_path: Path) -> None:
     assert meta["total_groups"] == 1
 
 
+@pytest.mark.parametrize("source_recipe", [None, {"builder": "arc"}])
+def test_the_recipe_keeps_the_format_published_trees_are_stamped_with(
+    tmp_path: Path,
+    source_recipe: dict[str, object] | None,
+) -> None:
+    """A renamed key or value would refuse every expansion already on disk."""
+    spec = ArcSpec(max_grid=4)
+    source = tmp_path / "source"
+    _tiny_source(source, spec=spec)
+    if source_recipe is not None:
+        stamp_recipe(source, source_recipe)
+    target = tmp_path / "target"
+
+    build_spatial_eval.ensure_spatial_eval_data(
+        source_dir=source,
+        target=target,
+        spatial_views=3,
+        scale_weights={2: 3.0, 1: 1.0},
+        seed=7,
+        spec=spec,
+    )
+
+    assert json_loads((target / RECIPE_FILE).read_text(), dict[str, object]) == {
+        "builder": "spatial_eval",
+        "source": str(source),
+        "source_recipe": source_recipe,
+        "spatial_views": 3,
+        "scale_weights": [[1, 0.25], [2, 0.75]],
+        "seed": 7,
+        "spec": {
+            "max_grid": 4,
+            "vocab_pad": 0,
+            "vocab_eos": 1,
+            "vocab_color_offset": 2,
+            "puzzle_id_separator": "|||",
+        },
+    }
+
+
+def test_build_never_stages_in_the_shared_temporary_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "absent"))
+    spec = ArcSpec(max_grid=4)
+    source = tmp_path / "source"
+    _tiny_source(source, spec=spec)
+    target = tmp_path / "target"
+
+    build_spatial_eval.build_spatial_eval(
+        spatial_views=1,
+        source_dir=source,
+        target_dir=target,
+        spec=spec,
+    )
+
+    assert (target / "test" / "all__inputs.npy").is_file()
+
+
 def test_build_into_a_nested_target_leaves_no_staging_beside_it(tmp_path: Path) -> None:
     spec = ArcSpec(max_grid=4)
     source = tmp_path / "source"
@@ -441,19 +502,23 @@ def test_build_refuses_to_write_over_its_source(tmp_path: Path, alias: str) -> N
 
 @pytest.mark.parametrize(
     "change",
-    [{"seed": 1}, {"spec": ArcSpec(max_grid=4, vocab_eos=0, vocab_pad=1)}],
+    [
+        {"seed": 1},
+        {"spatial_views": 3},
+        {"spec": ArcSpec(max_grid=4, vocab_eos=0, vocab_pad=1)},
+    ],
 )
 def test_ensure_refuses_a_tree_built_by_another_recipe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: dict[str, object],
 ) -> None:
-    """Seed and vocabulary change the bytes, so they are part of the identity."""
+    """Seed, views, and vocabulary change the bytes, so they are the identity."""
     spec = ArcSpec(max_grid=4)
     source = tmp_path / "source"
     _tiny_source(source, spec=spec)
     target = tmp_path / "target"
-    first: dict[str, object] = {"seed": 0, "spec": spec}
+    first: dict[str, object] = {"seed": 0, "spatial_views": 2, "spec": spec}
     build_spatial_eval.ensure_spatial_eval_data(
         source_dir=source,
         target=target,
@@ -470,7 +535,7 @@ def test_ensure_refuses_a_tree_built_by_another_recipe(
             build_spatial_eval.ensure_spatial_eval_data(
                 source_dir=source,
                 target=target,
-                spatial_views=2,
+                spatial_views=cast(int, second["spatial_views"]),
                 scale_weights={2: 1.0},
                 seed=cast(int, second["seed"]),
                 spec=cast(ArcSpec, second["spec"]),

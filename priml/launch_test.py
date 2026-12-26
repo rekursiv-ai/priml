@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from dataclasses import field
 from pathlib import Path
 from typing import ClassVar, Self, override
+from unittest.mock import Mock
 
 import itertools
 import logging
@@ -192,10 +193,16 @@ def test_main_with_unparsed_args(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that unparsed arguments are passed to job.run()."""
     test_args = ["prog", "priml.launch_test.mock_experiment", "--foo", "bar", "--baz"]
     monkeypatch.setattr(sys, "argv", test_args)
+    seen: list[tuple[str, ...]] = []
 
-    # Just verify it runs successfully with extra args - the important
-    # thing is that the unparsed args are passed through without error.
-    main()
+    def run(self: MockJob, *args: str) -> None:
+        del self
+        seen.append(args)
+
+    monkeypatch.setattr(MockJob, "run", run)
+
+    assert main() == 0
+    assert seen == [("--foo", "bar", "--baz")]
 
 
 _captured_name: list[str] = []
@@ -646,6 +653,39 @@ def test_graceful_sigterm_ignores_the_second_signal() -> None:
         _signal_twice(cleaned_up)
 
     assert cleaned_up
+
+
+@pytest.mark.parametrize(
+    ("flags", "level"),
+    [
+        ([], "INFO"),
+        (["--loglevel", "DEBUG"], "DEBUG"),
+        (["--loglevel", "INFO"], "INFO"),
+        (["--loglevel", "WARNING"], "WARNING"),
+        (["--loglevel", "ERROR"], "ERROR"),
+        (["--loglevel", "CRITICAL"], "CRITICAL"),
+    ],
+)
+def test_main_logs_at_the_level_asked(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    level: str,
+) -> None:
+    setup = Mock()
+    monkeypatch.setattr(launch, "setup_logging", setup)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "priml.launch_test.mock_experiment", *flags],
+    )
+    main()
+    setup.assert_called_once_with(level=level)
+
+
+def test_main_refuses_an_unknown_logging_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["prog", "any.experiment", "--loglevel", "LOUD"])
+    with pytest.raises(SystemExit):
+        main()
 
 
 def test_graceful_sigterm_raises_keyboardinterrupt_then_restores() -> None:

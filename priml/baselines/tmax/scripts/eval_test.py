@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Never, cast
 
+import hashlib
 import json
 import subprocess
 import time
@@ -82,23 +84,37 @@ def _config(tmp_path: Path) -> EvalConfig:
 
 def test_vllm_command_pins_parser_and_version(tmp_path: Path) -> None:
     """The vLLM command sets the version and qwen3_xml parser."""
-    command = build_vllm_command(_config(tmp_path))
-
-    assert f"vllm=={VLLM_VERSION}" in command
-    assert "--tool-call-parser" in command
-    assert command[command.index("--tool-call-parser") + 1] == TOOL_CALL_PARSER
-    assert command[command.index("--tensor-parallel-size") + 1] == "2"
-    assert "--enable-auto-tool-choice" in command
+    assert build_vllm_command(_config(tmp_path)) == [
+        "uvx",
+        "--with",
+        "fastapi<0.137",
+        f"vllm=={VLLM_VERSION}",
+        "serve",
+        str(tmp_path / "export"),
+        "--revision",
+        "main",
+        "--tokenizer-revision",
+        "main",
+        "--served-model-name",
+        "export",
+        "--enable-auto-tool-choice",
+        "--enable-prefix-caching",
+        "--tool-call-parser",
+        TOOL_CALL_PARSER,
+        "--port",
+        "8008",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--tensor-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "1",
+    ]
 
 
 def test_harbor_command_uses_terminal_bench_and_vanillux(tmp_path: Path) -> None:
     """The Harbor command uses Terminal-Bench and the included Vanillux agent."""
-    command = build_harbor_command(_config(tmp_path))
-
-    assert command[command.index("--dataset") + 1] == DATASET
-    assert command[command.index("--agent-import-path") + 1] == AGENT_IMPORT_PATH
-    assert command[command.index("--env") + 1] == ENVIRONMENT
-    assert command[:7] == [
+    assert build_harbor_command(_config(tmp_path)) == [
         "uv",
         "run",
         "--frozen",
@@ -106,18 +122,33 @@ def test_harbor_command_uses_terminal_bench_and_vanillux(tmp_path: Path) -> None
         "--with",
         f"daytona=={DAYTONA_VERSION}",
         "harbor",
+        "run",
+        "--dataset",
+        DATASET,
+        "--model",
+        "hosted_vllm/export",
+        "--env",
+        ENVIRONMENT,
+        "--n-concurrent",
+        str(N_CONCURRENT),
+        "--agent-kwarg",
+        "api_base=http://localhost:8008/v1",
+        "--agent-kwarg",
+        (
+            'model_info={"max_input_tokens":40960,"max_output_tokens":8192,'
+            '"input_cost_per_token":0.0,"output_cost_per_token":0.0}'
+        ),
+        "--agent-kwarg",
+        f"max_format_errors={MAX_FORMAT_ERRORS}",
+        "--job-name",
+        "exp000-tb2",
+        "--jobs-dir",
+        str(tmp_path / "results" / "harbor"),
+        "-k",
+        str(N_ATTEMPTS),
+        "--agent-import-path",
+        AGENT_IMPORT_PATH,
     ]
-    assert command[command.index("-k") + 1] == str(N_ATTEMPTS)
-    assert command[command.index("--n-concurrent") + 1] == str(N_CONCURRENT)
-    assert command[command.index("--jobs-dir") + 1] == str(
-        _config(tmp_path).results_dir / "harbor",
-    )
-    assert f"max_format_errors={MAX_FORMAT_ERRORS}" in command
-    assert command[command.index("--model") + 1] == "hosted_vllm/export"
-    model_info = command[command.index("--agent-kwarg") + 3]
-    assert (
-        json.loads(model_info.removeprefix("model_info="))["max_output_tokens"] == 8_192
-    )
 
 
 def test_harbor_command_skips_daytona_for_other_environments(tmp_path: Path) -> None:
@@ -130,10 +161,16 @@ def test_harbor_command_skips_daytona_for_other_environments(tmp_path: Path) -> 
 
 def test_stats_command_delegates_to_tmax_script(tmp_path: Path) -> None:
     """The stats command runs TMax's compute_stats.py."""
-    command = build_stats_command(_config(tmp_path))
-
-    assert command[:4] == ["uv", "run", "python", "scripts/compute_stats.py"]
-    assert command[-1].endswith("metrics.json")
+    results = tmp_path / "results"
+    assert build_stats_command(_config(tmp_path)) == [
+        "uv",
+        "run",
+        "python",
+        "scripts/compute_stats.py",
+        str(results / "harbor" / "exp000-tb2"),
+        "--json-output",
+        str(results / "exp000-tb2" / "metrics.partial.json"),
+    ]
 
 
 def test_eval_identity_is_pinned_to_terminal_bench_and_tmax(tmp_path: Path) -> None:
@@ -190,13 +227,10 @@ def test_run_writes_provenance_and_copies_harbor_results(
             assert env["OPENAI_BASE_URL"] == f"http://localhost:{config.port}/v1"
         if "scripts/compute_stats.py" in command:
             assert config.metrics_path.parent.is_dir()
-            config.metrics_path.write_text('{"pass@1": 1.0}\n')
+            _metrics_output(command).write_text('{"pass@1": 1.0}\n')
         return subprocess.CompletedProcess(args=list(command), returncode=0)
 
-    def no_wait(*_args: object, **_kwargs: object) -> None:
-        return None
-
-    monkeypatch.setattr(eval_module, "wait_for_server", no_wait)
+    monkeypatch.setattr(eval_module, "wait_for_server", _ignore)
     # Remove any real API key so the test checks the dummy value.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("DAYTONA_API_KEY", "test-key")
@@ -204,37 +238,170 @@ def test_run_writes_provenance_and_copies_harbor_results(
         config,
         popen=fake_popen,
         run_command=fake_run,
-        sleep=lambda _seconds: None,
+        sleep=_ignore,
     )
 
     assert result == config.metrics_path
     assert config.metrics_path.is_file()
-    payload = cast(
-        dict[str, object],
-        json.loads(config.provenance_path.read_text(encoding="utf-8")),
-    )
-    assert payload["status"] == "completed"
-    assert payload["tmax_commit"] == upstream.UPSTREAM_COMMIT
-    assert payload["dataset"] == "terminal-bench@2.0"
-    assert payload["agent_import_path"] == "Vanillux2Agent:Vanillux2Agent"
-    assert payload["vllm_version"] == VLLM_VERSION
-    checkpoint_files = eval_module._checkpoint_files(config.checkpoint)
-    assert payload["served_model_name"] == (
-        f"export-{eval_module._checkpoint_identity(checkpoint_files)}"
-    )
-    assert payload["checkpoint_identity"] == eval_module._checkpoint_identity(
-        checkpoint_files,
-    )
-    assert payload["environment"] == "daytona"
-    assert payload["n_attempts"] == 5
-    assert payload["n_concurrent"] == 16
-    assert payload["max_format_errors"] == 64
-    assert payload["tensor_parallel_size"] == 2
-    assert payload["checkpoint_files"] == {
-        "config.json": eval_module._checkpoint_files(config.checkpoint)["config.json"],
+    payload = json_loads(config.provenance_path.read_bytes(), dict[str, object])
+    identity = cast(str, payload["checkpoint_identity"])
+    assert payload == {
+        "schema": 1,
+        "status": "completed",
+        "tmax_commit": upstream.UPSTREAM_COMMIT,
+        "dataset": "terminal-bench@2.0",
+        "agent_import_path": "Vanillux2Agent:Vanillux2Agent",
+        "environment": "daytona",
+        "n_attempts": 5,
+        "n_concurrent": 16,
+        "n_tasks": None,
+        "max_format_errors": 64,
+        "vllm_version": VLLM_VERSION,
+        "tool_call_parser": "qwen3_xml",
+        "port": 8008,
+        "gpus": 2,
+        "tensor_parallel_size": 2,
+        "data_parallel_size": 1,
+        "max_model_len": None,
+        "checkpoint": str(config.checkpoint),
+        "checkpoint_files": {"config.json": hashlib.sha256(b"{}").hexdigest()},
+        "checkpoint_identity": identity,
+        "served_model_name": f"export-{identity}",
+        "revision": "main",
     }
     assert (config.results_dir / config.job_name / "trial-1" / "result.json").is_file()
     assert (config.results_dir / config.job_name / "vllm.log").is_file()
+
+
+def test_a_finished_job_runs_again_under_the_same_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Harbor resumes the job; its earlier trials stay and the metrics are redone."""
+    config = replace(_config(tmp_path), environment="docker")
+    monkeypatch.setattr(eval_module, "wait_for_server", _ignore)
+    for trial in ("trial-1", "trial-2"):
+        metrics = eval_module.run(
+            config,
+            popen=_returns(cast(subprocess.Popen[bytes], _RunningServer())),
+            run_command=partial(_run_trial, config=config, trial=trial),
+        )
+        assert metrics == config.metrics_path
+        assert metrics.read_text() == trial
+        manifest = json_loads(config.provenance_path.read_bytes(), dict[str, object])
+        assert manifest["status"] == "completed"
+    output = config.metrics_path.parent
+    assert {path.name for path in output.glob("trial-*")} == {"trial-1", "trial-2"}
+
+
+def _run_trial(
+    command: Sequence[str],
+    *,
+    config: EvalConfig,
+    trial: str,
+    **_kwargs: object,
+) -> subprocess.CompletedProcess[bytes]:
+    """Have Harbor add ``trial`` to the job and the stats script name it."""
+    if "harbor" in command:
+        (config.job_dir / trial).mkdir(parents=True)
+    else:
+        _metrics_output(command).write_text(trial)
+    return subprocess.CompletedProcess(args=list(command), returncode=0)
+
+
+def _metrics_output(command: Sequence[str]) -> Path:
+    """Return the path the stats command was told to write."""
+    return Path(command[command.index("--json-output") + 1])
+
+
+@pytest.mark.parametrize(
+    ("written", "returncode", "error"),
+    [
+        (None, 0, "FileNotFoundError"),
+        (None, 1, "CalledProcessError"),
+        ("par", 1, "CalledProcessError"),
+    ],
+    ids=["nothing-written", "failed", "failed-midway"],
+)
+def test_a_stats_failure_keeps_the_earlier_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    written: str | None,
+    returncode: int,
+    error: str,
+) -> None:
+    config = _finished_job(tmp_path, monkeypatch)
+
+    server = cast(subprocess.Popen[bytes], _RunningServer())
+    with pytest.raises((FileNotFoundError, subprocess.CalledProcessError)):
+        eval_module.run(
+            config,
+            popen=_returns(server),
+            run_command=partial(_run_stats, written=written, returncode=returncode),
+        )
+    assert config.metrics_path.read_text() == "trial-1"
+    manifest = json_loads(config.provenance_path.read_bytes(), dict[str, object])
+    assert (manifest["status"], manifest["error"]) == ("failed", error)
+
+
+def _run_stats(
+    command: Sequence[str],
+    *,
+    written: str | None,
+    returncode: int,
+    **_kwargs: object,
+) -> subprocess.CompletedProcess[bytes]:
+    """Have Harbor succeed and the stats script write ``written``, then exit."""
+    if "harbor" in command:
+        return subprocess.CompletedProcess(args=list(command), returncode=0)
+    if written is not None:
+        _metrics_output(command).write_text(written)
+    return subprocess.CompletedProcess(args=list(command), returncode=returncode)
+
+
+def _finished_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EvalConfig:
+    """Run one job to completion; its metrics name ``trial-1``."""
+    config = replace(_config(tmp_path), environment="docker")
+    monkeypatch.setattr(eval_module, "wait_for_server", _ignore)
+    eval_module.run(
+        config,
+        popen=_returns(cast(subprocess.Popen[bytes], _RunningServer())),
+        run_command=partial(_run_trial, config=config, trial="trial-1"),
+    )
+    return config
+
+
+def test_metrics_left_by_a_killed_run_are_not_taken_as_new(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _finished_job(tmp_path, monkeypatch)
+    _metrics_output(build_stats_command(config)).write_text("killed")
+    server = cast(subprocess.Popen[bytes], _RunningServer())
+    with pytest.raises(FileNotFoundError, match="without writing"):
+        eval_module.run(
+            config,
+            popen=_returns(server),
+            run_command=partial(_run_stats, written=None, returncode=0),
+        )
+    assert config.metrics_path.read_text() == "trial-1"
+
+
+def test_a_server_that_cannot_start_fails_the_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _finished_job(tmp_path, monkeypatch)
+
+    def missing(*_args: object, **_kwargs: object) -> Never:
+        raise FileNotFoundError("uvx")
+
+    with pytest.raises(FileNotFoundError, match="uvx"):
+        eval_module.run(config, popen=missing, run_command=_fails("must not run"))
+    manifest = json_loads(config.provenance_path.read_bytes(), dict[str, object])
+    assert manifest["status"] == "failed"
+    assert manifest["error"] == "FileNotFoundError"
+    assert config.metrics_path.read_text() == "trial-1"
 
 
 def test_the_harbor_run_carries_upstreams_agent_environment(
@@ -300,7 +467,7 @@ def test_existing_job_must_match_the_checkpoint_identity(tmp_path: Path) -> None
     (config.job_dir / "old-trial").mkdir()
     (config.checkpoint / "config.json").write_text('{"changed": true}')
 
-    with pytest.raises(ValueError, match="different inputs"):
+    with pytest.raises(ValueError, match=r"different inputs .*checkpoint_identity"):
         eval_module.run(config, popen=_fails("must not start vLLM"))
 
 
@@ -464,7 +631,7 @@ def test_server_readiness_probes_the_local_models_endpoint_with_a_deadline(
     assert response.closed
 
 
-@pytest.mark.parametrize("body", [b"{}", b'{"data":null}'])
+@pytest.mark.parametrize("body", [b"{}", b"[]", b'{"data":null}'])
 def test_server_readiness_retries_missing_models_and_closes_each_response(
     monkeypatch: pytest.MonkeyPatch,
     body: bytes,
@@ -599,6 +766,8 @@ def test_optional_limits_reach_the_commands(tmp_path: Path) -> None:
     assert vllm[vllm.index("--max-model-len") + 1] == "4096"
     harbor = build_harbor_command(config)
     assert harbor[harbor.index("--n-tasks") + 1] == "3"
+    [model_info] = [part for part in harbor if part.startswith("model_info=")]
+    assert '"max_input_tokens":4096,' in model_info
 
 
 class _RunningServer:
@@ -655,12 +824,14 @@ def test_a_failed_harbor_run_records_the_failure_and_stops_vllm(
         return subprocess.CompletedProcess(args=list(command), returncode=2)
 
     monkeypatch.setattr(eval_module, "wait_for_server", _ignore)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(subprocess.CalledProcessError) as raised:
         eval_module.run(
             config,
             popen=_returns(cast(subprocess.Popen[bytes], cast(object, server))),
             run_command=fail,
         )
+    assert raised.value.returncode == 2
+    assert "harbor" in cast(list[str], raised.value.cmd)
     payload = json_loads(config.provenance_path.read_bytes(), dict[str, object])
     assert payload["status"] == "failed"
     assert payload["error"] == "CalledProcessError"
@@ -685,10 +856,11 @@ def test_existing_outputs_without_a_manifest_are_refused(tmp_path: Path) -> None
         eval_module._require_existing_job_identity(config, {})
 
 
-def test_an_unreadable_manifest_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("manifest", ["not json", "[]"])
+def test_an_unreadable_manifest_is_refused(tmp_path: Path, manifest: str) -> None:
     config = _config(tmp_path)
     config.provenance_path.parent.mkdir(parents=True)
-    config.provenance_path.write_text("not json", encoding="utf-8")
+    config.provenance_path.write_text(manifest, encoding="utf-8")
     with pytest.raises(ValueError, match="Cannot read evaluation manifest"):
         eval_module._require_existing_job_identity(config, {})
 
@@ -733,11 +905,25 @@ def test_main_runs_one_job_from_the_command_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    config = _main_config(tmp_path, monkeypatch)
     run_dir = tmp_path / "runs/tmax/exp000"
-    (run_dir / "export").mkdir(parents=True)
-    (run_dir / "export" / "config.json").write_text("{}", encoding="utf-8")
-    checkout = tmp_path / "datasets/tmax/upstream/tmax"
-    checkout.mkdir(parents=True)
+    assert config == EvalConfig(
+        checkpoint=run_dir / "export",
+        results_dir=run_dir / "eval",
+        job_name="job",
+        tmax_root=tmp_path / "datasets/tmax/upstream/tmax",
+    )
+    assert capsys.readouterr().out.strip() == str(config.metrics_path)
+
+
+def _main_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *flags: str,
+) -> EvalConfig:
+    """Run the CLI with the evaluation stubbed; return the config it ran."""
+    for staged in ("runs/tmax/exp000/export", "datasets/tmax/upstream/tmax"):
+        (tmp_path / staged).mkdir(parents=True, exist_ok=True)
     captured: list[EvalConfig] = []
 
     def run(config: EvalConfig) -> Path:
@@ -746,25 +932,78 @@ def test_main_runs_one_job_from_the_command_line(
 
     monkeypatch.setattr(eval_module, "run", run)
     monkeypatch.setattr(upstream, "verify_checkout", _same_path)
+    required = ("/export", "--results-dir=/eval", "--job-name=job")
     monkeypatch.setattr(
         "sys.argv",
-        [
-            "eval",
-            "/export",
-            "--base-dir",
-            str(tmp_path),
-            "--results-dir",
-            "/eval",
-            "--job-name",
-            "job",
-            "--gpus",
-            "1",
-        ],
+        ["eval", *required, f"--base-dir={tmp_path}", *flags],
     )
     assert eval_module.main() == 0
-    assert captured[0].checkpoint == run_dir / "export"
-    assert captured[0].results_dir == run_dir / "eval"
-    assert capsys.readouterr().out.strip().endswith("metrics.json")
+    [config] = captured
+    return config
+
+
+def test_every_eval_setting_has_a_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _main_config(
+        tmp_path,
+        monkeypatch,
+        "--dataset=other-bench",
+        "--gpus=3",
+        "--n-concurrent=4",
+        "--n-attempts=6",
+        "--n-tasks=7",
+        "--environment=docker",
+        "--tool-call-parser=hermes",
+        "--max-format-errors=9",
+        "--port=8123",
+        "--tensor-parallel-size=11",
+        "--data-parallel-size=12",
+        "--max-model-len=4096",
+    )
+    assert config == replace(
+        _main_config(tmp_path, monkeypatch),
+        dataset="other-bench",
+        gpus=3,
+        n_concurrent=4,
+        n_attempts=6,
+        n_tasks=7,
+        environment="docker",
+        tool_call_parser="hermes",
+        max_format_errors=9,
+        port=8_123,
+        tensor_parallel_size=11,
+        data_parallel_size=12,
+        max_model_len=4_096,
+    )
+
+
+def test_main_reads_beneath_scratch_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(upstream, "verify_checkout", _returns(tmp_path))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["eval", "/no-such-export", "--results-dir=/eval", "--job-name=job"],
+    )
+    with pytest.raises(
+        FileNotFoundError,
+        match="/opt/scratch/runs/tmax/exp000/no-such-export",
+    ):
+        eval_module.main()
+
+
+@pytest.mark.parametrize("given", ["--results-dir=/eval", "--job-name=job"])
+def test_main_requires_the_results_directory_and_job_name(
+    monkeypatch: pytest.MonkeyPatch,
+    given: str,
+) -> None:
+    monkeypatch.setattr("sys.argv", ["eval", "/export", given])
+    with pytest.raises(SystemExit) as exited:
+        eval_module.main()
+    assert exited.value.code == 2
 
 
 if __name__ == "__main__":

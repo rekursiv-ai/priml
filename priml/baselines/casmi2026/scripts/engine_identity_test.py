@@ -96,15 +96,20 @@ def test_writer_preserves_all_rows_duplicates_empty_and_manifest(
 ) -> None:
     monkeypatch.setattr(engine_identity, "EngineKeyChemistry", RecordedKeys)
     strings = ["CCO", "empty", "invalid", "CCO"]
-    source, output = tmp_path / "request.parquet", tmp_path / "prepared"
-    parquet.write_table(Table.from_pydict({"smiles": strings}), source)
+    source, output = tmp_path / "request.parquet", tmp_path / "nested" / "prepared"
+    parquet.write_table(
+        Table.from_pydict({"unrelated": [0, 1, 2, 3], "smiles": strings}),
+        source,
+    )
     engine_identity.prepare_engine_identity(
         source,
         output=output,
         version=IDENTITY_RDKIT,
-        batch_rows=3,
+        batch_rows=1,
     )
-    assert parquet.read_table(output / "keys.parquet").to_pylist() == [
+    keys = parquet.ParquetFile(output / "keys.parquet")
+    assert keys.num_row_groups == len(strings)
+    assert keys.read().to_pylist() == [
         {"smiles": value, "key": _KEYS[value]} for value in strings
     ]
     header = json_loads((output / "manifest.json").read_text(), dict[str, object])
@@ -122,6 +127,12 @@ def test_writer_preserves_all_rows_duplicates_empty_and_manifest(
         engine_identity.prepare_engine_identity(
             source,
             output=output,
+            version=IDENTITY_RDKIT,
+        )
+    with pytest.raises(ValueError, match="aliases protected input"):
+        engine_identity.prepare_engine_identity(
+            source,
+            output=source,
             version=IDENTITY_RDKIT,
         )
     with pytest.raises(ValueError, match=r"^batch_rows must be positive\.$"):

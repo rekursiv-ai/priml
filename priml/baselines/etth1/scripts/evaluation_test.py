@@ -2,12 +2,15 @@
 
 from pathlib import Path
 
+import hashlib
+import pickle
 import sys
 
 from configgle.launch import resolve_config
 from torch import nn
 from treekle import json_loads
 
+import numpy as np
 import pytest
 import torch
 
@@ -85,7 +88,7 @@ def test_evaluation_uses_selected_recipe(
     model = cfg.step.model.make()
     checkpoint = tmp_path / "model.pt"
     torch.save(
-        {"step": {"model": model.state_dict(), "timer_step": {"global_count": 0}}},
+        {"step": {"model": model.state_dict(), "timer_step": {"global_count": 17}}},
         f=checkpoint,
     )
     expected = evaluation.evaluate(model, batches=cfg.dataset.make().test_dataloader())
@@ -97,10 +100,34 @@ def test_evaluation_uses_selected_recipe(
     )
     assert evaluation.main() == 0
     report = json_loads(capsys.readouterr().out, dict[str, object])
-    assert report["experiment"] == name
-    assert report["torch"] == str(torch.__version__)
-    assert report["mse"] == expected["mse"]
-    assert report["mae"] == expected["mae"]
+    csv = tmp_path / "data" / "ETTh1.csv"
+    assert report == {
+        "experiment": name,
+        "checkpoint": str(checkpoint),
+        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        "dataset_sha256": hashlib.sha256(csv.read_bytes()).hexdigest(),
+        "torch": str(torch.__version__),
+        "numpy": np.__version__,
+        "step": 17,
+        **expected,
+    }
+
+
+def test_scores_pool_every_window_and_average_over_batches() -> None:
+    media = torch.arange(6 * 3 * 4, dtype=torch.float32).reshape(6, 3, 4)
+    batches = [
+        {"media": media[:2], "label": media[:2] - 1},
+        {"media": media[2:], "label": media[2:] + 3},
+    ]
+    assert evaluation.evaluate(nn.Identity(), batches=batches) == {
+        "mse": pytest.approx((2 * 1 + 4 * 9) / 6),
+        "mae": pytest.approx((2 * 1 + 4 * 3) / 6),
+        "mean_batch_mse": (1 + 9) / 2,
+        "mean_batch_mae": (1 + 3) / 2,
+        "batches": 2,
+        "windows": 6,
+        "elements": 6 * 3 * 4,
+    }
 
 
 def test_output_report_matches_stdout(
@@ -110,10 +137,44 @@ def test_output_report_matches_stdout(
 ) -> None:
     cfg, checkpoint = _smoke_checkpoint(tmp_path)
     monkeypatch.setattr(experiments, "exp000", lambda: cfg)
-    output = tmp_path / "reports" / "test.json"
-    _set_argv(monkeypatch, "--checkpoint", str(checkpoint), "--output", str(output))
-    assert evaluation.main() == 0
-    assert output.read_text() == capsys.readouterr().out
+    directory = tmp_path / "reports" / "etth1"
+    for name in ("first.json", "second.json"):
+        output = directory / name
+        _set_argv(monkeypatch, "--checkpoint", str(checkpoint), "--output", str(output))
+        assert evaluation.main() == 0
+        assert output.read_text() == capsys.readouterr().out
+
+
+def test_output_cannot_replace_the_dataset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, checkpoint = _smoke_checkpoint(tmp_path)
+    monkeypatch.setattr(experiments, "exp000", lambda: cfg)
+    csv = tmp_path / "data" / "ETTh1.csv"
+    before = csv.read_bytes()
+    _set_argv(monkeypatch, "--checkpoint", str(checkpoint), "--output", str(csv))
+    with pytest.raises(ValueError, match="protected input artifact"):
+        evaluation.main()
+    assert csv.read_bytes() == before
+
+
+def test_a_checkpoint_holding_code_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, checkpoint = _smoke_checkpoint(tmp_path)
+    torch.save({"step": Path("unpickled")}, f=checkpoint)
+    monkeypatch.setattr(experiments, "exp000", lambda: cfg)
+    _set_argv(monkeypatch, "--checkpoint", str(checkpoint))
+    with pytest.raises(pickle.UnpicklingError, match="Weights only load failed"):
+        evaluation.main()
+
+
+def test_a_checkpoint_must_be_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_argv(monkeypatch)
+    with pytest.raises(SystemExit, match="2"):
+        evaluation.main()
 
 
 def test_selector_must_name_validation_loss(

@@ -13,6 +13,7 @@ from numba.core.dispatcher import Dispatcher
 
 import numpy as np
 import pytest
+import torch
 
 from priml.baselines.craftax import (
     eager as eager_module,
@@ -38,9 +39,11 @@ from priml.baselines.craftax.game.state import (
     new_stats,
 )
 from priml.baselines.craftax.game.step import Rules, play_numba
+from priml.baselines.craftax.game.testing import small_worlds
 from priml.baselines.craftax.lib.arrays import ints, typed
 from priml.baselines.craftax.scripts import mint_goldens
 from priml.baselines.craftax.world_model import replay
+from priml.baselines.craftax.world_model.archive import Receipt
 from priml.baselines.craftax.world_model.capture import step as capture_step
 from priml.baselines.craftax.world_model.capture.seeds import splitmix64
 
@@ -220,6 +223,14 @@ def test_a_record_of_a_grid_is_refused_its_fields() -> None:
         eager_module._viewed(record)
 
 
+@pytest.fixture
+def rebuilt_stand_ins() -> None:
+    """Build the stand-ins anew: once a process, whichever block opens first builds them."""
+    eager_module._stand_ins.cache_clear()
+    eager_module._libm.cache_clear()
+
+
+@pytest.mark.usefixtures("rebuilt_stand_ins")
 def test_the_intrinsics_and_the_libm_stand_in_and_a_name_adds_one() -> None:
     # Angle 64 of 256 on [0, 2 pi], where glibc's and macOS's libms agree.
     angle = np.float32(
@@ -231,7 +242,7 @@ def test_the_intrinsics_and_the_libm_stand_in_and_a_name_adds_one() -> None:
         assert _stand_in_target() == "eager"
         assert jit.popcount(np.uint64(0b1011)) == 3
         assert jit.popcount(np.uint64(2**64 - 1)) == 64
-        assert jit.trailing_zeros(np.uint64(0b1000)) == 3
+        assert jit.trailing_zeros(np.uint64(0b1011000)) == 3
         assert jit.trailing_zeros(np.uint64(0)) == 64
         assert jit.prefetch(object(), 7) is None
         assert step._training(stats) is stats
@@ -257,13 +268,10 @@ def test_the_intrinsics_and_the_libm_stand_in_and_a_name_adds_one() -> None:
     ]
 
 
+@pytest.mark.usefixtures("rebuilt_stand_ins")
 def test_the_helpers_atomics_read_and_write_a_word_and_their_pause_yields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The table is built once a process, at whichever test's block opens first: built
-    # here again, so this module's own run reads how it is built.
-    eager_module._stand_ins.cache_clear()
-    eager_module._libm.cache_clear()
     words = np.zeros(3, dtype=np.int64)
     slept: list[float] = []
     with eager():
@@ -320,6 +328,9 @@ def test_the_tiny_world_is_a_reset_world_of_grass() -> None:
     assert state.map[0, 0, 50 % MAP_SIZE] == BlockType.STONE
     assert np.equal(typed(states["map"], np.uint8)[0, 1:2], BlockType.GRASS).all()
     assert not typed(states["map"], np.uint8)[0, 2:].any()
+    light = typed(states["light_map"], np.uint8)
+    assert np.equal(light[0, :2], 255).all()
+    assert not light[0, 2:].any()
     for floor in range(len(state.map)):
         assert tuple(state.down_ladders[floor]) == LADDER_DOWN
         assert tuple(state.up_ladders[floor]) == LADDER_UP
@@ -327,7 +338,31 @@ def test_the_tiny_world_is_a_reset_world_of_grass() -> None:
         assert state.item_map[(floor, *LADDER_UP)] == ItemType.LADDER_UP
 
 
-@pytest.mark.parametrize("cell", [(0, 0, 2), (0, 0, 3), (0, 23, 24), (4, 47, 47)])
+def test_the_tiny_world_differs_from_a_small_world_in_its_maps_and_light_alone() -> (
+    None
+):
+    tiny, small = new_states(1), small_worlds(1)
+    tiny_world(env_state(tiny, 0), np.array([50], np.uint32))
+    differing = {
+        name
+        for name in tiny.dtype.names or ()
+        if tiny[name].tobytes() != small[name].tobytes()
+    }
+    assert differing == {
+        "map",
+        "light_map",
+        "light_level",
+        "item_map",
+        "down_ladders",
+        "up_ladders",
+        "spawn_land",
+    }
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [(0, 0, 2), (0, 0, 3), (0, 23, 24), (1, 5, 0), (4, 47, 47)],
+)
 def test_the_tiny_worlds_spawn_bits_are_what_a_block_write_leaves(
     cell: tuple[int, int, int],
 ) -> None:
@@ -415,6 +450,10 @@ def test_a_structured_arrays_records_read_once_and_write_back() -> None:
     second.inventory.wood = 9
     assert typed(states["inventory"]["wood"], np.int32).tolist() == [4, 9]
     assert typed(states["timestep"], np.int32).tolist() == [5, 5]
+    donor = new_states(1)
+    donor["timestep"] = 8
+    records[1] = donor[0]
+    assert typed(states["timestep"], np.int32).tolist() == [5, 8]
     assert len(records) == 2
     assert records.dtype == states.dtype
     assert len(cast("np.ndarray", records[0:1])) == 1
@@ -481,6 +520,34 @@ def test_a_scripted_record_replays_to_its_hashes_and_stats_are_their_record() ->
     assert record.actions.tolist() == [Action.RIGHT, Action.NOOP]
     assert len(record.hashes) == 2
     assert not record.truncated
+
+
+def test_a_scripted_record_hashes_every_stride_as_uint64_bits() -> None:
+    taken = iter([1, 2**64 - 1, 5])
+    played: list[int] = []
+
+    def play(state: object, rng: object, stats: object, action: int, _: Rules) -> None:
+        del state, rng, stats
+        played.append(action)
+
+    def state_hash(data: object) -> int:
+        del data
+        return next(taken)
+
+    actions = [Action.NOOP.value] * replay.HASH_STRIDE + [Action.LEFT.value]
+    with eager(world=tiny_world, play_numba=play, fnv1a_numba=state_hash):
+        record = scripted(actions, world_seed=4, truncated=True)
+    assert record.receipt == Receipt(
+        world_seed=4,
+        sampling_seed=0,
+        initial_state_hash=1,
+        arm=0,
+        split=0,
+    )
+    assert played == actions
+    assert (record.actions.dtype, record.actions.tolist()) == (torch.uint8, actions)
+    assert (record.hashes.dtype, record.hashes.tolist()) == (torch.int64, [1, -1, 5])
+    assert record.truncated
 
 
 if __name__ == "__main__":

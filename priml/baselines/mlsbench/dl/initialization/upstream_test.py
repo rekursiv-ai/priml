@@ -11,7 +11,11 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
+import math
+
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.initialization import upstream
@@ -19,6 +23,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.testing import EpochSpy, Recording
 from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
 
 
@@ -126,6 +131,16 @@ def test_each_variant_carries_its_baselines_initialization(tmp_path: Path) -> No
     assert not torch.equal(fc["normal"], fc["kaiming_normal"])
 
 
+def test_the_initializer_is_told_the_network_main_would_build(tmp_path: Path) -> None:
+    script = scripts(tmp_path)["normal"]
+    task = vision_upstream.narrowed(script, upstream.Script)
+    initialize = Recording(task.initialize_weights)
+    with mock.patch.object(task, "initialize_weights", initialize):
+        model = upstream.initialized(script, "vgg16bn")
+    config = {"arch": "vgg16bn", "num_classes": reference.CLASSES, "depth": 2}
+    assert initialize.calls == [((model, config), {})]
+
+
 def test_the_network_run_records_its_draws_logits_and_state(tmp_path: Path) -> None:
     script = scripts(tmp_path)["fixup"]
     record, state = upstream.upstream_network(script, "fixup")
@@ -142,7 +157,13 @@ def test_the_network_run_records_its_draws_logits_and_state(tmp_path: Path) -> N
 def test_lockstep_records_two_updates_through_mains_criterion(tmp_path: Path) -> None:
     script = scripts(tmp_path)["normal"]
     trace = vision_upstream.trace_main(script)
-    record, states = upstream.upstream_lockstep(script, "normal", trace)
+    task = vision_upstream.narrowed(script, upstream.Script)
+    spy = EpochSpy(task.train_epoch)
+    with mock.patch.object(task, "train_epoch", spy):
+        record, states = upstream.upstream_lockstep(script, "normal", trace)
+    annealed = 0.1 * (1 + math.cos(math.pi / reference.EPOCHS)) / 2
+    assert spy.rates == pytest.approx([0.1, annealed])
+    assert spy.devices == [torch.device("cpu")] * reference.STEPS
     assert record["lockstep/normal/loss"].shape == (reference.STEPS,)
     assert record["lockstep/normal/logits"].shape == (
         reference.STEPS,
@@ -163,12 +184,15 @@ def test_the_setting_lockstep_runs_every_initialization_at_every_setting(
 ) -> None:
     variants = scripts(tmp_path)
     trace = vision_upstream.trace_main(variants["normal"])
-    lockstep = vision_upstream.setting_lockstep(
-        upstream.upstream_lockstep,
-        variants,
-        ["vgg16bn-cifar100"],
-        trace,
-    )
+    build = Recording(variants["fixup"].build_model)
+    with mock.patch.object(variants["fixup"], "build_model", build):
+        lockstep = vision_upstream.setting_lockstep(
+            upstream.upstream_lockstep,
+            variants,
+            ["vgg16bn-cifar100"],
+            trace,
+        )
+    assert build.calls == [(("vgg16bn", reference.CLASSES), {})]
     assert set(lockstep) == {f"vgg16bn-cifar100/{name}" for name in variants}
     record, states = lockstep["vgg16bn-cifar100/fixup"]
     assert set(record) == {

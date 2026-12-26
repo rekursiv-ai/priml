@@ -327,6 +327,20 @@ def test_invalid_hyperparameters_are_rejected() -> None:
             config.make()([_parameter(2, 3)])
 
 
+@pytest.mark.parametrize(
+    "config",
+    [FusedMuon.Config(lr=0.0, eps=0.0), FusedMuon.Config(max_grad_norm=0.0, eps=0.0)],
+    ids=["lr", "max_grad_norm"],
+)
+def test_a_zero_rate_or_clip_leaves_the_masters(config: FusedMuon.Config) -> None:
+    vector = _parameter(3)
+    optimizer = config.make()([vector])
+    before = optimizer.master_weights[0].clone()
+    vector.grad = torch.ones_like(vector)
+    optimizer.step()
+    assert torch.equal(optimizer.master_weights[0], before)
+
+
 def test_step_returns_closure_result_and_accepts_tensor_rate() -> None:
     parameter = _parameter(2, 3)
     optimizer = FusedMuon.Config().make()([parameter])

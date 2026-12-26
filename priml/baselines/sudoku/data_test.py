@@ -9,6 +9,7 @@ from typing import Final, cast
 import json
 
 from torch import Tensor
+from treekle import ReadError
 
 import numpy as np
 import pytest
@@ -100,6 +101,12 @@ def test_split_loading_returns_tensors_and_logs_counts(
     ]
 
 
+def test_split_metadata_must_be_an_object(dataset_dir: Path) -> None:
+    (dataset_dir / "train" / "dataset.json").write_text("[]")
+    with pytest.raises(ReadError):
+        _data(dataset_dir, augment=False).train_dataloader()
+
+
 def test_memory_mapped_split_keeps_inputs_and_labels_read_only(
     dataset_dir: Path,
 ) -> None:
@@ -170,9 +177,11 @@ def test_shuffle_factories_receive_resolved_cpu_device(
     monkeypatch.setattr(data, "get_device", traced_get_device)
     monkeypatch.setattr(torch, "arange", traced_arange)
     monkeypatch.setattr(torch, "randperm", traced_randperm)
-    list(_data(dataset_dir, augment=False, seed=0).train_dataloader())
+    sudoku = _data(dataset_dir, augment=False, seed=0)
+    list(sudoku.train_dataloader())
+    list(sudoku.eval_dataloader())
 
-    assert resolved == ["cpu"]
+    assert resolved == ["cpu", "cpu"]
     assert observed
     assert all(device == torch.device("cpu") for device in observed)
 
@@ -592,6 +601,11 @@ def test_checkpointed_epoch_survives_a_missing_loader_cursor(
     restored = _data(dataset_dir, augment=False, seed=6)
     live = restored.train_dataloader() if live_first else None
     restored.load_state_dict({"epoch": 2, "loader": None})
+    assert restored.state_dict()["loader"] == {
+        "epoch": 2,
+        "active_epoch": None,
+        "next_batch": 0,
+    }
     loader = live or restored.train_dataloader()
     assert loader.epoch == 2
     assert restored.state_dict()["epoch"] == 2

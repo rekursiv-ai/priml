@@ -403,7 +403,7 @@ class Reproduction:
             {
                 "first_dev_perfect_step": first_dev,
                 "first_fullset_perfect_step": first_full,
-                "final_exact": int(_as_float(fulls[-1]["exact"])) if fulls else 0,
+                "final_exact": fulls[-1]["exact"],
             },
             total,
             prefix="summary/",
@@ -431,7 +431,7 @@ class Reproduction:
         seconds = self._record_stage_seconds(
             "harvest",
             seconds,
-            completed=seconds != 0.0 or "harvest" not in stage_seconds,
+            completed=seconds != 0.0,
             stage_seconds=stage_seconds,
         )
         stages.append(
@@ -448,7 +448,7 @@ class Reproduction:
             seconds = self._record_stage_seconds(
                 stage_name,
                 seconds,
-                completed=seconds != 0.0 or stage_name not in stage_seconds,
+                completed=seconds != 0.0,
                 stage_seconds=stage_seconds,
             )
             stages.append(

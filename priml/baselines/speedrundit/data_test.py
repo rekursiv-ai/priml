@@ -249,8 +249,9 @@ def test_worker_loader_carries_its_prefetch_settings(tmp_path: Path) -> None:
     _corpus(tmp_path, config=_source(tmp_path), count=5)
     data = _data(tmp_path, num_workers=2)
     data.config.pin_memory = True
+    data.config.prefetch_factor = 3
     loader = data.train_dataloader()
-    assert (loader.num_workers, loader.prefetch_factor) == (2, 2)
+    assert (loader.num_workers, loader.prefetch_factor) == (2, 3)
     assert loader.batch_size == 2
     assert loader.pin_memory is True
     assert loader.drop_last

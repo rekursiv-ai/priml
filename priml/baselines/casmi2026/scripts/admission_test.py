@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import hashlib
+
 from pyarrow import Table, parquet
 from treekle import from_plain, json_loads
 
@@ -44,26 +46,39 @@ def test_admission_writer_keeps_all_duplicate_invalid_and_empty_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(admission, "AdmissionChemistry", _Decisions)
-    request, output = tmp_path / "request.parquet", tmp_path / "output"
+    request, output = tmp_path / "request.parquet", tmp_path / "nested" / "output"
     values = ["valid", "invalid", "valid", "other"]
     parquet.write_table(Table.from_pydict({"smiles": values}), request)
     admission.prepare_admission(
         request,
         output=output,
         version=SIMULATOR_RDKIT,
-        batch_rows=3,
+        batch_rows=1,
     )
     table = SimulatorAdmissionTable(output)
     assert [row["smiles"] for row in table.rows] == values
     assert [row["ice_accepted"] for row in table.rows] == [True, False, True, True]
     assert table.for_smiles("valid")["glacier_heavy_atoms"] == 2
-    assert parquet.ParquetFile(output / "admission.parquet").num_row_groups == 2
+    assert parquet.ParquetFile(output / "admission.parquet").num_row_groups == 4
     manifest = json_loads((output / "manifest.json").read_text(), dict[str, object])
     assert manifest["rdkit"] == SIMULATOR_RDKIT
     assert manifest["rows"] == 4
     assert manifest["format_version"] == 1
+    assert manifest["inputs"] == {
+        str(request.resolve()): hashlib.sha256(request.read_bytes()).hexdigest(),
+    }
+    assert set(from_plain(manifest["generator"], dict[str, str])) == {
+        "admission.py",
+        "ice_data.py",
+    }
+    assert (
+        manifest["tautomer_transforms_sha256"]
+        == hashlib.sha256(b"declared test boundary").hexdigest()
+    )
     with pytest.raises(FileExistsError):
         admission.prepare_admission(request, output=output, version=SIMULATOR_RDKIT)
+    with pytest.raises(ValueError, match="aliases protected input"):
+        admission.prepare_admission(request, output=request, version=SIMULATOR_RDKIT)
     for version, batch in ((IDENTITY_RDKIT, 3), (SIMULATOR_RDKIT, 0)):
         with pytest.raises(ValueError, match=r"requires|positive"):
             admission.prepare_admission(

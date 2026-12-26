@@ -307,7 +307,7 @@ def test_graph_writer_full_rows_manifest_and_glacier_admission(
         Table.from_pydict({"smiles": ["N", "invalid", None, "N"]}),
         request,
     )
-    output = tmp_path / "output"
+    output = tmp_path / "nested" / "output"
     prepare_graphs(request, output=output, version=SIMULATOR_RDKIT)
     rows = parquet.read_table(output / "graphs.parquet").to_pylist()
     assert [row["input_smiles"] for row in rows] == ["N", "invalid"]
@@ -326,6 +326,8 @@ def test_graph_writer_full_rows_manifest_and_glacier_admission(
     assert manifest["bond_features"] == 28
     with pytest.raises(FileExistsError):
         prepare_graphs(request, output=output, version=SIMULATOR_RDKIT)
+    with pytest.raises(ValueError, match="aliases protected input"):
+        prepare_graphs(request, output=request, version=SIMULATOR_RDKIT)
 
     parquet.write_table(
         Table.from_pydict({"smiles": ["invalid", None, "N", "N", "O"]}),

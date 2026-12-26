@@ -329,12 +329,11 @@ def _check_mix(
     if not v.is_contiguous():
         raise ValueError("Values must be contiguous.")
     b, t, h, d = v.shape
-    if weights[0].shape[1] * 2 != h * d:
-        raise ValueError(
-            f"Table width {weights[0].shape[1]} must be half of heads x channels "
-            f"{h * d}.",
-        )
     for w, s in zip(weights, sinks, strict=True):
+        if w.shape[1] * 2 != h * d:
+            raise ValueError(
+                f"Table width {w.shape[1]} must be half of heads x channels {h * d}.",
+            )
         if w.shape != s.shape:
             raise ValueError("Each gradient sink must match its table's shape.")
         if not w.is_contiguous():

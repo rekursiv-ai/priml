@@ -13,7 +13,7 @@ from priml.baselines.mlsbench.dl.vision.sides import RunSides
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from torch import Tensor
+    from torch import Tensor, nn
 
     import torch
 
@@ -22,6 +22,10 @@ else:
     from wrapt import lazy_import
 
     torch = lazy_import("torch")
+
+
+type Call = tuple[tuple[object, ...], dict[str, object]]
+"""One call's positional and keyword arguments."""
 
 
 class ScriptedSides:
@@ -68,7 +72,7 @@ class Returning[T]:
 
     def __init__(self, value: T) -> None:
         self.value = value
-        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        self.calls: list[Call] = []
 
     def __call__(self, *args: object, **kwargs: object) -> T:
         """Note the arguments and return the value."""
@@ -81,12 +85,40 @@ class Recording[**P, T]:
 
     def __init__(self, step: Callable[P, T]) -> None:
         self.step = step
-        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        self.calls: list[Call] = []
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
         """Note the arguments and run the step on them."""
         self.calls.append((tuple(args), dict(kwargs)))
         return self.step(*args, **kwargs)
+
+
+class EpochSpy:
+    """A stand-in that runs a script's ``train_epoch``, noting what each epoch trains with.
+
+    Args:
+      train_epoch: The script's, called as ``(model, loader, criterion,
+        optimizer, device)``.
+
+    """
+
+    def __init__(self, train_epoch: Callable[..., tuple[float, float]]) -> None:
+        self.train_epoch = train_epoch
+        self.rates: list[float] = []
+        self.devices: list[torch.device] = []
+
+    def __call__(
+        self,
+        model: nn.Module,
+        loader: object,
+        criterion: object,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+    ) -> tuple[float, float]:
+        """Note the optimizer's rate and the device, then train."""
+        self.rates.append(cast(float, optimizer.param_groups[0]["lr"]))
+        self.devices.append(device)
+        return self.train_epoch(model, loader, criterion, optimizer, device)
 
 
 class CaptureMain(Protocol):

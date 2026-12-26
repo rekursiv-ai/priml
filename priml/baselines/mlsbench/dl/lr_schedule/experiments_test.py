@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final
 
 import inspect
 
+from configgle import PartialConfig
+
 import pytest
 
 from priml.baselines.mlsbench.dl.lr_schedule import experiments
@@ -27,6 +29,11 @@ from priml.baselines.mlsbench.dl.lr_schedule.experiments import (
     exp009,
     exp010,
     exp011,
+)
+from priml.baselines.mlsbench.dl.lr_schedule.schedules import (
+    cosine,
+    one_cycle,
+    warmup_cosine,
 )
 from priml.baselines.mlsbench.dl.vision import (
     experiments as vision_experiments,
@@ -69,17 +76,12 @@ FORKS: Final[dict[str, tuple[ExperimentFactory[VisionTrainLoop], ...]]] = {
 }
 """Each parent's direct forks, so every first line names its parent."""
 
-SCHEDULE_DELTAS: Final = [
-    {"step.schedule.func"},
-    {"step.schedule.func", "step.schedule.warmup_epochs"},
-    {
-        "step.schedule.func",
-        "step.schedule.pct_start",
-        "step.schedule.div_factor",
-        "step.schedule.final_div",
-    },
+SCHEDULES: Final[list[PartialConfig[float]]] = [
+    PartialConfig(cosine),
+    PartialConfig(warmup_cosine, warmup_epochs=5),
+    PartialConfig(one_cycle, pct_start=0.3, div_factor=25.0, final_div=25.0),
 ]
-"""The fields the cosine, warmup-cosine and one-cycle forks change, in order."""
+"""The schedules of each parent's baseline forks, in order."""
 
 
 def test_exp000_is_the_vision_recipe_with_a_constant_rate() -> None:
@@ -90,24 +92,27 @@ def test_exp000_is_the_vision_recipe_with_a_constant_rate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("parent", "factory", "changed"),
+    ("parent", "factory", "schedule"),
     [
-        (parent, factory, changed)
+        (parent, factory, schedule)
         for parent, forks in (
             (exp000, (exp001, exp002, exp003)),
             (exp004, (exp005, exp006, exp007)),
             (exp008, (exp009, exp010, exp011)),
         )
-        for factory, changed in zip(forks, SCHEDULE_DELTAS, strict=True)
+        for factory, schedule in zip(forks, SCHEDULES, strict=True)
     ],
     ids=[f"exp{n:03d}" for n in (1, 2, 3, 5, 6, 7, 9, 10, 11)],
 )
 def test_a_fork_changes_only_the_schedule(
     parent: ExperimentFactory[VisionTrainLoop],
     factory: ExperimentFactory[VisionTrainLoop],
-    changed: set[str],
+    schedule: PartialConfig[float],
 ) -> None:
-    assert changed_fields(parent(), factory()) == {"experiment_name", *changed}
+    fork = factory()
+    assert fork.step.schedule == schedule
+    fork.step.schedule = parent().step.schedule
+    assert changed_fields(parent(), fork) == {"experiment_name"}
 
 
 @pytest.mark.parametrize(

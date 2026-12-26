@@ -522,9 +522,12 @@ def _to_diffusers(state: dict[str, Tensor], *, half: str) -> dict[str, Tensor]:
         if key.startswith(("quant_conv.", "post_quant_conv.")):
             out[key] = tensor.contiguous()
             continue
-        name = f"{half}.{key}".replace(".to_out.", ".to_out.0.")
-        projection = any(f".to_{p}.weight" in name for p in ("q", "k", "v", "out.0"))
-        out[name] = (tensor.flatten(1) if projection else tensor).contiguous()
+        name = f"{half}.{key}".replace(".projection.", ".conv_shortcut.")
+        if ".attn.proj_qkv." in name:
+            for role, part in zip("qkv", tensor, strict=True):
+                out[name.replace(".attn.proj_qkv.", f".to_{role}.")] = part.contiguous()
+            continue
+        out[name.replace(".attn.proj_out.", ".to_out.0.")] = tensor.contiguous()
     return out
 
 

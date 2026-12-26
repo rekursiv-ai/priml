@@ -35,6 +35,16 @@ def test_off_cuda_a_bfloat16_experiment_scores_in_float32(tmp_path: Path) -> Non
     assert isinstance(autocast(config, torch.device("cpu")), nullcontext)
 
 
+def test_the_model_loads_onto_the_device_it_scores_on(tmp_path: Path) -> None:
+    device = torch.device("meta")
+    model, _ = load_trained(
+        f"{_HERE}.smoke_in_bfloat16",
+        _saved(tmp_path),
+        device=device,
+    )
+    assert {p.device for p in model.parameters()} == {device}
+
+
 @pytest.mark.filterwarnings("ignore:CUDA is not available:UserWarning")
 def test_on_cuda_the_experiments_autocast_is_entered() -> None:
     config = smoke_in_bfloat16()

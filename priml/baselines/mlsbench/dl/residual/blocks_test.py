@@ -83,6 +83,15 @@ def test_gated_block_starts_as_the_basic_block() -> None:
     assert next(iter(dict(gated.named_parameters()))) == "gate"
 
 
+def test_the_gate_multiplies_the_residual_branch_before_the_sum() -> None:
+    config = GatedResidualBlock.Config(channels_in=3, channels_out=3, gate=0.25)
+    block = config.make()
+    x = features(3)
+    h = torch.relu(cast(torch.Tensor, block.norm1(block.conv1(x))))
+    branch = cast(torch.Tensor, block.norm2(block.conv2(h)))
+    torch.testing.assert_close(block(x), torch.relu(x + 0.25 * branch))
+
+
 def test_stochastic_depth_draws_once_per_training_forward_and_never_in_eval() -> None:
     config = StochasticDepthBlock.Config(channels_in=3, channels_out=3)
     config.depth, config.num_layers = 1, 2

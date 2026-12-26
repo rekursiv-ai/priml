@@ -298,8 +298,7 @@ def _ladder_alignment(
         )
         for shift in (-2, -1, 0, 1, 2)
     }
-    descend = (act == Action.DESCEND) & valid
-    descend[:, -1] = False
+    descend = (act == Action.DESCEND) & functional.pad(valid[:, 1:], (0, 1))
     up = torch.zeros_like(valid)
     up[:, :-1] = floor[:, 1:] > floor[:, :-1]
     alignment["descend_actions"] = int(descend.sum())

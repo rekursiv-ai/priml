@@ -9,11 +9,11 @@ from priml.baselines.name_that_llm.metric import balanced_accuracy
 
 
 def test_balanced_accuracy_is_mean_recall_not_row_accuracy() -> None:
-    targets = np.array([0, 0, 0, 1, 1, 2], dtype=np.int64)
-    predictions = np.array([0, 0, 0, 0, 1, 1], dtype=np.int64)
+    targets = np.array([0, 0, 0, 1, 1, 1, 1, 2], dtype=np.int64)
+    predictions = np.array([0, 0, 0, 0, 1, 0, 2, 1], dtype=np.int64)
     assert (
         balanced_accuracy(targets, predictions=predictions, classes=3)
-        == (1 + 0.5 + 0) / 3
+        == (1 + 0.25 + 0) / 3
     )
 
 

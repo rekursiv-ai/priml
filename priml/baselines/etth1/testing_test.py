@@ -17,6 +17,7 @@ from priml.baselines.etth1.testing import (
     training_record,
     update_record,
 )
+from priml.testing.golden import rng_fingerprint
 
 
 if TYPE_CHECKING:
@@ -67,6 +68,8 @@ def test_update_record_flattens_optimizer_state_and_drops_initial_lr() -> None:
         output=torch.ones(2),
         loss=torch.tensor(0.25),
     )
+    assert torch.equal(record["output"], torch.ones(2))
+    assert torch.equal(record["rng"], rng_fingerprint())
     assert torch.equal(record["loss"], torch.tensor([0.25]))
     assert torch.equal(record["gradient/bias"], torch.full((3,), 4.0))
     assert torch.equal(record["optimizer/state/0/step"], torch.tensor(1.0))
@@ -104,7 +107,9 @@ def test_golden_record_keeps_only_what_the_golden_stores() -> None:
         "output": torch.ones(2),
         "rng": torch.ones(3),
         "step1/loss": torch.ones(1),
+        "step2/loss": torch.ones(1),
         "step2/output": torch.ones(2),
+        "step3/loss": torch.ones(1),
         "step3/rng": torch.ones(3),
         "step3/parameter/w": torch.ones(2),
         "step3/optimizer/lr": torch.ones(()),
@@ -113,6 +118,8 @@ def test_golden_record_keeps_only_what_the_golden_stores() -> None:
     assert set(golden_record(record, training=True)) == {
         "initial/w",
         "step1/loss",
+        "step2/loss",
+        "step3/loss",
         "step3/rng",
         "step3/parameter/w",
         "step3/optimizer/lr",

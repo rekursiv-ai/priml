@@ -120,6 +120,56 @@ def test_empty_peak_mask_and_missing_energy(tmp_path: Path) -> None:
     assert output["ce_known"].tolist() == [1, 0, 1]
 
 
+def test_each_known_molecule_is_drawn_once_from_its_own_population(
+    tmp_path: Path,
+) -> None:
+    config = cache(tmp_path)
+    config.batch_size = 1
+    config.validation_bucket = 1
+    rows = parquet.read_table(tmp_path / "spec_meta.parquet").to_pylist()
+    rows[0]["sid"] = -1
+    parquet.write_table(Table.from_pylist(rows), where=tmp_path / "spec_meta.parquet")
+    data = config.make()
+    assert data.state_dict()["cursor"] == 0
+    withheld = [molecule_bucket(key, modulus=2) == 1 for key in "abcd"]
+    spectra = [(index, index // 2) for index in range(1, 8)]
+    assert data.eval_indices.tolist() == [i for i, sid in spectra if withheld[sid]]
+    expected = [sid for _, sid in spectra if not withheld[sid]]
+    for _ in range(2):
+        drawn = [batch["sid"].item() for batch in data.train_dataloader()]
+        assert sorted(drawn) == expected
+        assert data.state_dict()["cursor"] == 0
+
+
+def test_null_measurements_collate_as_an_unknown_energy_and_mass(
+    tmp_path: Path,
+) -> None:
+    config = cache(tmp_path)
+    rows = parquet.read_table(tmp_path / "spec_meta.parquet").to_pylist()
+    rows[1] |= {"ce_mean": None, "nm": None}
+    parquet.write_table(Table.from_pylist(rows), where=tmp_path / "spec_meta.parquet")
+    batch = config.make().collate(torch.tensor([1, 2, 3]))
+    assert batch["ce"].tolist() == [0.0, 10.0, 0.0]
+    np.testing.assert_array_equal(batch["neutral_mass"].numpy(), [np.nan, 99.0, 99.0])
+    assert batch["neutral_mass"].dtype == torch.float64
+    assert batch["valid_count"].item() == 3
+
+
+def test_conditioning_inputs_are_float32(tmp_path: Path) -> None:
+    batch = cache(tmp_path).make().collate(torch.tensor([1, 2, 3]))
+    assert batch["mode"].tolist() == [-1.0, 1.0, -1.0]
+    assert {
+        tensor.dtype
+        for tensor in (
+            batch["prec"],
+            batch["ce"],
+            batch["ce_known"],
+            batch["merged"],
+            batch["mode"],
+        )
+    } == {torch.float32}
+
+
 def test_collate_bounds_merged_counts_before_scaling(tmp_path: Path) -> None:
     config = cache(tmp_path)
     rows = parquet.read_table(tmp_path / "spec_meta.parquet").to_pylist()
@@ -313,6 +363,62 @@ def test_complete_cleaned_cache_record(tmp_path: Path) -> None:
         ],
         "n_clean": [2, 0, 0, 3, 512, 4, 0, 2],
     }
+    widths = {
+        "sid": "int64",
+        "lib": "int8",
+        "instr": "int8",
+        "adduct_ix": "int16",
+        "mode": "int8",
+        "n_clean": "int32",
+        "ce_n": "int64",
+    }
+    assert {name: str(metadata.schema.field(name).type) for name in widths} == widths
+
+
+def test_late_libraries_keep_their_codes_and_a_partial_energy_list_is_unknown(
+    tmp_path: Path,
+) -> None:
+    parquet.write_table(
+        Table.from_pydict({"inchikey14": ["k0", "k1"], "sid": [0, 1]}),
+        where=tmp_path / "structures.parquet",
+    )
+    parquet.write_table(
+        Table.from_pydict(
+            raw_spectra()
+            | {
+                "ingest_lib": ["msdial", "drug_plus", "enveda-np-examples"],
+                "collision_energy_ev": [[10.0, None], [20.0], [30.0]],
+            },
+        ),
+        where=tmp_path / "train.parquet",
+    )
+    build_spectral_cache(
+        tmp_path / "train.parquet",
+        structures=tmp_path / "structures.parquet",
+        output=tmp_path / "new" / "cache",
+        intensity_floor=0.001,
+        max_peaks=512,
+        precursor_margin=2.0,
+    )
+    metadata = parquet.read_table(tmp_path / "new/cache/spec_meta.parquet")
+    assert metadata.column("lib").to_pylist() == [7, 8, 9]
+    assert metadata.column("ce_mean").to_pylist() == [None, 20.0, 30.0]
+
+
+@pytest.mark.parametrize("protected", ["train.parquet", "structures.parquet"])
+def test_the_cache_never_overwrites_its_own_inputs(
+    tmp_path: Path,
+    protected: str,
+) -> None:
+    with pytest.raises(ValueError, match="protected input"):
+        build_spectral_cache(
+            tmp_path / "train.parquet",
+            structures=tmp_path / "structures.parquet",
+            output=tmp_path / protected,
+            intensity_floor=0.001,
+            max_peaks=512,
+            precursor_margin=2.0,
+        )
 
 
 def test_native_cold_cache_and_every_verified_output_without_rdkit(
@@ -552,27 +658,27 @@ def _config(root: Path) -> TrainingPreparation.Config:
         ("fp_bits", np.arange(3, dtype=np.int64)),
     ):
         np.save(config.pool / f"{name}.npy", value)
-    parquet.write_table(
-        Table.from_pydict(
-            {
-                "inchikey14": ["k0", "k1", "k0"],
-                "ingest_lib": ["gnps"] * 3,
-                "instrument_type": ["timsTOF"] * 3,
-                "adduct": ["[M+H]+"] * 3,
-                "ionization_mode": ["positive"] * 3,
-                "precursor_mz": [101.0, 102.0, 101.0],
-                "precursor_error_ppm": [0.0] * 3,
-                "collision_energy_ev": [[25.0]] * 3,
-                "collision_energy_orig_units": ["eV"] * 3,
-                "base_peak_intensity": [1.0] * 3,
-                "num_peaks": [2] * 3,
-                "ms2_mzs": [[20.0, 10.0]] * 3,
-                "ms2_normalized_intensities": [[0.5, 1.0]] * 3,
-            },
-        ),
-        config.training,
-    )
+    parquet.write_table(Table.from_pydict(raw_spectra()), config.training)
     return config
+
+
+def raw_spectra() -> dict[str, list[object]]:
+    """Return three raw training spectra as named columns."""
+    return {
+        "inchikey14": ["k0", "k1", "k0"],
+        "ingest_lib": ["gnps"] * 3,
+        "instrument_type": ["timsTOF"] * 3,
+        "adduct": ["[M+H]+"] * 3,
+        "ionization_mode": ["positive"] * 3,
+        "precursor_mz": [101.0, 102.0, 101.0],
+        "precursor_error_ppm": [0.0] * 3,
+        "collision_energy_ev": [[25.0]] * 3,
+        "collision_energy_orig_units": ["eV"] * 3,
+        "base_peak_intensity": [1.0] * 3,
+        "num_peaks": [2] * 3,
+        "ms2_mzs": [[20.0, 10.0]] * 3,
+        "ms2_normalized_intensities": [[0.5, 1.0]] * 3,
+    }
 
 
 def test_staging_factory_declares_resolved_inputs() -> None:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import math
+
 from torch import Tensor
 
 import pytest
@@ -11,12 +13,14 @@ import torch
 
 from priml.baselines.speedrundit.latent_codec import (
     NUM_LEVELS,
+    ChannelGroups,
     FittedCodec,
     FloatCodec,
     GaussianFit,
     LatentCodec,
     LinearFit,
     LloydMaxFit,
+    PerChannel,
     QuantileFit,
     ScalarTableCodec,
     ScaleGroups,
@@ -25,7 +29,9 @@ from priml.baselines.speedrundit.latent_codec import (
     bits_per_scalar,
     entropy_bits,
 )
+from priml.math.quantization.lloyd_max import high_resolution_levels
 from priml.math.quantization.nearest import midpoints
+from priml.testing.devices import fake_accelerator
 
 
 if TYPE_CHECKING:
@@ -58,6 +64,25 @@ def test_cpu_codec_table_can_code_cuda_inputs() -> None:
     sample = _sample(images=4).cuda()
     assert codec.decode(codec.encode(sample)).device == sample.device
     assert codec.saturated(sample).device == sample.device
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [PerChannel.Config(), SharedTable.Config(), ScaleGroups.Config()],
+)
+def test_group_ids_are_integers_on_the_device_of_the_scales(
+    groups: Makeable[ChannelGroups],
+) -> None:
+    grouping = groups.make()
+    with fake_accelerator("the channel groups") as device:
+        ids = grouping(torch.rand(3, device=device))
+    assert (ids.device.type, ids.dtype) == ("cuda", torch.int64)
+
+
+def test_a_host_table_measures_saturation_where_the_latent_lives() -> None:
+    codec = _fitted(ScalarTableCodec.Config(), sample=_sample())
+    with fake_accelerator("the saturation mask") as device:
+        assert codec.saturated(torch.zeros(3, 2, 4, 5, device=device)).is_cuda
 
 
 def test_float32_codec_is_the_identity() -> None:
@@ -143,6 +168,13 @@ def test_a_single_value_per_channel_cannot_fit_a_table(fit: Makeable[TableFit]) 
         ScalarTableCodec.Config(fit=fit).make().fit(torch.ones(1, 3, 1, 1))
 
 
+def test_two_values_per_channel_fit_an_exact_table() -> None:
+    # N * H * W is the count per channel, so two values need H and W at 1.
+    sample = torch.tensor([[0.0, 5.0, 2.0], [1.0, -5.0, 2.0]]).view(2, 3, 1, 1)
+    codec = _fitted(ScalarTableCodec.Config(), sample=sample)
+    assert torch.equal(codec.decode(codec.encode(sample)), sample)
+
+
 @pytest.mark.parametrize("fit", [GaussianFit.Config(), LinearFit.Config(clip_sigmas=4)])
 def test_a_non_finite_sample_cannot_fit_a_table(fit: Makeable[TableFit]) -> None:
     sample = torch.arange(120.0).reshape(3, 2, 4, 5)
@@ -163,6 +195,17 @@ def test_values_beyond_the_outer_levels_saturate() -> None:
     saturated = torch.tensor([NUM_LEVELS - 1, 0]).byte()
     assert torch.equal(codec.encode(latent), _grid(saturated))
     assert bool(codec.saturated(latent).all())
+
+
+def test_only_values_past_the_outer_levels_are_saturated() -> None:
+    codec = ScalarTableCodec.Config().make()
+    levels = torch.stack([torch.arange(256.0), 2 * torch.arange(256.0)])
+    codec.load_table({"levels": levels})
+    low, high = levels[:, 0], levels[:, -1]
+    for inside in (low, low + 0.5, high - 0.5, high):
+        assert not codec.saturated(_grid(inside)).any()
+    for outside in (low - 0.5, high + 0.5):
+        assert codec.saturated(_grid(outside)).all()
 
 
 def test_decode_reads_each_channel_from_its_own_row() -> None:
@@ -244,7 +287,15 @@ def test_gaussian_fit_scales_the_unit_table_to_the_sample() -> None:
 def test_lloyd_max_fit_honours_its_iteration_budget() -> None:
     values = torch.randn(4096, generator=torch.Generator().manual_seed(2))
     fitted = LloydMaxFit.Config(max_iterations=0).make()(values)
-    assert fitted.shape == (NUM_LEVELS,)
+    start = high_resolution_levels(values, num_levels=NUM_LEVELS)
+    torch.testing.assert_close(fitted, start)
+
+
+def test_lloyd_max_fit_stops_at_its_tolerance() -> None:
+    values = torch.randn(4096, generator=torch.Generator().manual_seed(2))
+    stopped = LloydMaxFit.Config(tolerance=1.0).make()(values)
+    assert torch.equal(stopped, LloydMaxFit.Config(max_iterations=1).make()(values))
+    assert not torch.equal(stopped, LloydMaxFit.Config().make()(values))
 
 
 def test_table_round_trips_through_load_table() -> None:
@@ -270,6 +321,16 @@ def test_table_encoding_compiles_without_reading_a_python_scalar() -> None:
 def test_entropy_of_uniform_indices_is_eight_bits() -> None:
     stored = torch.arange(NUM_LEVELS, dtype=torch.uint8).repeat(4)
     assert entropy_bits(stored) == pytest.approx(8.0)
+
+
+def test_entropy_counts_only_the_indices_used() -> None:
+    stored = torch.tensor([[9, 200], [9, 31]], dtype=torch.uint8)
+    expected = -(math.log2(1 / 2) / 2 + 2 * math.log2(1 / 4) / 4)
+    assert entropy_bits(stored) == pytest.approx(expected)
+
+
+def test_no_indices_have_no_entropy() -> None:
+    assert math.isnan(entropy_bits(torch.empty(0, dtype=torch.uint8)))
 
 
 def _sample(*, scales: tuple[float, ...] = (1.0, 30.0), images: int = 64) -> Tensor:
@@ -301,9 +362,18 @@ def test_scale_groups_need_a_positive_count() -> None:
         ScaleGroups.Config(num_groups=0).make()
 
 
+def test_one_scale_group_holds_every_channel() -> None:
+    groups = ScaleGroups.Config(num_groups=1).make()
+    assert groups(torch.tensor([5.0, 0.1, 4.0])).tolist() == [0, 0, 0]
+
+
 def test_table_codec_needs_a_positive_fit_size() -> None:
     with pytest.raises(ValueError, match="num_fit_images must be positive"):
         ScalarTableCodec.Config(num_fit_images=0).make()
+
+
+def test_table_codec_can_ask_for_a_single_fit_image() -> None:
+    assert ScalarTableCodec.Config(num_fit_images=1).make().num_fit_images == 1
 
 
 if __name__ == "__main__":

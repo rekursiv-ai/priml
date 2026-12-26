@@ -147,6 +147,7 @@ def test_every_question_keeps_abstention_and_no_evidence_questions() -> None:
         "session": {"recall_all@5": 10 / 3},
         "turn": {"recall_all@5": 9.75 / 3},
     }
+    assert metric.every_question(results[:1]) == results[0]
     assert metric.every_question([]) == {}
 
 

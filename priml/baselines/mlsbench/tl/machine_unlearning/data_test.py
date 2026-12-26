@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision.data import normalize, pad_crop_flip_normalize
@@ -20,6 +21,7 @@ from priml.baselines.mlsbench.tl.machine_unlearning.data import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -100,18 +102,53 @@ def test_cycle_starts_a_new_pass_when_one_ends() -> None:
     assert torch.cat(labels).tolist() == [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3]
 
 
-def test_the_dataset_cuts_both_splits_and_scores_forget_training_images_augmented(
-    tmp_path: Path,
-) -> None:
+def tiny_config(directory: Path) -> UnlearningData.Config:
+    """Write five training and three test images of 4x5 and return their dataset."""
     for split, label in (("train", [0, 3, 0, 1, 2]), ("test", [1, 0, 2])):
         media = torch.arange(len(label) * 3 * 4 * 5, dtype=torch.uint8)
         torch.save(
             {"media": media.reshape(len(label), 3, 4, 5), "label": torch.tensor(label)},
-            tmp_path / f"{split}.pt",
+            directory / f"{split}.pt",
         )
     config = UnlearningData.Config()
-    config.working_dir = tmp_path
+    config.working_dir = directory
     config.translate_pad = 1
+    return config
+
+
+@pytest.mark.parametrize(
+    ("loader", "labels", "seeds"),
+    [
+        (UnlearningData.full_loader, [0, 0, 1, 2, 3], 2),
+        (UnlearningData.retain_loader, [1, 2, 3], 2),
+        (UnlearningData.forget_loader, [0, 0], 2),
+        (UnlearningData.forget_train_eval_loader, [0, 0], 1),
+        (UnlearningData.retain_test_loader, [1, 2], 1),
+        (UnlearningData.forget_test_loader, [0], 1),
+    ],
+    ids=["full", "retain", "forget", "forget_eval", "retain_test", "forget_test"],
+)
+def test_each_loader_serves_its_own_images_and_seeds_a_shuffle_only_to_train(
+    tmp_path: Path,
+    loader: Callable[[UnlearningData], Batches],
+    labels: list[int],
+    seeds: int,
+) -> None:
+    batches = loader(tiny_config(tmp_path).make())
+    torch.manual_seed(0)
+    served = torch.cat([label for _, label in batches])
+    after = torch.get_rng_state()
+    assert served.sort().values.tolist() == labels
+    torch.manual_seed(0)
+    for _ in range(seeds):
+        torch.empty((), dtype=torch.int64).random_()
+    assert torch.equal(torch.get_rng_state(), after)
+
+
+def test_the_dataset_cuts_both_splits_and_scores_forget_training_images_augmented(
+    tmp_path: Path,
+) -> None:
+    config = tiny_config(tmp_path)
     data = config.make()
     assert data.train_forget.tolist() == [0, 2]
     assert data.test_retain.tolist() == [0, 2]
@@ -133,16 +170,6 @@ def test_the_dataset_cuts_both_splits_and_scores_forget_training_images_augmente
     assert torch.equal(forget_media, augmented)
     test_media = torch.cat([media for media, _ in data.forget_test_loader()])
     assert torch.equal(test_media, normalize(data.eval_media[1:2], mean=mean, std=std))
-    assert len(data.full_loader()) == 1
-    assert len(data.retain_loader()) == 1
-    torch.manual_seed(0)
-    ((_, forgotten),) = list(data.forget_loader())
-    assert forgotten.tolist() == [0, 0]
-    after = torch.get_rng_state()
-    torch.manual_seed(0)
-    for _ in range(2):
-        torch.empty((), dtype=torch.int64).random_()
-    assert torch.equal(torch.get_rng_state(), after)
     ((_, retain_label),) = list(data.retain_test_loader())
     assert retain_label.tolist() == [1, 2]
 

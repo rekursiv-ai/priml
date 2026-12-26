@@ -68,7 +68,8 @@ Arc1TrainLoop(
         │   │   │       eps=1e-05,
         │   │   │       elementwise_affine=False,
         │   │   │       device=None,
-        │   │   │       dtype=None
+        │   │   │       dtype=None,
+        │   │   │       dtype_autocast=None
         │   │   │   ),
         │   │   │   norm2=RMSNorm.Config(
         │   │   │       channels_in=32,
@@ -76,7 +77,8 @@ Arc1TrainLoop(
         │   │   │       eps=1e-05,
         │   │   │       elementwise_affine=False,
         │   │   │       device=None,
-        │   │   │       dtype=None
+        │   │   │       dtype=None,
+        │   │   │       dtype_autocast=None
         │   │   │   ),
         │   │   │   prenorm=False,
         │   │   │   checkpoint=False,

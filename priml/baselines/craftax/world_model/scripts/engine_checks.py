@@ -39,6 +39,7 @@ import argparse
 import copy
 import dataclasses
 import json
+import math
 import tempfile
 
 from torch import Tensor
@@ -208,7 +209,8 @@ def check_teacher_forced(checked: Checked, *, tolerance: float) -> dict[str, Pla
 
     Args:
       checked: The models and the segment.
-      tolerance: Largest absolute log-probability difference that passes in float32.
+      tolerance: Largest absolute log-probability difference that passes in float32;
+        an infinite one never does.
 
     Returns:
       results: ``1_teacher_forced_fp32``, judged, and
@@ -224,13 +226,14 @@ def check_teacher_forced(checked: Checked, *, tolerance: float) -> dict[str, Pla
     got, got_action = engine_logp(checked.sdpa, segment, t_max=checked.t_max)
     diff = (got - expected).abs()
     adiff = (got_action - expected_action).abs()
+    worst = torch.stack([diff.max(), adiff.max()]).max()
     fp32: dict[str, PlainTree] = {
         "max_abs_slot_logp_diff": float(diff.max()),
         "mean_abs_slot_logp_diff": float(diff.mean()),
         "max_abs_action_logp_diff": float(adiff.max()),
         "jobs": got.shape[0],
         "tolerance": tolerance,
-        "passed": bool(diff.max() < tolerance and adiff.max() < tolerance),
+        "passed": bool(worst.isfinite() & (worst <= tolerance)),
     }
     expected, expected_action = training_logp(
         checked.trained,
@@ -258,7 +261,8 @@ def check_prefill(checked: Checked, *, tolerance: float) -> dict[str, PlainTree]
 
     Args:
       checked: The float32 model and the segment.
-      tolerance: Largest absolute log-probability difference that passes.
+      tolerance: Largest absolute log-probability difference that passes; an
+        infinite one never does.
 
     Returns:
       results: ``2_prefill_then_step_equals_step_only_fp32``.
@@ -275,14 +279,16 @@ def check_prefill(checked: Checked, *, tolerance: float) -> dict[str, PlainTree]
     length_equal = torch.equal(prefilled.state.length, stepped.state.length)
     frame_equal = torch.equal(prefilled.state.cells, stepped.state.cells)
     same = 0
-    max_logp = 0.0
+    diffs: list[Tensor] = []
     for seed in range(8):
         stepped.generator.manual_seed(seed)
         prefilled.generator.manual_seed(seed)
         a = _undone_decision(stepped)
         b = _undone_decision(prefilled)
         same += int(torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]))
-        max_logp = max(max_logp, float((a[2] - b[2]).abs().max()))
+        diffs.append((a[2] - b[2]).abs())
+    # ``max`` of Python floats would drop a NaN, and a broken engine would pass.
+    max_logp = float(torch.stack(diffs).max())
     return {
         "2_prefill_then_step_equals_step_only_fp32": {
             "length_equal": length_equal,
@@ -292,7 +298,8 @@ def check_prefill(checked: Checked, *, tolerance: float) -> dict[str, PlainTree]
             "passed": length_equal
             and frame_equal
             and same == 8
-            and max_logp < tolerance,
+            and math.isfinite(max_logp)
+            and max_logp <= tolerance,
         },
     }
 
@@ -358,6 +365,10 @@ def check_gumbel(
 ) -> dict[str, PlainTree]:
     """Compare Gumbel-max draws with the action head's softmax after the segment.
 
+    A draw of an impossible action fails the check whatever the chi-square,
+    whose rare bin would hide it. An action is impossible if its softmax
+    probability is exactly 0: a logit of -inf, or one so low that it underflows.
+
     Args:
       model: The sampling model.
       segment: Prefilled before the action head is read.
@@ -367,7 +378,7 @@ def check_gumbel(
     Returns:
       results: ``4_gumbel_max_matches_softmax_action_head``: the chi-square
         statistic, its degrees of freedom and p-value, and the head's entropy;
-        it passes above p = 0.001.
+        it passes above p = 0.001 if no impossible action was drawn.
 
     """
     device = model.start.device
@@ -385,6 +396,7 @@ def check_gumbel(
     )
     counts = torch.bincount(samples, minlength=logits.numel()).double().cpu()
     expected = logits.softmax(-1).double().cpu() * draws
+    impossible = bool(counts[expected == 0].any())
     big = expected >= 5
     observed = torch.cat([counts[big], counts[~big].sum()[None]])
     wanted = torch.cat([expected[big], expected[~big].sum()[None]])
@@ -399,7 +411,7 @@ def check_gumbel(
             "p_value": p,
             "draws": draws,
             "entropy_nats": float(-(logits.softmax(-1) * logits.log_softmax(-1)).sum()),
-            "passed": p > 0.001,
+            "passed": p > 0.001 and not impossible,
         },
     }
 

@@ -232,6 +232,9 @@ def test_conv3d_bfb(regenerate_b4b: bool) -> None:
         (Conv1d.Config(2, 3, kernel_size=2, stride=2, padding=0), (5,)),
         (Conv2d.Config(2, 3, kernel_size=2, stride=2, padding=0), (5, 6)),
         (Conv3d.Config(2, 3, kernel_size=2, stride=2, padding=0), (5, 6, 7)),
+        (Conv1d.Config(2, 3, kernel_size=2, padding=0, dilation=3), (5,)),
+        (Conv2d.Config(2, 3, kernel_size=2, padding=0, dilation=3), (5, 6)),
+        (Conv3d.Config(2, 3, kernel_size=2, padding=0, dilation=3), (5, 6, 7)),
     ],
 )
 def test_declared_output_grid_matches_convolution(

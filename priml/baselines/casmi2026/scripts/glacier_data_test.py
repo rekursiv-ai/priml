@@ -157,7 +157,7 @@ def test_writer_streams_groups_masses_and_provenance(
         version: str,
         batch_rows: int,
     ) -> None:
-        del input_path, version, batch_rows
+        assert (input_path, version, batch_rows) == (request, SIMULATOR_RDKIT, 1)
         output.mkdir()
         source = Table.from_pylist([valid, invalid])
         with parquet.ParquetWriter(output / "graphs.parquet", source.schema) as writer:
@@ -166,7 +166,7 @@ def test_writer_streams_groups_masses_and_provenance(
         (output / "manifest.json").write_text('{"format_version": 1}\n')
 
     monkeypatch.setattr(glacier_data, "prepare_graphs", graphs)
-    request, output = tmp_path / "input.parquet", tmp_path / "glacier"
+    request, output = tmp_path / "input.parquet", tmp_path / "nested" / "glacier"
     parquet.write_table(
         Table.from_pydict({"smiles": ["requested", "invalid"]}),
         request,
@@ -190,8 +190,14 @@ def test_writer_streams_groups_masses_and_provenance(
     manifest = json_loads((output / "manifest.json").read_text(), dict[str, object])
     assert {
         name: manifest[name]
-        for name in ("format_version", "rdkit", "rows", "valid_rows")
-    } == {"format_version": 1, "rdkit": SIMULATOR_RDKIT, "rows": 2, "valid_rows": 1}
+        for name in ("format_version", "numpy", "rdkit", "rows", "valid_rows")
+    } == {
+        "format_version": 1,
+        "numpy": np.__version__,
+        "rdkit": SIMULATOR_RDKIT,
+        "rows": 2,
+        "valid_rows": 1,
+    }
     assert from_plain(manifest["inputs"], dict[str, str]) == {
         str(request.resolve()): hashlib.sha256(request.read_bytes()).hexdigest(),
     }
@@ -203,6 +209,12 @@ def test_writer_streams_groups_masses_and_provenance(
         name: hashlib.sha256((_CWD / name).read_bytes()).hexdigest()
         for name in ("glacier_data.py", "graph_properties.py", "rdkit_backend.py")
     }
+    with pytest.raises(ValueError, match="aliases protected input"):
+        glacier_data.prepare_glacier_graphs(
+            request,
+            output=request,
+            version=SIMULATOR_RDKIT,
+        )
     for version, batch_rows in ((IDENTITY_RDKIT, 1), (SIMULATOR_RDKIT, 0)):
         with pytest.raises(ValueError, match=r"requires|positive"):
             glacier_data.prepare_glacier_graphs(

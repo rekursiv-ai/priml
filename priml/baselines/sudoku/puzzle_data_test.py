@@ -461,10 +461,12 @@ def test_iterator_constructor_uses_requested_meta_device(tmp_path: Path) -> None
     assert iterator._augment_generator is None
 
 
-def test_eval_loader_places_the_split_on_the_configured_device(tmp_path: Path) -> None:
+def test_each_loader_places_its_split_on_the_configured_device(tmp_path: Path) -> None:
+    _write(tmp_path)
     _write(tmp_path, split_name="test")
-    loader = _config(tmp_path, device="meta").make().eval_dataloader()
-    assert loader.inputs.device.type == "meta"
+    dataset = _config(tmp_path, device="meta").make()
+    assert dataset.train_dataloader().inputs.device.type == "meta"
+    assert dataset.eval_dataloader().inputs.device.type == "meta"
 
 
 def test_iterator_applies_sample_cap_before_instance_cap(tmp_path: Path) -> None:
@@ -686,6 +688,8 @@ def test_iterator_shuffle_advances_seed_by_epoch(tmp_path: Path) -> None:
     assert all(
         call.kwargs["device"] == torch.device("cpu") for call in randperm.call_args_list
     )
+    assert sorted(cast(Sequence[int], second_epoch)) == list(range(6))
+    assert sorted(cast(Sequence[int], third_epoch)) == list(range(6))
     next_epoch = _PuzzleBatchIterator(tmp_path, "cpu", 6, seed=32, spec=SudokuSpec())
 
     assert second_epoch == next(iter(next_epoch))["media"][:, 0].tolist()

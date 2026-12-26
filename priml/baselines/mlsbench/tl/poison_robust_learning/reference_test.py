@@ -9,7 +9,8 @@ the full-size initial states live. Equality is exact.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import functools
 
@@ -24,6 +25,13 @@ from priml.baselines.mlsbench.tl.poison_robust_learning import reference
 from priml.baselines.mlsbench.tl.poison_robust_learning.scripts import capture_reference
 from priml.testing.golden import mismatches, read_tensors
 
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import (
+        PoisonTrainLoop,
+    )
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -76,6 +84,24 @@ def test_the_recipe_rates_and_optimizer_match_the_driver() -> None:
 
 def test_each_settings_network_matches_the_driver() -> None:
     assert_exact(stored("settings/"), reference.network_record())
+
+
+def test_the_network_record_runs_each_settings_own_experiment() -> None:
+    with mock.patch.object(vision_reference, "setting_record", _named_setting):
+        assert set(reference.network_record()) == {
+            "exp000/resnet20-cifar10/exp000",
+            "exp005/vgg16bn-cifar100/exp005",
+            "exp010/mobilenetv2-fmnist/exp010",
+        }
+
+
+def _named_setting(
+    setting: str,
+    factory: Callable[[], PoisonTrainLoop],
+    *,
+    key: str,
+) -> dict[str, torch.Tensor]:
+    return {f"{key}/{setting}/{factory().experiment_name}": torch.zeros(1)}
 
 
 @pytest.mark.parametrize("name", list(reference.LOSSES))

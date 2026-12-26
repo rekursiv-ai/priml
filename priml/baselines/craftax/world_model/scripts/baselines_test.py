@@ -11,8 +11,9 @@ from typing import Self, cast
 
 import dataclasses
 import sys
+import time
 
-from treekle import PlainTree, from_plain, json_loads
+from treekle import PlainTree, json_loads
 
 import pytest
 import torch
@@ -21,6 +22,7 @@ from priml.baselines.craftax.world_model.batch import PackedBatch
 from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.scripts import baselines
+from priml.baselines.craftax.world_model.scripts.testing import help_text
 
 
 _MODEL = cast("WorldModel", object())
@@ -33,6 +35,18 @@ _REPORT: dict[str, PlainTree] = {
     "beats": {"action": False},
 }
 """The report the stand-in scoring gives."""
+
+
+def test_main_needs_an_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["baselines.py", "step.pt"])
+    with pytest.raises(SystemExit):
+        baselines.main()
+
+
+def test_help_shows_what_the_program_does() -> None:
+    text = help_text(baselines.main)
+    assert "\nExamples:\n" in text
+    assert "exec uv" not in text
 
 
 def test_main_writes_the_report_and_the_runs_settings(
@@ -59,11 +73,11 @@ def test_main_writes_the_report_and_the_runs_settings(
         device: torch.device,
     ) -> tuple[dict[str, PlainTree], dict[str, PlainTree]]:
         assert (model, given, device) == (_MODEL, config, torch.device("cpu"))
-        return _REPORT, {"corpus": "smoke.json", "batches": 2}
+        return dict(_REPORT), {"corpus": "smoke.json", "batches": 2}
 
     monkeypatch.setattr(baselines, "load_trained", load_trained)
     monkeypatch.setattr(baselines, "evaluate", evaluate)
-    output = tmp_path / "out" / "baselines.json"
+    output = tmp_path / "new" / "out" / "baselines.json"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -90,6 +104,7 @@ def test_main_writes_the_report_and_the_runs_settings(
             "batches": 2,
         },
     }
+    assert baselines.main() == 0, "a rerun replaces its report"
 
 
 def test_evaluate_tallies_every_validation_batch_on_the_device(
@@ -106,6 +121,7 @@ def test_evaluate_tallies_every_validation_batch_on_the_device(
 
     monkeypatch.setattr(baselines, "tally", tally)
     monkeypatch.setattr(baselines, "report", _count)
+    clock = time.monotonic()
     result, run = baselines.evaluate(
         _MODEL,
         cast(
@@ -118,7 +134,7 @@ def test_evaluate_tallies_every_validation_batch_on_the_device(
     assert tallied == batches
     assert result == {"tallies": 2}
     assert (run["corpus"], run["batches"]) == ("corpora/smoke.json", 2)
-    assert from_plain(run["seconds"], float) >= 0
+    assert 0 <= cast(float, run["seconds"]) <= time.monotonic() - clock
 
 
 @dataclasses.dataclass(kw_only=True, slots=True)

@@ -91,6 +91,14 @@ def test_an_interrupted_write_leaves_only_the_partial_file(
     assert [p.name for p in (tmp_path / "data-set").iterdir()] == ["file.json.partial"]
 
 
+def test_an_interrupted_download_is_started_over(tmp_path: Path) -> None:
+    (tmp_path / "data-set").mkdir()
+    (tmp_path / "data-set" / "file.json.partial").write_bytes(BODY[:3])
+    path = prepare_data.prepare(tmp_path, _release(), download=_chunks)
+    assert path.read_bytes() == BODY
+    assert [p.name for p in path.parent.iterdir()] == ["file.json"]
+
+
 def test_a_present_file_is_left_alone(tmp_path: Path) -> None:
     (tmp_path / "data-set").mkdir()
     (tmp_path / "data-set" / "file.json").write_text("kept")

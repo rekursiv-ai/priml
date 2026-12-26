@@ -303,14 +303,12 @@ class SvmBranch:
         for column, calibration in enumerate(self.calibrators):
             probabilities[:, column] = calibration.predict(scores[:, column])
         denominator = probabilities.sum(axis=1)[:, None]
-        probabilities = np.divide(
+        return np.divide(
             probabilities,
             denominator,
             out=np.full_like(probabilities, fill_value=1 / len(classes)),
             where=cast("NDArray[np.bool_]", denominator != 0),
         )
-        probabilities[(probabilities > 1) & (probabilities <= 1 + 1e-5)] = 1
-        return probabilities
 
 
 class QwenHeads:

@@ -147,6 +147,63 @@ def test_global_sampled_minimum_skips_draws_at_one_step_cap() -> None:
     assert torch.equal(actual_next, expected_next)
 
 
+@pytest.mark.parametrize("policy", [SampledMinimum, GlobalSampledMinimum])
+@pytest.mark.parametrize("max_steps", [1, 2, 3])
+def test_a_held_slot_halts_at_a_minimum_between_two_and_the_cap(
+    policy: type[SampledMinimum | GlobalSampledMinimum],
+    max_steps: int,
+) -> None:
+    rows = 256
+    exploration = policy.Config(prob=1.0).make()
+    halting: list[int] = []
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        for step in range(1, max_steps + 1):
+            allowed = exploration(
+                torch.ones(rows, dtype=torch.bool),
+                steps=torch.full((rows,), step),
+                max_steps=max_steps,
+                generator=torch.Generator().manual_seed(step),
+                halt_logits=torch.ones(rows),
+            )
+            halting.append(int(allowed.sum()))
+    assert halting[0] == (rows if max_steps == 1 else 0)
+    assert all(0 < count < rows for count in halting[1:-1])
+    assert halting[-1] == rows
+
+
+def test_global_sampled_minimum_at_zero_probability_holds_no_slot() -> None:
+    """Half-precision draws include exact zeros, which must not hold a slot."""
+    halt_logits = torch.ones(4_096, dtype=torch.bfloat16)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        assert bool((torch.rand_like(halt_logits) == 0).any())
+        torch.manual_seed(0)
+        allowed = GlobalSampledMinimum.Config(prob=0.0).make()(
+            halt_logits > 0,
+            steps=torch.ones(4_096, dtype=torch.int32),
+            max_steps=3,
+            generator=torch.Generator(),
+            halt_logits=halt_logits,
+        )
+    assert bool(allowed.all())
+
+
+def test_the_pool_gives_its_exploration_the_halt_logits() -> None:
+    subject = pool(
+        AtomicPool.Config(
+            halting=HaltTraining.Config(
+                exploration=GlobalSampledMinimum.Config(prob=0.0),
+            ),
+        ),
+    )
+    assert subject.halt_mask(torch.tensor([1.0, -1.0, 0.0])).tolist() == [
+        True,
+        False,
+        False,
+    ]
+
+
 def test_atomic_reset_clears_carry_and_reopens_every_slot() -> None:
     """Reset every atomic slot before a checkpoint-restart refill."""
     subject = pool(AtomicPool.Config())
@@ -626,6 +683,25 @@ def test_geometry_must_be_inherited() -> None:
             config.make()
         setattr(config, field_name, 1)
         config.make()
+
+
+@pytest.mark.parametrize("halting", [None, HaltTraining.Config()])
+def test_a_pool_needs_a_positive_step_cap(halting: HaltTraining.Config | None) -> None:
+    config = AtomicPool.Config(
+        batch_size=SLOTS,
+        grid_len=GRID,
+        seq_len=SEQ,
+        channels_hidden=WIDTH,
+        halting=halting,
+    )
+    for max_steps in (0, -1):
+        config.max_steps = max_steps
+        with pytest.raises(ValueError, match="max_steps must be positive"):
+            config.make()
+    config.max_steps = 1
+    subject = config.make()
+    subject.steps.fill_(1)
+    assert bool(subject.halt_mask(torch.ones(SLOTS)).all())
 
 
 def test_cell_corruption_draws_on_grid_device_with_generator(

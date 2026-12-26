@@ -36,7 +36,7 @@ def cross_entropy_off_target(
       reduction: Batch reduction; the default preserves each example.
 
     Returns:
-      loss: One dense cross entropy per example, without a batch reduction.
+      loss: One cross entropy per example, or their ``reduction``.
 
     """
     log_probability = input.log_softmax(dim=-1)

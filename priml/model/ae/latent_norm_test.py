@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pickle
+
 from torch import Tensor
 
 import pytest
@@ -113,6 +115,18 @@ def test_elementwise_stats_refuse_an_eps_outside_finite_nonnegatives(
         config.make()
 
 
+def test_elementwise_stats_divide_by_the_exact_deviation_at_zero_eps(
+    tmp_path: Path,
+) -> None:
+    var = torch.full((3, 4, 5), 4.0)
+    norm = ElementwiseLatentStats.Config(
+        stats=_stats_file(tmp_path, var=var),
+        eps=0.0,
+    ).make()
+    latent = _latent()
+    assert torch.equal(norm.normalize(latent), latent / 2)
+
+
 def test_elementwise_stats_refuse_a_missing_var(tmp_path: Path) -> None:
     """The reference's ``else 1`` fallback raises in ``torch.sqrt``; so does this."""
     config = ElementwiseLatentStats.Config(stats=_stats_file(tmp_path, mean=None))
@@ -195,7 +209,43 @@ def test_statistics_copy_to_a_device_once(
     latent = _latent()
     for _ in range(3):
         norm.denormalize(norm.normalize(latent))
-    assert len(copies) == 2
+    assert copies == [latent.device] * 2
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_elementwise, _channel],
+    ids=["elementwise", "channel"],
+)
+def test_statistics_saved_on_a_gpu_load_on_a_host_without_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[Path], LatentNormalizer],
+) -> None:
+    def cuda_tag(storage: object) -> str:
+        del storage
+        return "cuda:0"
+
+    monkeypatch.setattr(torch.serialization, "location_tag", cuda_tag)
+    latent = _latent()
+    assert build(tmp_path).normalize(latent).device == latent.device
+
+
+@pytest.mark.parametrize(
+    "config",
+    [ElementwiseLatentStats.Config(), ChannelLatentStats.Config()],
+    ids=["elementwise", "channel"],
+)
+def test_statistics_files_run_no_pickled_code(
+    tmp_path: Path,
+    config: ElementwiseLatentStats.Config | ChannelLatentStats.Config,
+) -> None:
+    path = tmp_path / "stats.pt"
+    torch.save({"mean": path, "std": path, "var": path}, path)
+    config = config.copy_tree()
+    config.stats = LocalFile.Config(path=path)
+    with pytest.raises(pickle.UnpicklingError, match=r"^Weights only load failed"):
+        config.make()
 
 
 def test_statistics_files_are_required() -> None:

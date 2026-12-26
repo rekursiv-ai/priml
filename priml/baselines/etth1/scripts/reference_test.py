@@ -7,7 +7,7 @@ recipe under upstream names, so parity holds unless a test perturbs it.
 from __future__ import annotations
 
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Final
 
 import contextlib
@@ -18,12 +18,15 @@ import sys
 
 from treekle import json_loads
 
+import numpy as np
 import pytest
 import torch
 
 from priml.baselines.etth1 import experiments
 from priml.baselines.etth1.experiments import exp000
 from priml.baselines.etth1.scripts import data, reference
+from priml.baselines.etth1.testing import golden_record
+from priml.testing.golden import mismatches, read_tensors
 from priml.testing.imports import import_isolation
 
 
@@ -68,7 +71,6 @@ class Exp_Main:
     def __init__(self, args):
         self.args = args
         cfg = exp000().step
-        cfg.seed = 2021
         cfg.model.seq_len = args.seq_len
         cfg.model.pred_len = args.pred_len
         cfg.model.channels = args.enc_in
@@ -82,10 +84,13 @@ class Exp_Main:
 """
 
 _DATA_FACTORY: Final = f"""
+import torch
+
 from priml.baselines.etth1.data import Etth1Data
 
 
 def data_provider(args, flag):
+    assert flag == "train"
     cfg = Etth1Data.Config()
     cfg.working_dir = args.root_path
     cfg.seq_len = args.seq_len
@@ -96,7 +101,12 @@ def data_provider(args, flag):
     cfg.val_rows = {_TEST_VAL_ROWS}
     cfg.test_rows = {_TEST_ROWS}
     loader = cfg.make().train_dataloader()
-    return None, ((b["media"], b["label"], b["media"], b["label"]) for b in loader)
+    return None, (_upstream_batch(b["media"], b["label"], args) for b in loader)
+
+
+def _upstream_batch(media, label, args):
+    history_then_label = torch.cat([media[:, -args.label_len :], label], dim=1)
+    return media, history_then_label, media, history_then_label
 """
 
 _TOOLS: Final = """
@@ -175,7 +185,30 @@ def test_reference_args_change_only_geometry_for_the_probe(tmp_path: Path) -> No
     assert changed == {"seq_len", "pred_len", "enc_in"}
     assert (full["seq_len"], full["pred_len"], full["enc_in"]) == (336, 96, 7)
     assert (tiny["seq_len"], tiny["pred_len"], tiny["enc_in"]) == (5, 3, 4)
-    assert full["root_path"] == str(tmp_path)
+
+
+def test_reference_args_declare_the_whole_upstream_recipe(tmp_path: Path) -> None:
+    assert reference.reference_args(tmp_path, tiny=False) == SimpleNamespace(
+        model="DLinear",
+        individual=False,
+        data="ETTh1",
+        root_path=str(tmp_path),
+        data_path="ETTh1.csv",
+        features="M",
+        target="OT",
+        freq="h",
+        embed="timeF",
+        seq_len=336,
+        label_len=48,
+        pred_len=96,
+        enc_in=7,
+        batch_size=8,
+        learning_rate=1e-4,
+        lradj="type1",
+        num_workers=0,
+        use_gpu=False,
+        use_multi_gpu=False,
+    )
 
 
 @pytest.mark.usefixtures("isolated_imports", "compact_data_config")
@@ -186,14 +219,29 @@ def test_verify_reports_exact_parity(
 ) -> None:
     checkout = _checkout(tmp_path, monkeypatch=monkeypatch)
     report = reference.verify(checkout, directory=pinned, mint=False)
-    assert report["source_commit"] == reference.SOURCE_COMMIT
-    assert report["dataset_sha256"] == data.DATASET_SHA256
-    assert report["source_compatibility_edits"] == []
-    assert report["source_sha256"] == {
-        name: hashlib.sha256((checkout / name).read_bytes()).hexdigest()
-        for name in reference._SOURCE_FILES
+    assert report == {
+        "source_commit": reference.SOURCE_COMMIT,
+        "dataset_sha256": data.DATASET_SHA256,
+        "source_sha256": {
+            name: hashlib.sha256((checkout / name).read_bytes()).hexdigest()
+            for name in reference._SOURCE_FILES
+        },
+        "source_compatibility_edits": [],
+        "torch": torch.__version__,
+        "numpy": np.__version__,
+        "tiny_native_mismatches": 0,
+        "tiny_portable_mismatches": 0,
+        "canonical_three_step_mismatches": 0,
+        "geometry": {
+            "batch": 2,
+            "history": 5,
+            "horizon": 3,
+            "channels": 4,
+            "kernel": 25,
+        },
+        "training_steps": 3,
+        "schedule_epochs": [0, 1, 2],
     }
-    assert report["canonical_three_step_mismatches"] == 0
 
 
 @pytest.mark.usefixtures("isolated_imports", "compact_data_config")
@@ -210,7 +258,12 @@ def test_capture_returns_portable_source_records(
     assert "initial/seasonal.weight" in model
     assert not any("Linear_" in key for key in model)
     assert model["output"].shape == (2, 3, 4)
-    assert {"step1/loss", "step2/loss", "step3/loss"} <= training.keys()
+    testdata = Path(experiments.__file__).with_name("testdata")
+    for name, record in (("dlinear_model", model), ("dlinear_training", training)):
+        assert not mismatches(
+            read_tensors(testdata / f"{name}.pt"),
+            golden_record(record, training=name == "dlinear_training"),
+        ), name
 
 
 @pytest.mark.usefixtures("isolated_imports")
@@ -298,12 +351,26 @@ def test_main_mints_through_a_fresh_pytest(
     assert Path(command[3]) == Path(reference.__file__).with_name(
         "mint_reference_test.py",
     )
-    assert command[-4:] == [
+    assert command[4:] == [
+        "-o",
+        "addopts=",
+        "-p",
+        "no:cacheprovider",
         "--etth1-reference",
         str(tmp_path / "src"),
         "--etth1-directory",
         str(tmp_path / "data"),
     ]
+
+
+@pytest.mark.parametrize("given", ["--reference", "--directory"])
+def test_main_requires_both_the_checkout_and_the_dataset(
+    monkeypatch: pytest.MonkeyPatch,
+    given: str,
+) -> None:
+    _set_argv(monkeypatch, given, "x")
+    with pytest.raises(SystemExit, match="2"):
+        reference.main()
 
 
 def _checkout(
@@ -330,7 +397,7 @@ def _checkout(
     def check_output(command: Sequence[str], *, text: bool = False) -> str | bytes:
         assert command[:3] == ["git", "-C", str(checkout)]
         if command[3] == "rev-parse":
-            assert text
+            assert (command[4], text) == ("HEAD", True)
             return f"{revision}\n"
         commit, _, name = command[4].partition(":")
         assert (command[3], commit) == ("show", reference.SOURCE_COMMIT)

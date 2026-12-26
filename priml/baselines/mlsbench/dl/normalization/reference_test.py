@@ -7,19 +7,16 @@ edit produced, written by ``scripts/capture_reference.py``. Equality is exact.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.normalization import reference
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision.testing import Keyed
 from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.testing.golden import mismatches, read_tensors
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -158,22 +155,17 @@ def test_a_lockstep_hands_back_the_state_after_each_update() -> None:
 
 
 def test_the_record_joins_every_component(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake(name: str) -> Callable[..., dict[str, torch.Tensor]]:
-        def record(*_args: object) -> dict[str, torch.Tensor]:
-            return {name: torch.zeros(2)}
-
-        return record
-
     for name in ("norm_record", "draws_record", "lockstep_record"):
-        monkeypatch.setattr(reference, name, fake(name))
+        monkeypatch.setattr(reference, name, Keyed(name))
     for name in ("schedule_record", "optimizer_record", "best_record"):
-        monkeypatch.setattr(vision_reference, name, fake(name))
+        monkeypatch.setattr(vision_reference, name, Keyed(name))
+    pristine = reference.NORMS["batch_norm"]
     assert set(reference.port_record()) == {
         "norm_record",
-        "draws_record",
-        "lockstep_record",
-        "schedule_record",
-        "optimizer_record",
+        f"draws_record/{reference.NORMS}",
+        *(f"lockstep_record/{name}" for name in reference.NORMS),
+        f"schedule_record/{pristine}",
+        f"optimizer_record/{pristine}",
         "best_record",
     }
 

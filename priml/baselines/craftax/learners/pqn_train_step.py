@@ -268,10 +268,11 @@ class CraftaxPQNTrainStep:
                     sampler.total_updates = int(self.train_budget_steps)
             if self.evaluation.env is None and isinstance(self.env, CraftaxEnv.Config):
                 # The evaluation plays training's rules, less its training-only
-                # options: no stall cap and no practice.
+                # options: no stall cap, no practice and the game's own reward.
                 env = self.evaluation.env = self.env.copy_tree()
                 env.stall_cap = None
                 env.practice = None
+                env.boss_fight_reward = None
             if self.evaluation.sampler is None:
                 self.evaluation.sampler = GreedySampler.Config()
             if self.evaluation.rollout is None:

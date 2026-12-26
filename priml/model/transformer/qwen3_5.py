@@ -30,7 +30,7 @@ from priml.model.custom_types import (
 from priml.model.embedding import Embedding
 from priml.model.init import log_uniform
 from priml.model.linear import Linear
-from priml.model.norm import CenteredRMSNorm, Qwen35RMSNormGated
+from priml.model.norm import CenteredRMSNorm, RMSNormGated
 from priml.model.special import TiedLinear
 from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
@@ -335,7 +335,7 @@ def qwen35_delta_net(*, eps: float) -> GatedDeltaNet.Config:
 
     """
     delta = GatedDeltaNet.Config()
-    norm = delta.norm = Qwen35RMSNormGated.Config()
+    norm = delta.norm = RMSNormGated.Config()
     norm.eps = eps
     delta.init_decay = partial(log_uniform, low=0.01, high=16.0)
     delta.delta_rule = torch_delta_rule

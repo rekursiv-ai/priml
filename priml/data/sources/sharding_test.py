@@ -119,8 +119,12 @@ def test_interleave_round_robins_and_refills_from_the_queue() -> None:
 
 
 def test_interleave_with_one_reader_is_sequential() -> None:
-    stream = interleave_shards(["ab", "cd"], _letters, num_concurrently_read_shards=1)
-    assert "".join(stream) == "abcd"
+    stream = interleave_shards(
+        ["ab", "cd", "ef"],
+        _letters,
+        num_concurrently_read_shards=1,
+    )
+    assert "".join(stream) == "abcdef"
 
 
 @pytest.mark.parametrize("readers", [0, -1])

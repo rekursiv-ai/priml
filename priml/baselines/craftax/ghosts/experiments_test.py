@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from priml.baselines.craftax.experiments import exp004
+from priml.baselines.craftax.experiments import exp002, exp003, exp004, exp005
 from priml.baselines.craftax.ghosts import experiments
 from priml.baselines.craftax.model import MinGRUPolicy
 from priml.baselines.craftax.world_model.capture.source import PolicySource
@@ -18,6 +18,7 @@ from priml.baselines.craftax.world_model.capture.source import PolicySource
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from priml.baselines.craftax.train_step import CraftaxTrainStep
     from priml.baselines.craftax.world_model.capture.worker import CaptureWorker
 
 
@@ -39,6 +40,8 @@ def test_tiers_are_arms_0_to_2_reading_their_runs_final_checkpoints() -> None:
         runs / "exp003/checkpoints/step_00038146.pt",
     ]
     assert {(c.decisions, c.worker) for c in configs} == {(1, 0)}
+    for config, played in zip(configs, (exp005, exp002, exp003), strict=True):
+        assert _printed_model(_source(config).policy) == _printed_model(played().step)
 
 
 def test_pilots_play_64_episodes_on_each_of_pool_worlds_0_to_15() -> None:
@@ -52,9 +55,12 @@ def test_pilots_play_64_episodes_on_each_of_pool_worlds_0_to_15() -> None:
 
 
 def test_the_pilot_verifier_replays_every_pilot_episode() -> None:
-    config = experiments.pilot_verifier()
-    assert config.root == experiments.pilot_high().root
+    config = experiments.pilot_verifier().copy_tree().finalize()
+    assert config.root == _finalized(experiments.pilot_high).root
     assert config.fraction == 1.0
+    assert config.log_dir == Path(
+        "/opt/scratch/artifacts/craftax/ghosts/capture/verifier",
+    )
 
 
 def test_captures_play_the_pilots_policies_1_000_times_on_world_15() -> None:
@@ -99,13 +105,7 @@ def test_the_boss_tier_is_arm_3_of_the_captures_playing_exp004s_final_policy() -
     )
     assert (source.env.world_seeds, source.env.num_envs) == ((15,), 1_000)
     assert source.policy.checkpoint is None
-    model, recipe = source.policy.model, exp004().step.model
-    assert isinstance(model, MinGRUPolicy.Config)
-    assert isinstance(recipe, MinGRUPolicy.Config)
-    # A partial compares by identity, so the two trees compare as printed.
-    assert model.pformat(mask_memory_addresses=True) == recipe.pformat(
-        mask_memory_addresses=True,
-    )
+    assert _printed_model(source.policy) == _printed_model(exp004().step)
 
 
 def _finalized(factory: Callable[[], CaptureWorker.Config]) -> CaptureWorker.Config:
@@ -118,6 +118,14 @@ def _source(config: CaptureWorker.Config) -> PolicySource.Config:
     source = config.source
     assert isinstance(source, PolicySource.Config)
     return source
+
+
+# A partial compares by identity, so two model trees compare as printed.
+def _printed_model(step: CraftaxTrainStep.Config) -> str:
+    """Return a step's policy network as it prints."""
+    model = step.model
+    assert isinstance(model, MinGRUPolicy.Config)
+    return model.pformat(mask_memory_addresses=True)
 
 
 if __name__ == "__main__":

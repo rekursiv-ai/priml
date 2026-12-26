@@ -199,7 +199,7 @@ def test_batched_writer_retains_invalid_rows_empty_inputs_and_manifest(
         request,
     )
     monkeypatch.setattr(ice_data, "IceChemistry", _Encoder)
-    output = tmp_path / "roots"
+    output = tmp_path / "nested" / "roots"
     prepare_ice_graphs(request, output=output, version=SIMULATOR_RDKIT, batch_rows=2)
     source = parquet.ParquetFile(output / "ice.parquet")
     assert source.num_row_groups == 2
@@ -236,6 +236,11 @@ def test_batched_writer_retains_invalid_rows_empty_inputs_and_manifest(
     )
     with pytest.raises(FileExistsError):
         prepare_ice_graphs(request, output=output, version=SIMULATOR_RDKIT)
+    with pytest.raises(ValueError, match="aliases protected input"):
+        prepare_ice_graphs(request, output=request, version=SIMULATOR_RDKIT)
+    single = tmp_path / "single"
+    prepare_ice_graphs(request, output=single, version=SIMULATOR_RDKIT, batch_rows=1)
+    assert parquet.ParquetFile(single / "ice.parquet").num_row_groups == 3
     parquet.write_table(Table.from_pydict({"smiles": [None]}), request)
     empty = tmp_path / "empty"
     prepare_ice_graphs(request, output=empty, version=SIMULATOR_RDKIT)

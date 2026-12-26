@@ -115,7 +115,7 @@ _SCRIPTED: Final = partial(_world, timestep=DEFAULT_MAX_TIMESTEPS - len(_SCRIPT)
 @pytest.fixture(scope="module")
 def record() -> Record:
     with eager(world=_SCRIPTED):
-        return scripted([int(a) for a in _SCRIPT], world_seed=_WORLD)
+        return scripted([int(a) for a in _SCRIPT], world_seed=_WORLD, sampling_seed=6)
 
 
 @pytest.fixture
@@ -194,7 +194,7 @@ def test_the_end_is_the_last_state_and_floors_are_first_reached_there(
     assert (ghost.outcome, ghost.decisions) == ("timeout", len(_SCRIPT))
     assert ghost.end == (0, _CENTRE, _CENTRE + 2, Action.RIGHT)
     assert ghost.floor_first == (0, 6, *[-1] * (NUM_LEVELS - 2))
-    assert (ghost.ordinal, ghost.world_seed) == (7, _WORLD)
+    assert (ghost.ordinal, ghost.world_seed, ghost.sampling_seed) == (7, _WORLD, 6)
 
 
 def test_achievements_are_the_unlocked_ones_and_the_return_their_reward(
@@ -233,6 +233,39 @@ def test_a_win_ends_the_ghost_at_its_first_unlock(record: Record, ghost: Ghost) 
     np.testing.assert_array_equal(won.events.map, ghost.events.map[:1])
     assert ints(won.events.achievements[:, 1])[-1] == Achievement.ENTER_DUNGEON
     assert won.end == (1, _CENTRE, _CENTRE - 2, Action.RIGHT)
+
+
+def test_a_win_at_once_keeps_only_the_samples_before_it(record: Record) -> None:
+    with eager(world=_SCRIPTED):
+        won = extract(record, ordinal=7, win=Achievement.COLLECT_WOOD)
+    assert (won.outcome, won.decisions) == ("win", 1)
+    assert ints(won.samples) == [0, 5]
+    assert decode_samples(won.creatures) == [[(1, 0, *_COW, 0)]]
+
+
+def test_a_ghosts_tables_are_int64(ghost: Ghost) -> None:
+    for table in (
+        ghost.samples,
+        ghost.events.map,
+        ghost.events.achievements,
+        ghost.events.escapes,
+        ghost.sleeps,
+        ghost.sleep_samples,
+        ghost.sleep_changes,
+    ):
+        assert table.dtype == np.int64
+
+
+def test_the_start_is_a_tile_already_visited() -> None:
+    def shifted(state: EnvState, rng: Array1[np.uint32]) -> None:
+        _SCRIPTED(state, rng)
+        state.player_position[1] += 1
+
+    with eager(world=shifted):
+        record = scripted([Action.NOOP], world_seed=_WORLD, truncated=True)
+        stood = extract(record, ordinal=1)
+    assert stood.end[1:3] == (_CENTRE, _CENTRE + 1)
+    assert not stood.active[0] & NEW_TILE
 
 
 @pytest.mark.parametrize("damage", ["action", "hash"])
@@ -455,6 +488,29 @@ def test_a_sleep_played_a_tick_at_a_time_is_sampled_every_fourth_tick(
     cow = (1, 0, *_COW, 0)
     assert decode_samples(ghost.sleep_creatures) == [[cow], [cow]]
     assert int_rows(ghost.sleep_changes) == [(1, 0, *_PLANT, BlockType.RIPE_PLANT, 0)]
+
+
+def test_each_grown_buffer_is_twice_as_long_and_keeps_its_rows() -> None:
+    with eager(world=tiny_world):
+        states, _ = replay.reset_world(_WORLD)
+        trace = extract_module._new_trace(states, decisions=1, stride=4)
+    for buffer in (
+        trace.map_events,
+        trace.sleep_samples,
+        trace.sleep_creatures,
+        trace.sleep_changes,
+    ):
+        buffer[:] = 7
+    grown = extract_module._grown(trace)
+    for before, after in (
+        (trace.map_events, grown.map_events),
+        (trace.sleep_samples, grown.sleep_samples),
+        (trace.sleep_creatures, grown.sleep_creatures),
+        (trace.sleep_changes, grown.sleep_changes),
+    ):
+        assert after.shape == (2 * len(before), *before.shape[1:])
+        assert after.dtype == before.dtype
+        np.testing.assert_array_equal(after[: len(before)], before)
 
 
 def test_a_sleep_whose_ticks_end_elsewhere_fails_the_extraction() -> None:

@@ -142,9 +142,7 @@ def binary_kl(rollout: Tensor, policy: Tensor) -> Tensor:
     """
     rollout = rollout.clamp(_BERNOULLI_EPS, 1.0 - _BERNOULLI_EPS)
     policy = policy.clamp(_BERNOULLI_EPS, 1.0 - _BERNOULLI_EPS)
-    return rollout * (rollout.log() - policy.log()) + (1.0 - rollout) * (
-        (1.0 - rollout).log() - (1.0 - policy).log()
-    )
+    return _kl_term(rollout, policy) + _kl_term(1.0 - rollout, 1.0 - policy)
 
 
 def binary_divergence(
@@ -266,3 +264,10 @@ def masked_mean(values: Tensor, mask: Tensor, *, denominator: float) -> Tensor:
     if denominator <= 0:
         return torch.zeros_like(numerator)
     return numerator / denominator
+
+
+def _kl_term(rollout: Tensor, policy: Tensor) -> Tensor:
+    """Return ``rollout * log(rollout / policy)``, whose limit at 0 is 0."""
+    # Float32 rounds ``1 - 1e-9`` to 1, so a clamped complement can still be 0.
+    term = rollout * (rollout.log() - policy.log())
+    return torch.where(rollout == 0, 0, term)

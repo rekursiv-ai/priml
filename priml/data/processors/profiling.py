@@ -63,8 +63,9 @@ class ProfiledProcessor:
 
         Times from the processor's most recent pull of an input to its next
         output, so the time upstream stages spend producing that input is
-        excluded. Each measurement synchronizes the device, which serializes
-        the pipeline: profile, do not train, with this. Logs at DEBUG.
+        excluded; an output before any pull passes untimed. Each measurement
+        synchronizes the device, which serializes the pipeline: profile, do
+        not train, with this. Logs at DEBUG.
 
         Requires:
             - (any fields required by underlying processor)
@@ -79,11 +80,12 @@ class ProfiledProcessor:
 
         timer = _PullTimer()
         for sample in self.processor(timer.watch(samples)):
-            end_event = torch.cuda.Event(enable_timing=True)
-            end_event.record()
-            torch.cuda.synchronize()
-            elapsed_ms: float = timer.start.elapsed_time(end_event)
-            logger.debug("%s: %.1fms", self.name, elapsed_ms)
+            if timer.start is not None:
+                end_event = torch.cuda.Event(enable_timing=True)
+                end_event.record()
+                torch.cuda.synchronize()
+                elapsed_ms: float = timer.start.elapsed_time(end_event)
+                logger.debug("%s: %.1fms", self.name, elapsed_ms)
             yield sample
 
 
@@ -91,7 +93,7 @@ class _PullTimer:
     """Records a CUDA start event each time the timed processor pulls an input."""
 
     def __init__(self) -> None:
-        self.start = torch.cuda.Event(enable_timing=True)
+        self.start: torch.cuda.Event | None = None
 
     def watch(
         self,

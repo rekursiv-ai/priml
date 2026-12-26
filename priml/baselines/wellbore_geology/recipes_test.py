@@ -3,12 +3,21 @@
 from collections.abc import Callable
 from pathlib import Path
 
+from configgle import PartialConfig
+
 import pytest
 import torch
 
-from priml.baselines.wellbore_geology.data import FoldObservations
+from priml.baselines.wellbore_geology.data import (
+    FixedNanPattern,
+    FoldObservations,
+    ParticleFeatures,
+    SampledNanPattern,
+)
+from priml.baselines.wellbore_geology.folds import GeographicCV
+from priml.baselines.wellbore_geology.inference import SurfaceSmoothing
 from priml.baselines.wellbore_geology.metrics import PooledRMSE
-from priml.baselines.wellbore_geology.particles import ParticleCache
+from priml.baselines.wellbore_geology.particles import ParticleCache, ParticlePrior
 from priml.baselines.wellbore_geology.recipes import (
     Family,
     _model,
@@ -24,6 +33,10 @@ from priml.baselines.wellbore_geology.recipes import (
 from priml.baselines.wellbore_geology.testing import ProbeModel
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import RecursiveCosine
+from priml.optimizers.parameter_filter import everything
+from priml.runtime import CudnnSingleProcess
+from priml.train.ema import EMA, average_floating_state, average_persistent_buffers
+from priml.train.epoch_loop import EarlyStopping, first_periodic_and_last
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
@@ -120,14 +133,128 @@ def test_family_owns_printable_shared_training_slots() -> None:
     assert family.training.max_epochs == 200
 
 
-def test_family_declares_the_exact_schedule() -> None:
-    schedule = family_0803_v2().training.step.lr_schedule
-    assert isinstance(schedule, RecursiveCosine.Config)
-    assert schedule.eta_min == 5e-7
+def test_the_root_family_declares_the_published_training_recipe() -> None:
+    family = family_0801_v1()
+    family.dataset_directory = Path("/data")
+    training = family.training
+    step = training.step
+    assert step.optimizer == CompositeOptimizer.Config(
+        optimizers=[PartialConfig(torch.optim.AdamW, lr=2e-4, weight_decay=0.02)],
+    )
+    assert step.lr_schedule == RecursiveCosine.Config(eta_min=5e-7)
+    assert step.ema == EMA.Config(
+        decay=0.99,
+        select=everything,
+        update_fn=average_floating_state,
+        buffer_update_fn=average_persistent_buffers,
+    )
+    assert step.autocast_cache_enabled is True
+    assert step.compile is None
+    assert training.runtime == CudnnSingleProcess.Config(
+        float32_matmul_precision="high",
+        cudnn_benchmark=True,
+        cudnn_deterministic=False,
+        cudnn_allow_tf32=True,
+    )
+    assert training.model_torch_seed is torch.random.manual_seed
+    assert training.eval_epochs == PartialConfig(first_periodic_and_last, every=5)
+    assert _stopping(family).metric == "rmse"
+    assert _model(family.finalized()).unet.backbone.checkpoint == Path(
+        "/data/initialization/convnext_small.safetensors",
+    )
 
 
-def test_family_rejects_a_nonpositive_fold_count() -> None:
+@pytest.mark.parametrize(
+    ("factory", "parent", "change"),
+    [
+        (family_0801_v2, family_0801_v1, "geographic_plane"),
+        (family_0803_v2, family_0801_v2, "particle_planes"),
+        (family_0719_v1, family_0801_v1, "earlier_simulation"),
+        (family_0724_v1, family_0719_v1, "geographic_derivative"),
+        (family_0729_v3, family_0724_v1, "particle_path"),
+    ],
+)
+def test_each_family_differs_from_its_parent_by_its_declared_change(
+    factory: Callable[[], Family.Config],
+    parent: Callable[[], Family.Config],
+    change: str,
+) -> None:
+    config, reference = factory(), parent()
+    reference.name = config.name
+    features = reference.training.dataset.loader.dataset.transform.features
+    paths = _paths(reference)
+    stopping = reference.training.early_stopping
+    assert isinstance(stopping, EarlyStopping.Config)
+    if change == "geographic_plane":
+        features.channels = [*features.channels[:-1], "geo_tvt_diff"]
+    elif change == "particle_planes":
+        reference.training.max_epochs = 200
+        features.channels += [
+            "pf_particle_density_prob",
+            "pf_prob_ffbsi",
+            "geo_tvt_abs_diff",
+            "geo_tvt_rel",
+        ]
+        _use_particles(reference)
+    elif change == "earlier_simulation":
+        reference.cv.split_seed = GeographicCV.Config().split_seed
+        _model(reference).dropout = 0.05
+        reference.training.dataset.validation_batch_size = 32
+        stopping.patience = 30
+        paths.shift_probability = 0.75
+        paths.shift_nan_pattern = FixedNanPattern.Config(shift=False)
+        paths.gamma_noise_shift_probability = 0.1
+        paths.reference_jitter.probability = 0.0
+        paths.reference_transform.gain_std = 0.03
+        paths.reference_drift_probability = 0.0
+        reference.prediction.smoothing = SurfaceSmoothing.Config(
+            window=1025,
+            blend=0.6828376753426914,
+        )
+        reference.prediction.diagnostic_names = ()
+    elif change == "geographic_derivative":
+        reference.training.dataset.validation_batch_size = 16
+        features.channels += ["geo_tvt_diff"]
+        paths.shift_nan_pattern = SampledNanPattern.Config(weights={False: 1.0})
+        paths.gamma_noise_shift_probability = 0.0
+        reference.prediction.diagnostic_names = (
+            "geo_nbr_distance",
+            "geo_radial_extrap_score",
+            "geo_nbr_path_alignment",
+        )
+    else:
+        assert change == "particle_path"
+        reference.training.max_epochs = 200
+        stopping.min_epochs = 150
+        stopping.patience = 50
+        reference.cv.split_seed = 2233
+        features.channels = [
+            *features.channels[:-1],
+            "pf_particle_density_prob",
+            "pf_tvt_ffbsi",
+        ]
+        _use_particles(reference)
+        paths.prefix_sample_rows = 256
+        reference.prediction.diagnostic_names += ("geo_prefix_weight_ratio",)
+    assert reference == config, reference.udiff(config, finalize=False, color=False)
+
+
+def _use_particles(family: Family.Config) -> None:
+    features = family.training.dataset.loader.dataset.transform.features
+    features.particle = ParticleFeatures.Config(path="pf_tvt_rel_pred_ffbsi")
+    family.particle = ParticlePrior.Config()
+    for observations in (
+        family.training.dataset.loader.dataset.observations,
+        family.training.dataset.validation,
+    ):
+        assert isinstance(observations, FoldObservations.Config)
+        observations.particle = ParticleCache.Config()
+
+
+def test_family_requires_at_least_one_leading_fold() -> None:
     config = family_0719_v1()
+    config.first_n_folds = 1
+    assert config.make().config.first_n_folds == 1
     config.first_n_folds = 0
     with pytest.raises(ValueError, match="first_n_folds"):
         config.make()
