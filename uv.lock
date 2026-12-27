@@ -3616,8 +3616,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.34.dev10+g5001b2a3f"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#5001b2a3fdf6ebcf80223ab8879a1fb144b657be" }
+version = "0.1.34.dev11+ga53bcde13"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#a53bcde13147b5de164ff532d9354d576688422e" }
 
 [[package]]
 name = "requests"

@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Literal, cast, override
 
+import copy
 import re
 
 from configgle import Fig
@@ -689,6 +690,57 @@ def test_sigmoid_router_accepts_top_k_equal_to_the_eligible_experts() -> None:
     config.top_k = 4
     config.n_group = 2
     assert config.make().top_k == 4
+
+
+class _CountingKernel:
+    """Answers 3 for every feature, and records the experts each bind hands it."""
+
+    class Config(Fig["_CountingKernel"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        self.bound: list[nn.ModuleList] = []
+        self.kwargs: dict[str, object] = {}
+
+    def bind(self, experts: nn.ModuleList, /) -> None:
+        self.bound.append(experts)
+
+    def __call__(
+        self,
+        x: Tensor,
+        weights: Tensor,
+        indices: Tensor,
+        /,
+        **kwargs: object,
+    ) -> Tensor:
+        assert weights.shape == indices.shape == (x.shape[0], 2)
+        self.kwargs = kwargs
+        return torch.full_like(x, 3.0)
+
+
+def test_a_kernel_runs_the_experts_and_is_bound_on_every_change_of_their_weights() -> (
+    None
+):
+    config = MoE.Config(channels_in=5, channels_out=5)
+    config.router = SoftmaxRouter.Config(num_experts=4, top_k=2)
+    config.experts_kernel = _CountingKernel.Config()
+    moe = config.make()
+    kernel = moe.experts_kernel
+    assert isinstance(kernel, _CountingKernel)
+    assert kernel.bound == [moe.experts]
+    moe.to(torch.float64)
+    assert kernel.bound == [moe.experts] * 2
+    moe.load_state_dict(moe.state_dict())
+    assert kernel.bound == [moe.experts] * 3
+    copied = copy.deepcopy(moe)
+    copied_kernel = copied.experts_kernel
+    assert isinstance(copied_kernel, _CountingKernel)
+    assert copied_kernel.bound == [copied.experts] * 4
+    assert kernel.bound == [moe.experts] * 3
+    x = torch.randn(3, 2, 5, dtype=torch.float64)
+    assert torch.equal(moe(x, note="sent"), torch.full_like(x, 3.0))
+    assert kernel.kwargs == {"note": "sent"}
 
 
 def _with_a_closed_gate(module: torch.nn.Module, value: object) -> Tensor:

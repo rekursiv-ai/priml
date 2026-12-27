@@ -61,6 +61,31 @@ class TokenRouter(Protocol):
         ...
 
 
+class ExpertsKernel(Protocol):
+    """Runs a ``MoE``'s routed experts in place of its loop over them, for inference.
+
+    It holds no parameters of its own: ``bind`` is handed the experts when the
+    ``MoE`` is built or copied, after every move and after every state-dict load, and
+    may make their weights views of tensors it keeps, which a state dict then loads
+    into by the experts' names.
+    """
+
+    def bind(self, experts: nn.ModuleList, /) -> None:
+        """Take the experts' weights; called on building, copying, moving and loading."""
+        ...
+
+    def __call__(
+        self,
+        x: Tensor,
+        weights: Tensor,
+        indices: Tensor,
+        /,
+        **kwargs: object,
+    ) -> Tensor:
+        """Return ``[T, C]``: each token's routed experts' outputs, weighted, summed."""
+        ...
+
+
 @runtime_checkable
 class TokenRouterConfig(Makeable[TokenRouter], Protocol):
     """What ``MoE`` needs of whatever fills its ``router`` slot.
@@ -337,6 +362,10 @@ class MoE(nn.Module):
         depth_index: DepthIndex = ()
         """Block depth index for depth-scaled init (-1 = no scaling)."""
 
+        experts_kernel: Makeable[ExpertsKernel] | None = None
+        """Runs the routed experts in place of the loop over them; None loops.
+        Only the loop has a backward, so a kernel serves inference."""
+
         @override
         def finalize(self) -> Self:
             if self.channels_in == -1:
@@ -393,6 +422,13 @@ class MoE(nn.Module):
         # buffer, so a model built on meta (``Qwen3.from_checkpoint``) and loaded by
         # assignment would keep a meta loss that no move can copy.
         self._aux_loss = torch.zeros((), device="cpu")
+        self.experts_kernel = (
+            None if config.experts_kernel is None else config.experts_kernel.make()
+        )
+        self._bind_kernel()
+        # An assigning load (``Qwen3.from_checkpoint``) replaces each expert weight,
+        # as a move does.
+        self.register_load_state_dict_post_hook(self._bind_after_load)
 
     @property
     def aux_loss(self) -> Tensor:
@@ -403,7 +439,15 @@ class MoE(nn.Module):
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         super()._apply(fn, recurse)
         self._aux_loss = fn(self._aux_loss)
+        # A move replaces each expert weight, which unties whatever the kernel kept.
+        self._bind_kernel()
         return self
+
+    @override
+    def __setstate__(self, state: dict[str, object]) -> None:
+        super().__setstate__(state)
+        # ``copy.deepcopy`` clones each weight apart from the kernel's tensor it viewed.
+        self._bind_kernel()
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
@@ -418,7 +462,6 @@ class MoE(nn.Module):
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
         shape = x.shape
         x_flat = x.reshape(-1, shape[-1])
-        rows = x_flat.shape[0]
 
         weights, indices, logits = self.router(x_flat, **kwargs)
         if (
@@ -430,10 +473,28 @@ class MoE(nn.Module):
         else:
             self._aux_loss = logits.new_zeros(())
 
-        y = self._dispatch_routed(x_flat, weights, indices, rows, **kwargs)
+        y = self._routed(x_flat, weights, indices, **kwargs)
         for shared in self.shared_experts:
             y = y + cast(Tensor, shared(x_flat, **kwargs))
         return y.reshape(*shape[:-1], self.channels_out)
+
+    def _routed(
+        self,
+        x_flat: Tensor,
+        weights: Tensor,
+        indices: Tensor,
+        **kwargs: object,
+    ) -> Tensor:
+        """Run the routed experts through the kernel, or the loop without one."""
+        if self.experts_kernel is not None:
+            return self.experts_kernel(x_flat, weights, indices, **kwargs)
+        return self._dispatch_routed(
+            x_flat,
+            weights,
+            indices,
+            x_flat.shape[0],
+            **kwargs,
+        )
 
     # Produces one expert forward per *active* expert (at most ``top_k * rows``,
     # typically ≪ ``num_experts`` for large MoEs). Numerically equivalent to the mask-
@@ -498,3 +559,13 @@ class MoE(nn.Module):
         freq = counts / (t * self.top_k)
         mean_probs = probs.mean(dim=0)
         return self.num_experts * (freq * mean_probs).sum() * self.aux_loss_weight
+
+    def _bind_after_load(self, module: nn.Module, incompatible_keys: object) -> None:
+        """Hand the kernel the experts a state dict just loaded."""
+        del module, incompatible_keys
+        self._bind_kernel()
+
+    def _bind_kernel(self) -> None:
+        """Hand the kernel, if there is one, the experts."""
+        if self.experts_kernel is not None:
+            self.experts_kernel.bind(self.experts)

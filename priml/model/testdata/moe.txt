@@ -62,5 +62,6 @@ MoE.Config(
             compiler=None
         ),
         aux_loss_weight=0.01,
-        depth_index=()
+        depth_index=(),
+        experts_kernel=None
     )

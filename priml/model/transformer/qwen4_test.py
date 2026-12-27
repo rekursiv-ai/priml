@@ -6,6 +6,7 @@ from typing import Final, cast
 
 import json
 
+from configgle import Fig
 from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.nn import functional
@@ -230,6 +231,40 @@ def test_gated_shared_moe_gates_the_sum_of_its_shared_experts() -> None:
     gate = torch.sigmoid(moe.shared_gate(x))
     shared = cast(Tensor, first(x)) + cast(Tensor, second(x))
     assert torch.equal(moe(x), routed + gate * shared)
+
+
+class _ThreesKernel:
+    """Answers 3 for every feature in place of the routed experts."""
+
+    class Config(Fig["_ThreesKernel"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def bind(self, experts: nn.ModuleList, /) -> None:
+        del experts
+
+    def __call__(
+        self,
+        x: Tensor,
+        weights: Tensor,
+        indices: Tensor,
+        /,
+        **kwargs: object,
+    ) -> Tensor:
+        del weights, indices, kwargs
+        return torch.full_like(x, 3.0)
+
+
+def test_gated_shared_moe_runs_its_routed_experts_through_the_kernel() -> None:
+    config = GatedSharedMoE.Config(16)
+    config.router.num_experts = 3
+    config.router.top_k = 2
+    config.num_shared_experts = 0
+    config.experts_kernel = _ThreesKernel.Config()
+    x = torch.randn(2, 5, 16, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(config.make()(x), torch.full_like(x, 3.0))
 
 
 def _layers(config: Qwen4.Config) -> list[HyperConnectionBlock.Config]:
