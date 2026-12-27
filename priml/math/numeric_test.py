@@ -1808,33 +1808,37 @@ def test_matrix_signum_rank_two_uses_same_fused_arithmetic() -> None:
 
 
 @pytest.mark.parametrize("columns", [2, 3, 4], ids=["tall", "square", "wide"])
+@pytest.mark.parametrize("steps", [2, 3], ids=["schedule", "last_again"])
 @pytest.mark.parametrize(
-    ("dtype", "compute_dtype"),
+    ("dtype", "options"),
     [
-        (torch.float32, torch.float32),
-        (torch.float64, torch.float32),
-        (torch.float32, torch.float64),
+        (torch.float32, {}),
+        (torch.float64, {}),
+        (torch.float32, {"compute_dtype": torch.float32}),
+        (torch.float64, {"compute_dtype": torch.float32}),
+        (torch.float32, {"compute_dtype": torch.float64}),
     ],
 )
 def test_matrix_signum_via_coefficients_preserves_ordered_updates(
     columns: int,
+    steps: int,
     dtype: torch.dtype,
-    compute_dtype: torch.dtype,
+    options: dict[str, torch.dtype],
 ) -> None:
-    """Apply each coefficient triple in operation order, the last one again."""
+    """Apply each coefficient triple in order, in float32 unless told otherwise."""
     matrix = torch.tensor(
         [[0.1, -0.75, 0.3, 2.0], [1.25, 0.5, -0.7, 0.9], [-0.25, 1.5, 0.6, -1.1]],
         dtype=dtype,
     )[:, :columns]
     coefficients = ((2.25, -0.5, 0.125), (1.75, -0.25, 0.0625))
-    normalized = matrix.to(compute_dtype)
+    normalized = matrix.to(options.get("compute_dtype", torch.float32))
     transposed = normalized.size(-2) > normalized.size(-1)
     if transposed:
         normalized = normalized.mT
     normalized = normalized / normalized.norm(dim=(-2, -1), keepdim=True).clamp_min(
         1e-7,
     )
-    for a, b, c in (*coefficients, coefficients[-1]):
+    for a, b, c in (*coefficients, coefficients[-1])[:steps]:
         gram = normalized @ normalized.mT
         polynomial = torch.addmm(gram, gram, gram, alpha=c, beta=b)
         normalized = torch.addmm(normalized, polynomial, normalized, alpha=1.0, beta=a)
@@ -1843,9 +1847,9 @@ def test_matrix_signum_via_coefficients_preserves_ordered_updates(
     actual = matrix_signum_via_coefficients(
         matrix,
         coefficients=coefficients,
-        steps=3,
+        steps=steps,
         eps=1e-7,
-        compute_dtype=compute_dtype,
+        **options,
     )
 
     assert actual.dtype == dtype

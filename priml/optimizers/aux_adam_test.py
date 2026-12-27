@@ -19,12 +19,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def test_aux_adam_updates_gradient_parameters_and_advances_group() -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_aux_adam_updates_gradient_parameters_and_advances_group(
+    dtype: torch.dtype,
+) -> None:
     """Correct each update by the group's counter, which a skipped gradient advances."""
-    initial = torch.tensor([0.5, -1.25], dtype=torch.float64)
+    initial = torch.tensor([0.5, -1.25], dtype=dtype)
     gradients = {
-        1: torch.tensor([0.375, -0.625], dtype=torch.float64),
-        3: torch.tensor([1.125, 1.875], dtype=torch.float64),
+        1: torch.tensor([0.375, -0.625], dtype=dtype),
+        3: torch.tensor([1.125, 1.875], dtype=dtype),
     }
     idle = nn.Parameter(torch.ones(3))
     parameter = nn.Parameter(initial.clone())

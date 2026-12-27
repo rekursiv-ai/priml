@@ -201,6 +201,11 @@ def test_finish_train_epoch_requires_and_counts_complete_epoch(tmp_path: Path) -
     assert resumed.state_dict()["loader"] is None
     assert resumed.timer_epoch.global_count == 5
     assert resumed.timer_epoch.local_count == 3
+    fresh = fixture_config(tmp_path).make()
+    fresh.load_state_dict(dataset.state_dict())
+    fresh.finish_train_epoch()
+    assert fresh.timer_epoch.global_count == 5
+    assert fresh.timer_epoch.local_count == 1
 
 
 def test_split_shorter_than_batch_fails(tmp_path: Path) -> None:

@@ -123,6 +123,7 @@ def test_two_updates_of_each_setting_fork_match_the_script(name: str) -> None:
     prefix = f"settings/{setting}/lockstep/{pool}/"
     expected = {k: v for k, v in stored_settings().items() if k.startswith(prefix)}
     assert set(expected) == {f"{prefix}{kind}" for kind in ("loss", "logits", "probe")}
+    assert_exact(expected, reference.setting_lockstep_record(name))
     states: list[dict[str, torch.Tensor]] = []
     assert_exact(expected, reference.setting_lockstep_record(name, states=states))
     assert len(states) == vision_reference.STEPS

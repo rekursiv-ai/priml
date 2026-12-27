@@ -94,11 +94,13 @@ def test_pipelines_keep_channel_order_and_never_enable_cross_trajectory_learning
     )
     if multivariate:
         assert pipeline.pipeline.settings == {"batch_size": 4, "cross_learning": False}
+        assert pipeline.pipeline.settings["cross_learning"] is False
     cfg.batch_size = smallest = 2 if multivariate else 1
     torch.testing.assert_close(cfg.make()(media, horizon=5), result)
-    cfg.batch_size = smallest - 1
-    with pytest.raises(ValueError, match="batch"):
-        cfg.make()
+    for batch_size in range(smallest):
+        cfg.batch_size = batch_size
+        with pytest.raises(ValueError, match="batch"):
+            cfg.make()
 
 
 def test_upstream_shape_contracts_are_enforced(tmp_path: Path) -> None:

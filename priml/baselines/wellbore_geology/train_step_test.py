@@ -218,6 +218,8 @@ def test_prediction_device_and_precision_boundary_retains_complete_bins(
         ]
     for parameter in model.parameters():
         assert torch.device(device) in [args[0] for args, _ in transfers[id(parameter)]]
+    live = step.call_eval(batch["media"])
+    assert isinstance(live, tuple)
 
 
 def test_prediction_releases_its_model_only_when_asked(

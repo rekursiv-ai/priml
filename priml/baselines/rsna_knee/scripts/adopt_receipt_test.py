@@ -131,6 +131,11 @@ def test_transfer_requires_complete_original_evidence_and_all_pixels(
         }
         with pytest.raises(FileExistsError):
             config.make().run()
+        first = config.working_dir
+        config.working_dir = first.with_name("beside")
+        config.make().run()
+        for path in first.iterdir():
+            assert (config.working_dir / path.name).read_bytes() == path.read_bytes()
     else:
         with pytest.raises((ValueError, FileNotFoundError)) as caught:
             config.make().run()

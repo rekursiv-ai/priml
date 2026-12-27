@@ -249,7 +249,9 @@ def test_summaries_and_corpora_are_written_untagged(tmp_path: Path) -> None:
     written = [*shard_dir.glob("*.meta.jsonl"), *corpora.iterdir()]
     assert len(written) == 4
     for path in written:
-        assert '"py/' not in path.read_text(), path.name
+        # A corpus names its shards' directory, whose own path may hold "py/".
+        text = path.read_text().replace(str(tmp_path), "")
+        assert "py/" not in text, path.name
 
 
 def _replay_episode(episode: Episode, *, snapshots: bytes) -> ReplayEpisode:

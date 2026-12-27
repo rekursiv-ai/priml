@@ -357,6 +357,8 @@ def test_campaign_reports_all_folds_members_and_official_artifacts(
     assert metadata["validation_subjects"] == ["S001", "S002", "S003", "S004"]
     assert metadata["submission_rows"] == 1
     assert metadata["hardware"] == "cpu"
+    assert metadata["reference_notebook_version"] == 353_208_444
+    assert (output / "config.txt").is_file()
     assert "torch" in from_plain(metadata["dependencies"], dict[str, object])
     assert {path.name for path in output.glob("fold-*.pt")} == {
         f"fold-{index}.pt" for index in range(cfg.folds.count)

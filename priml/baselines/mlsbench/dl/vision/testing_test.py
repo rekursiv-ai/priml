@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import sys
 
+import pytest
 import torch
 
+from priml.baselines.mlsbench.dl.vision.sides import RunSides
 from priml.baselines.mlsbench.dl.vision.testing import (
     EpochSpy,
     Keyed,
@@ -19,7 +21,7 @@ from priml.baselines.mlsbench.dl.vision.testing import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from priml.baselines.mlsbench.dl.vision.sides import CaptureSides
 
@@ -42,6 +44,36 @@ def test_a_scripted_step_runs_its_stand_in_on_the_same_arguments() -> None:
 def test_a_step_without_a_stand_in_runs_itself() -> None:
     sides = ScriptedSides({negated: Returning(0)})
     assert sides(doubled, 3, times=5) == 15
+
+
+def test_a_scripted_step_is_called_only_as_its_own_signature_allows() -> None:
+    sides = ScriptedSides({doubled: Returning(0)})
+    untyped = cast("Callable[..., int]", doubled)
+    with pytest.raises(TypeError):
+        sides(untyped)
+    with pytest.raises(TypeError):
+        sides(untyped, 3, factor=2)
+
+
+def relayed(value: int, *, sides: CaptureSides) -> int:
+    """Double ``value`` through ``sides``."""
+    return sides(doubled, value)
+
+
+@pytest.mark.parametrize(
+    "stand_ins",
+    [{}, {relayed: relayed}],
+    ids=["real", "scripted"],
+)
+def test_a_step_is_handed_the_very_runner_that_runs_it(
+    stand_ins: dict[Callable[..., object], Callable[..., object]],
+) -> None:
+    sides = ScriptedSides({doubled: negated, **stand_ins})
+    assert sides(relayed, 3, sides=sides) == -6
+    for other in (RunSides(), sides.replacing({}), None):
+        with pytest.raises(ValueError, match="relayed") as refused:
+            sides(relayed, 3, sides=cast("CaptureSides", other))
+        assert refused.value.args == (relayed, other)
 
 
 def test_replacing_adds_stand_ins_and_overrides_a_steps_own() -> None:

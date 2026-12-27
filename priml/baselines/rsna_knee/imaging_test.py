@@ -3887,7 +3887,7 @@ def test_corrupt_deflate_retains_failure_slots_and_physical_diagnostics(
 
 @pytest.mark.parametrize(
     "mode",
-    ["duplicate", "repeated_sample", "different", "columns"],
+    ["duplicate", "repeated", "repeated_sample", "different", "columns"],
 )
 def test_invalid_csv_identities_and_finding_headers_are_rejected(
     tmp_path: Path,
@@ -3895,6 +3895,8 @@ def test_invalid_csv_identities_and_finding_headers_are_rejected(
 ) -> None:
     config = study_inputs(tmp_path)
     if mode == "duplicate":
+        (tmp_path / "test.csv").write_text("StudyInstanceUID\nstudy\nstudy\n")
+    elif mode == "repeated":
         (tmp_path / "test.csv").write_text("StudyInstanceUID\nstudy\nempty\nstudy\n")
     elif mode == "repeated_sample":
         path = tmp_path / "sample_submission.csv"

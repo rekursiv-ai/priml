@@ -115,6 +115,7 @@ def test_truncated_normal_is_seeded_bounded_and_unit_variance() -> None:
     assert torch.equal(rng_fingerprint(), before)
     assert torch.equal(first, again)
     assert not torch.equal(first, other)
+    assert 2.0 < float(first.abs().max()) < 2.5
     assert abs(float(first.var()) - 1.0) < 0.1
 
 
@@ -440,7 +441,13 @@ def test_winner_recompute_trains_the_same_winner() -> None:
 def test_routing_refuses_a_plain_recursion() -> None:
     torch.manual_seed(0)
     plain = LatentRecursion.Config().update(tiny_config(), skip_missing=True).make()
-    with pytest.raises(TypeError, match="got LatentRecursion"):
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^winner-take-all routing requires a HypothesisRecursion; "
+            r"got LatentRecursion\.$"
+        ),
+    ):
         WinnerTakeAll(WinnerTakeAll.Config()).seat(
             plain,
             seated(tiny_config().make()),

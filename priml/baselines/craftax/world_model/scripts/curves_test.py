@@ -56,17 +56,24 @@ def test_compare_reads_the_updates_both_runs_logged() -> None:
     assert difference.tail50_candidate == 3 * (81 + 130) / 2
 
 
+@pytest.mark.parametrize(
+    ("flags", "project"),
+    [((), "craftax-world-model"), (("--project", "team/proj"), "team/proj")],
+)
 def test_main_writes_the_report(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    flags: tuple[str, ...],
+    project: str,
 ) -> None:
     runs = {
         "ref": _logged([5.0, 4.0, 3.0], beta=0.9),
         "cand": _logged([5.0, 4.5, 2.0], beta=0.9),
     }
-    monkeypatch.setattr(curves, "_logged_loss", partial(_fake_loss, runs=runs))
+    fetch = partial(_fake_loss, runs=runs, expected=project)
+    monkeypatch.setattr(curves, "_logged_loss", fetch)
     output = tmp_path / "new" / "out" / "curves.json"
-    argv = ["curves.py", "ref", "cand", "--project", "team/proj"]
+    argv = ["curves.py", "ref", "cand", *flags]
     monkeypatch.setattr(sys, "argv", [*argv, "--output", str(output)])
     assert curves.main() == 0
     beside = output.with_name("again.json")
@@ -233,6 +240,9 @@ def test_timing_reads_evaluations_update_times_and_throughput() -> None:
     assert timing["tok_per_sec_mean"] == 1_050.0
     assert timing["gpu_mem_max_gb"] == 90.0
     assert timing["runtime_seconds"] == 200.0
+    for row in updates:
+        del row["train/tok_per_sec"]
+    assert curves.timing(rows) == {**timing, "tok_per_sec_mean": None}
     unlogged = curves.timing(evaluations)
     assert unlogged["mfu_mean"] is unlogged["tok_per_sec_mean"] is None
 
@@ -320,9 +330,10 @@ def _fake_loss(
     run: str,
     *,
     runs: Mapping[str, dict[int, float]],
+    expected: str,
 ) -> dict[int, float]:
     """Stand in for the W&B fetch with fixed logged curves."""
-    assert project == "team/proj"
+    assert project == expected
     return runs[run]
 
 

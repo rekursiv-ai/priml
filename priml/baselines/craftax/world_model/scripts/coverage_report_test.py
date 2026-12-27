@@ -130,10 +130,10 @@ def test_every_shard_is_timed_for_index_and_coverage(tmp_path: Path) -> None:
     )
     elapsed = time.monotonic() - clock
     seconds = from_plain(result["seconds"], dict[str, object])
-    index = cast(list[float], seconds["index"])
-    coverage = cast(list[float], seconds["coverage"])
+    index = from_plain(seconds["index"], list[float])
+    coverage = from_plain(seconds["coverage"], list[float])
     assert (len(index), len(coverage)) == (3, 3)
-    parts = [*index, *coverage, cast(float, seconds["report"])]
+    parts = [*index, *coverage, from_plain(seconds["report"], float)]
     assert min(parts) >= 0
     assert sum(parts) <= elapsed
 

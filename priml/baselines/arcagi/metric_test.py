@@ -535,11 +535,12 @@ def test_nccl_gather_places_sizes_and_payloads_on_the_current_cuda_device(
     monkeypatch.setattr(dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(dist, "all_gather", all_gather)
     with (
-        pytest.raises(UncheckedPlacementError),
+        pytest.raises(UncheckedPlacementError) as caught,
         fake_accelerator("the prediction gather"),
     ):
         candidate._global_preds()
 
+    assert caught.value.operation == "Tensor.numpy"
     assert gathered == [torch.device("cuda", 0)] * 2
 
 
@@ -550,8 +551,9 @@ def _gather_known_size(
     gathered: list[torch.device],
     size: Tensor,
 ) -> None:
-    """Record where ``value`` is, then gather it from one rank."""
+    """Record where ``value`` is, then gather it from one rank into its buffer."""
     gathered.append(value.device)
+    output[0].copy_(value)
     output[0] = size if value.dtype == torch.int64 else value
 
 

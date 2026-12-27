@@ -359,9 +359,12 @@ def test_children_pass_flags_their_scripts_parse(
     assert (dreams.rows, dreams.decisions, dreams.seed) == (256, 4_000, 0)
 
 
+@pytest.mark.parametrize(("flags", "tile_seed"), [((), 0), (("--tile-seed", "3"), 3)])
 def test_main_scores_a_checkpoint_and_writes_the_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+    tile_seed: int,
 ) -> None:
     checkpoint = _checkpoint(tmp_path, monkeypatch)
     tiled: list[tuple[Path, int, int, int, int, int]] = []
@@ -418,8 +421,7 @@ def test_main_scores_a_checkpoint_and_writes_the_summary(
         "dreams",
         "--window-seeds",
         "0,1",
-        "--tile-seed",
-        "3",
+        *flags,
         "--output",
         str(output),
         root=tmp_path,
@@ -435,7 +437,7 @@ def test_main_scores_a_checkpoint_and_writes_the_summary(
         "summary.json",
         "report.md",
     }
-    assert tiled == [(Path("corpora/smoke.json"), 32, 4, 4, 3, 7)]
+    assert tiled == [(Path("corpora/smoke.json"), 32, 4, 4, tile_seed, 7)]
     assert windows == [0, 1]
     scored = json_loads((output / "data-eval-s0.json").read_text(), TilesReport)
     assert "run" in scored

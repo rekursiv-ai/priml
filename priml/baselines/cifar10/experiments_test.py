@@ -283,6 +283,7 @@ def test_exp004_changes_only_initialization() -> None:
     expected = exp003()
     expected.experiment_name = "exp004"
     assert isinstance(expected.step.model, SpeedNet.Config)
+    assert expected.step.model.init_conv is None
     expected.step.model.init_conv = torch.nn.init.dirac_
     assert _flatten(exp004()) == _flatten(expected)
 

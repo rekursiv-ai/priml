@@ -377,6 +377,14 @@ def test_a_lambda_cannot_identify_a_corpus(held: object) -> None:
         autoencoder_identity(_HeldInput.Config(held=held), sample=True)
 
 
+def test_a_lambda_in_a_nested_encoder_cannot_identify_a_corpus() -> None:
+    config = RAE.Config()
+    assert config.encoder is not None
+    config.encoder.activation = lambda x: x
+    with pytest.raises(ValueError, match="module-level function"):
+        autoencoder_identity(config, sample=True)
+
+
 def test_a_closure_cannot_identify_a_corpus() -> None:
     def closure(x: Tensor) -> Tensor:
         return x

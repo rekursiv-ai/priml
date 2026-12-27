@@ -637,9 +637,22 @@ def test_main_requires_a_source_unless_recording_a_receipt(
         prepare_data.main()
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], {"device": "cuda", "batch_size": 64, "limit": None}),
+        (
+            ["--device", "cpu", "--batch-size", "3", "--limit", "2"],
+            {"device": "cpu", "batch_size": 3, "limit": 2},
+        ),
+    ],
+    ids=["defaults", "given"],
+)
 def test_main_hands_the_experiment_corpus_to_the_preparer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: dict[str, object],
 ) -> None:
     called: list[tuple[PairedImageLatentDataset.Config, Path, dict[str, object]]] = []
 
@@ -659,14 +672,14 @@ def test_main_hands_the_experiment_corpus_to_the_preparer(
         "sys.argv",
         [
             *("prepare_data", "--source", str(raw), "--directory", str(tmp_path / "c")),
-            *("--device", "cpu", "--batch-size", "3", "--limit", "2"),
+            *flags,
         ],
     )
     assert prepare_data.main() == 0
     config, source, options = called[0]
     assert source == raw
     assert Path(config.working_dir) == tmp_path / "c"
-    assert options == {"device": "cpu", "batch_size": 3, "limit": 2}
+    assert options == expected
 
 
 def test_main_refuses_a_partial_imagenet_before_preparing(

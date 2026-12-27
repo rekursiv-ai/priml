@@ -28,6 +28,7 @@ from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
 if TYPE_CHECKING:
     from pathlib import Path
 
+
 GET_LR: Final = (
     "def get_lr(epoch, total_epochs, base_lr, config):\n    return base_lr\n"
 )

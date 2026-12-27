@@ -198,8 +198,10 @@ def test_live_runtime_rejects_a_different_prompt_group_size() -> None:
         data._ensure_runtime()
 
 
+@pytest.mark.parametrize("committed", [1, 2])
 def test_live_runtime_primes_prompts_after_the_weight_sync(
     monkeypatch: pytest.MonkeyPatch,
+    committed: int,
 ) -> None:
     """The engines must hold the learner's weights before any prompt is queued.
 
@@ -264,7 +266,7 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
 
         def committed_live_steps(self, records: int) -> set[int]:
             assert records == 2
-            return {0, 1}
+            return set(range(committed))
 
         def live_cursor_after(self, step: int, records: int) -> dict[str, int]:
             assert records == 2
@@ -275,7 +277,7 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
             first_missing_step: int,
             records: int,
         ) -> set[int]:
-            assert (first_missing_step, records) == (2, 2)
+            assert (first_missing_step, records) == (committed, 2)
             return set()
 
     def prime(runner: object, session: object) -> int:
@@ -318,11 +320,11 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
         "build",
         "sync-construct",
         "sync-initialize",
-        "restore-loader-11",
+        f"restore-loader-{9 + committed}",
         "initial-sync",
     ]
     assert data._next_step == 0
-    assert data._first_missing_step == 2
+    assert data._first_missing_step == committed
     live_runner = data.live_config.runner
     assert captured["build"] == (live_runner, upstream_api)
     assert captured["upstream"] == (live_runner.upstream_root, live_runner.ray_runtime)

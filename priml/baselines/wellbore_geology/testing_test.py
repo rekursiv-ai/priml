@@ -183,8 +183,10 @@ def test_training_wells_hide_every_depth_past_the_visible_prefix(
 
 
 def test_tiny_wells_map_to_sorted_six_decimal_centroids(tmp_path: Path) -> None:
-    write_tiny_wells(tmp_path / "raw/map")
-    assert geographic_map(tmp_path / "raw/map") == (
+    directory = tmp_path / "raw/map"
+    write_tiny_wells(directory)
+    write_tiny_wells(directory)
+    assert geographic_map(directory) == (
         b"well_id,horizontal_avg_X,horizontal_avg_Y\n"
         b"aaaaaaaa,3.666667,3.500000\n"
         b"bbbbbbbb,7.333333,7.666667\n"

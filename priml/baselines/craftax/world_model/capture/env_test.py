@@ -714,8 +714,18 @@ def test_an_ordinal_past_the_seed_range_stops_recording_at_the_reset(
     assert env.finished()
 
 
-def test_the_summary_counts_descents_clears_and_health_snaps() -> None:
-    killed = np.array([0, 1, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
+@pytest.mark.parametrize(
+    ("floors", "before", "killed", "kills", "decisions"),
+    [([0, 0, 1, 1, 2, 2], 1, 8, 7, 1), ([0, 0, 1, 1, 2], 0, 9, 9, 0)],
+    ids=["cleared-at-the-limit", "cleared-past-it-and-ended-on-arrival"],
+)
+def test_the_summary_counts_descents_clears_and_health_snaps(
+    floors: list[int],
+    before: int,
+    killed: int,
+    kills: int,
+    decisions: int,
+) -> None:
     episode = _Open(
         receipt=Receipt(
             world_seed=1,
@@ -727,14 +737,14 @@ def test_the_summary_counts_descents_clears_and_health_snaps() -> None:
         ordinal=5,
         environment=1,
         epsilon=np.float32(0.0),
-        killed=killed,
+        killed=np.array([0, before, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64),
         origin=b"",
         point=None,
     )
     summary = _summary(
         episode,
-        floors=[0, 0, 1, 1, 2, 2],
-        killed=np.array([0, 8, 2, 0, 0, 0, 0, 0, 0], dtype=np.int64),
+        floors=floors,
+        killed=np.array([0, killed, 2, 0, 0, 0, 0, 0, 0], dtype=np.int64),
         achievements=[4, 7],
         returned=np.float32(1.5),
         health_snaps=3,
@@ -745,11 +755,16 @@ def test_the_summary_counts_descents_clears_and_health_snaps() -> None:
     )
     assert summary["health_snaps"] == 3
     assert summary["achievements"] == [4, 7]
-    floors = from_plain(summary["floors"], list[dict[str, int]])
-    assert floors[:4] == [
+    assert from_plain(summary["floors"], list[dict[str, int]])[:4] == [
         {"reached": 1, "decisions": 2, "kills": 0, "cleared": 0, "descended": 1},
-        {"reached": 1, "decisions": 2, "kills": 7, "cleared": 1, "descended": 1},
-        {"reached": 1, "decisions": 1, "kills": 2, "cleared": 0, "descended": 0},
+        {"reached": 1, "decisions": 2, "kills": kills, "cleared": 1, "descended": 1},
+        {
+            "reached": 1,
+            "decisions": decisions,
+            "kills": 2,
+            "cleared": 0,
+            "descended": 0,
+        },
         {"reached": 0, "decisions": 0, "kills": 0, "cleared": 0, "descended": 0},
     ]
 

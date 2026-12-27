@@ -673,15 +673,24 @@ def test_is_distributed_requires_an_initialized_multi_rank_group(
     assert not _is_distributed()
 
 
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (0, [[-0.1, 1.0], [1.9, 2.6], [3.7, 4.4], [6.0, 7.0], [8.0, 9.0]]),
+        (3, [[0.0, 1.0], [1.9, 2.6], [3.7, 4.4], [5.3, 6.4], [8.0, 9.0]]),
+    ],
+)
 def test_distributed_dense_update_combines_rows_from_each_rank(
     monkeypatch: pytest.MonkeyPatch,
+    row: int,
+    expected: list[list[float]],
 ) -> None:
-    """The slot padding this rank's ids holds 0, a row no rank touched."""
+    """The slot padding this rank's ids holds 0: its own row, or one no rank touched."""
     monkeypatch.setattr("priml.optimizers.sign_sgd._is_distributed", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     gathered_ids = torch.tensor([1, 2], dtype=torch.long)
     gathered_grads = torch.tensor([[-1.0, 1.0], [-1.0, 1.0]])
-    padded_ids = torch.tensor([3, 0], dtype=torch.long)
+    padded_ids = torch.tensor([row, 0], dtype=torch.long)
     padded_grads = torch.tensor([[1.0, -1.0], [0.0, 0.0]])
 
     def gather(output: list[Tensor], values: Tensor) -> None:
@@ -697,9 +706,8 @@ def test_distributed_dense_update_combines_rows_from_each_rank(
 
     monkeypatch.setattr(dist, "all_gather", gather)
     parameter = torch.nn.Parameter(torch.arange(10, dtype=torch.float32).reshape(5, 2))
-    parameter.grad = torch.tensor(
-        [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, -1.0], [0.0, 0.0]],
-    )
+    parameter.grad = torch.zeros(5, 2)
+    parameter.grad[row] = torch.tensor([1.0, -1.0])
     spies = {
         "arange": Mock(wraps=torch.arange),
         "empty": Mock(wraps=torch.empty),
@@ -726,10 +734,7 @@ def test_distributed_dense_update_combines_rows_from_each_rank(
         if name != "arange"
         for call in spy.call_args_list
     )
-    torch.testing.assert_close(
-        parameter,
-        torch.tensor([[0.0, 1.0], [1.9, 2.6], [3.7, 4.4], [5.3, 6.4], [8.0, 9.0]]),
-    )
+    torch.testing.assert_close(parameter, torch.tensor(expected))
 
 
 def test_sparse_embedding_step_aggregates_remote_duplicate_ids(

@@ -916,6 +916,7 @@ def test_prefetch_thread_pins_on_the_consumers_gpu(
     assert isinstance(item, tuple)
     assert isinstance(item[0], PackedBatch)
     assert end is None
+    assert ready.empty()
 
 
 @pytest.mark.parametrize(

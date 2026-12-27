@@ -1014,6 +1014,20 @@ def test_artifact_validation_allows_nonzero_sparse_ids(tmp_path: Path) -> None:
     [
         (
             [
+                _composed_record(0, 0.0),
+                dataclasses.replace(_composed_record(1, 1.0), prompt_idx=1),
+            ],
+            r"records\[0:2\]: expected one group",
+        ),
+        (
+            [
+                dataclasses.replace(_composed_record(1, 0.0), sample_idx=5),
+                dataclasses.replace(_composed_record(0, 1.0), sample_idx=5),
+            ],
+            r"records\[0:2\]: .* not strictly after",
+        ),
+        (
+            [
                 *(_composed_record(index, float(index % 2)) for index in range(3)),
                 dataclasses.replace(_composed_record(3, 1.0), prompt_idx=2),
             ],

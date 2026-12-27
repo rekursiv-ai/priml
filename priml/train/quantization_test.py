@@ -291,14 +291,17 @@ def test_float8_conversion_receives_filter_and_logs_exact_count(
 
     monkeypatch.setattr(quantization, "convert_to_float8_training", convert)
     caplog.set_level(logging.INFO, logger=quantization.__name__)
+    filter_names: list[str] = []
 
     def select_first(module: nn.Module, name: str) -> bool:
+        filter_names.append(name)
         return isinstance(module, nn.Linear) and name == "0"
 
     quant = Float8ModelQuantization.Config(module_filter=select_first).make()
     model = nn.Sequential(nn.Linear(16, 16), nn.Linear(8, 16))
 
     assert quant(model) is model
+    assert filter_names == ["0", "1"]
     assert quant.converted_count == 1
     assert len(calls) == 1
     called_model, config, module_filter_fn = calls[0]

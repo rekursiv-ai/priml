@@ -225,6 +225,15 @@ def test_fewer_distinct_values_than_levels_returns_the_values() -> None:
     assert lloyd_max(values, init=torch.zeros(4)).tolist() == [1.0, 2.0, 3.0, 3.0]
 
 
+def test_one_iteration_leaves_no_level_far_from_as_many_distinct_values() -> None:
+    values = torch.arange(5, dtype=torch.float64).repeat_interleave(2)
+    init = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 50.0], dtype=torch.float64)
+    values = torch.cat([values, torch.tensor([4.0, 4.5])])
+    levels = lloyd_max(values, init=init, max_iterations=1)
+    assert levels[:4].tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert levels[-1] < 50
+
+
 @pytest.mark.parametrize("num_levels", [3, 4], ids=["exact", "padded"])
 def test_a_level_for_every_distinct_value_returns_the_values(num_levels: int) -> None:
     """Exactly: a fit would round 0.1 away, for it centres the sample on 1e16."""

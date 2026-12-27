@@ -636,6 +636,7 @@ def test_harvest_rejects_an_invalid_plan_before_loading() -> None:
         ({"checkpoints": (2, 1)}, "strictly increasing"),
         ({"checkpoints": (0, 1)}, "strictly increasing"),
         ({"checkpoints": (1, 33)}, "strictly increasing"),
+        ({"search_budget": 1}, "cannot exhaust"),
         ({"search_budget": 2 * (5 + 5**2) - 1}, "cannot exhaust 60"),
         ({"random_corruption_strengths": ()}, "random-start"),
     )

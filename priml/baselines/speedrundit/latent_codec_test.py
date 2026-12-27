@@ -287,6 +287,7 @@ def test_gaussian_fit_scales_the_unit_table_to_the_sample() -> None:
 def test_lloyd_max_fit_honours_its_iteration_budget() -> None:
     values = torch.randn(4096, generator=torch.Generator().manual_seed(2))
     fitted = LloydMaxFit.Config(max_iterations=0).make()(values)
+    assert fitted.shape == (NUM_LEVELS,)
     start = high_resolution_levels(values, num_levels=NUM_LEVELS)
     torch.testing.assert_close(fitted, start)
 

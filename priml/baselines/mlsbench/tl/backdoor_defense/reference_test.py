@@ -250,6 +250,7 @@ def test_decoding_matches_clean_and_triggered_crops(
     cases = (
         ((0, 2, 3, 1, True), (1, 1, 2, 1, False)),
         ((0, 0, 1, 0, False), (1, 3, 4, 0, True)),
+        ((1, 4, 0, 1, False), (0, 1, 4, 0, True)),
         ((1, last, 0, 1, False), (0, 1, last, 0, True)),
     )
     batches: list[list[dict[str, torch.Tensor]]] = []

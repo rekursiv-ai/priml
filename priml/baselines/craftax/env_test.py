@@ -440,13 +440,16 @@ def test_reset_writes_first_observations_and_clears_the_step_outputs() -> None:
         "5-sleeping-helpers",
     ],
 )
+@pytest.mark.parametrize("max_timesteps", [2, 3], ids=["ended", "mid-episode"])
 def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
     threads: int,
     spin_seconds: float,
+    max_timesteps: int,
 ) -> None:
     # With no spin budget every helper parks after each share, so every step
     # also takes the wake path; three or five threads to two rows leave a
-    # helper an empty share.
+    # helper an empty share. The two steps play a tick each: a clock of 2 compares
+    # the worlds after their reset, one of 3 the worlds still being played.
     def run(threads: int) -> tuple[bytes, np.ndarray, np.ndarray]:
         cfg = CraftaxEnv.Config()
         cfg.num_envs = 4
@@ -454,7 +457,7 @@ def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
         cfg.restart = _pool(4)
         cfg.threads_per_buffer = threads
         cfg.spin_seconds = spin_seconds
-        cfg.rules.max_timesteps = 2
+        cfg.rules.max_timesteps = max_timesteps
         env = cfg.make()
         env.reset()
         draws = np.random.default_rng(0)
@@ -470,7 +473,7 @@ def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
                     ),
                 )
                 env.step_buffer(buffer)
-        assert env.terminals.all()
+        assert env.terminals.tolist() == [float(max_timesteps == 2)] * 4
         result = (
             env.states.tobytes(),
             env.observations.numpy().copy(),
@@ -513,9 +516,11 @@ def _fail_third_call(calls: Array1[int]) -> int:
     [(1, 0.005), (2, 0.005), (3, 0.0)],
     ids=["1", "2", "3-sleeping-helpers"],
 )
+@pytest.mark.parametrize("max_timesteps", [2, 3], ids=["ended", "mid-episode"])
 def test_run_buffer_matches_preparing_and_stepping_from_python(
     threads: int,
     spin_seconds: float,
+    max_timesteps: int,
 ) -> None:
     def make() -> CraftaxEnv:
         cfg = CraftaxEnv.Config()
@@ -524,7 +529,7 @@ def test_run_buffer_matches_preparing_and_stepping_from_python(
         cfg.restart = _pool(4)
         cfg.threads_per_buffer = threads
         cfg.spin_seconds = spin_seconds
-        cfg.rules.max_timesteps = 2
+        cfg.rules.max_timesteps = max_timesteps
         env = cfg.make()
         env.reset()
         return env
@@ -550,7 +555,7 @@ def test_run_buffer_matches_preparing_and_stepping_from_python(
             (ran.action_mask.numpy(), ran.actions.numpy(), start, stop, calls),
         )
         assert calls[0] == 2
-    assert ran.terminals.all()
+    assert ran.terminals.tolist() == [float(max_timesteps == 2)] * 4
     assert ran.states.tobytes() == looped.states.tobytes()
     assert ran.stats.tobytes() == looped.stats.tobytes()
     assert torch.equal(ran.observations, looped.observations)

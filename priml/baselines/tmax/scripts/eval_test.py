@@ -244,7 +244,8 @@ def test_run_writes_provenance_and_copies_harbor_results(
     assert result == config.metrics_path
     assert config.metrics_path.is_file()
     payload = json_loads(config.provenance_path.read_bytes(), dict[str, object])
-    identity = cast(str, payload["checkpoint_identity"])
+    checkpoint_files = {"config.json": hashlib.sha256(b"{}").hexdigest()}
+    identity = eval_module._checkpoint_identity(checkpoint_files)
     assert payload == {
         "schema": 1,
         "status": "completed",
@@ -264,7 +265,7 @@ def test_run_writes_provenance_and_copies_harbor_results(
         "data_parallel_size": 1,
         "max_model_len": None,
         "checkpoint": str(config.checkpoint),
-        "checkpoint_files": {"config.json": hashlib.sha256(b"{}").hexdigest()},
+        "checkpoint_files": checkpoint_files,
         "checkpoint_identity": identity,
         "served_model_name": f"export-{identity}",
         "revision": "main",
@@ -913,7 +914,8 @@ def test_main_runs_one_job_from_the_command_line(
         job_name="job",
         tmax_root=tmp_path / "datasets/tmax/upstream/tmax",
     )
-    assert capsys.readouterr().out.strip() == str(config.metrics_path)
+    printed = capsys.readouterr().out.strip()
+    assert printed == str(run_dir / "eval" / "job" / "metrics.json")
 
 
 def _main_config(

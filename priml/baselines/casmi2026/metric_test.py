@@ -157,12 +157,23 @@ def test_a_structure_table_with_a_repeated_sid_is_rejected(tmp_path: Path) -> No
         config.make()
 
 
-def test_missing_masses_do_not_hide_finite_windows(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("sid", "neutral_mass"),
+    [
+        ([0, 0, 1], [100.0, float("nan"), float("inf")]),
+        ([1, 0, 0], [float("inf"), 100.0, float("nan")]),
+    ],
+)
+def test_missing_masses_do_not_hide_finite_windows(
+    tmp_path: Path,
+    sid: list[int],
+    neutral_mass: list[float],
+) -> None:
     metric = metric_config(tmp_path).make()
     metric.update(
         torch.tensor([[3, 0, 0, 0, 0, 0, 0]] * 3, dtype=torch.float32),
-        sid=torch.tensor([1, 0, 0]),
-        neutral_mass=torch.tensor([float("inf"), 100.0, float("nan")]),
+        sid=torch.tensor(sid),
+        neutral_mass=torch.tensor(neutral_mass),
     )
     assert metric.compute() == {"mrr@25": 0.5, "molecules": 2.0}
 

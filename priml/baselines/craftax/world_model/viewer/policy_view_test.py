@@ -172,6 +172,9 @@ def test_the_manifest_names_the_record_the_build_and_the_end(
         manifest.hashes_sha256
         == hashlib.sha256(record.hashes.numpy().tobytes()).hexdigest()
     )
+    assert (manifest.sleeps, manifest.sleep_frames) == ([], 0)
+    assert manifest.sleep_stride is None
+    assert not (tmp_path / "view" / "policy-sleep.bin.gz").exists()
     assert manifest.game == package_digest(Path(jit.__file__).parent)
     assert manifest.platform == platform_key()
     final = read_frame(prefix.frames, -1)

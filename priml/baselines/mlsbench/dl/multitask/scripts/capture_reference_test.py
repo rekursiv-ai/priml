@@ -21,12 +21,12 @@ from priml.baselines.mlsbench.dl.multitask.upstream_test import write_clone
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
     after_writing,
-    captured_clone,
     edited_scripts,
     network_differs,
     port_record,
     port_updates,
     reference_passes,
+    run_main,
     script_record,
     script_updates,
     traced,
@@ -144,7 +144,8 @@ def walk(pcgrad: NamedScript, model: Built, *, coarse: str, media: Tensor) -> li
     """Stand in for ``check_walk``: one line of the parameters it misses."""
     missed = [n for n, _ in model.named_parameters() if not n.startswith(coarse)]
     mode = "training" if model.training else "evaluation"
-    return [f"{pcgrad.name}: {len(model(media))} images in {mode} miss {missed}"]
+    images = f"{len(model(media))} images in {mode}"
+    return [f"{pcgrad.name}: {images} miss {missed} outside {coarse}"]
 
 
 def setting_differs(
@@ -182,13 +183,14 @@ def test_capture_settings_joins_every_settings_runs() -> None:
     )
     record, report = capture_reference.capture_settings(scripts, sides=sides)
     assert record.keys() == {f"settings/{s}/x" for s in reference.SETTINGS}
+    coarse = {"resnet20": "fc_coarse.", "vgg16bn": "classifier_coarse."}
     per_setting = [
         line
-        for s in reference.SETTINGS
+        for s, arch in reference.SETTINGS.items()
         for line in (
             f"settings/{s}/main/sum: epoch arguments differ",
             f"{s}: 1 of 2 states differ",
-            f"settings/{s}/pcgrad: 2 images in training miss []",
+            f"settings/{s}/pcgrad: 2 images in training miss [] outside {coarse[arch]}",
         )
     ]
     assert report == [
@@ -316,12 +318,15 @@ def test_wiring_reports_a_variant_told_the_wrong_epochs() -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_clone})
-    out = tmp_path / "out"
-    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {"clone"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
+    record = {"x": torch.zeros(2), "settings/x": torch.ones(2)}
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
 
 
 def test_help_describes_this_capture() -> None:

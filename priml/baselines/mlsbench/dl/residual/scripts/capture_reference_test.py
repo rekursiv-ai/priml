@@ -32,13 +32,13 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
     Pooled,
     after_writing,
-    captured_clone,
     edited_scripts,
     named_scripts,
     network_differs,
     port_record,
     port_updates,
     reference_passes,
+    run_main,
     script_record,
     script_updates,
     signature,
@@ -165,6 +165,8 @@ def test_a_capture_of_the_stand_in_clone_names_only_what_it_does_not_share(
     )
     captured = capture_reference.capture(root, scratch, sides=sides)
     assert captured.record.keys() == port.keys()
+    one_branch = "block/stochastic_depth: the draws reach only one branch"
+    assert one_branch not in captured.report
     differing = {line.split(": ")[0] for line in captured.report}
     assert differing.isdisjoint({"schedule/lr", "optimizer/settings"})
     assert {"block/basic/identity/train", "draws/basic"} <= differing
@@ -465,12 +467,15 @@ def test_branches_are_counted_over_every_stochastic_depth_run_and_no_other() -> 
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_clone})
-    out = tmp_path / "out"
-    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {"clone"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
+    record = {"x": torch.zeros(2), "settings/x": torch.ones(2)}
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
 
 
 def test_help_describes_this_capture() -> None:

@@ -1378,6 +1378,7 @@ def _practising(
     *,
     carry_slots: int = 5,
     num_slots: int = 2,
+    entry: int = 0,
     accelerator: AcceleratorFactory = accelerator,
 ) -> tuple[Rollout, _PractisingEnv]:
     """Return a rollout whose donors save mid-rollout (row 5) and on its last step (row 4)."""
@@ -1385,7 +1386,7 @@ def _practising(
         FakeEnv.make(num_envs=6, num_buffers=2, seed=0),
         carry_slots=carry_slots,
         save_rows=slice(4, 6),
-        saves={(1, 0): {5: 0}, (1, 2): {4: 4}},
+        saves={(1, 0): {5: entry}, (1, 2): {4: 4}},
     )
     config = tiny_policy()
     config.state_dtype = torch.float32
@@ -1410,9 +1411,11 @@ def _practising(
 
 def _assert_restored_rows_start_from_their_donors_carries(
     device: str,
+    *,
     num_slots: int,
+    entry: int,
 ) -> None:
-    rollout, env = _practising(device, num_slots=num_slots)
+    rollout, env = _practising(device, num_slots=num_slots, entry=entry)
     try:
         assert rollout.archive is not None
         assert rollout.archive.shape == (5, 2, 8)
@@ -1426,18 +1429,18 @@ def _assert_restored_rows_start_from_their_donors_carries(
         if device == "cuda":
             torch.cuda.synchronize()
         # The mid-rollout save landed through a step, the last step's through the tail.
-        assert set(env.saved) == {0, 4}
+        assert set(env.saved) == {entry, 4}
         for slot, carry in env.saved.items():
             assert torch.equal(rollout.archive[slot].cpu(), carry), slot
         assert not rollout.slots[0].branch_starts.any()
-        # As the env's prepare does: rows 0 and 1 restored from entries 0 and 4.
-        env.restore_slots[:2] = torch.tensor([0, 4], dtype=torch.int32)
+        # As the env's prepare does: rows 0 and 1 restored from the two entries.
+        env.restore_slots[:2] = torch.tensor([entry, 4], dtype=torch.int32)
         env.terminals[:2] = 0.0
         storage = rollout.collect(num_slots - 1)
         if device == "cuda":
             torch.cuda.synchronize()
         assert storage.branch_starts.tolist() == [1, 1, 0, 0, 0, 0]
-        assert torch.equal(storage.initial_states[:, 0].cpu(), env.saved[0])
+        assert torch.equal(storage.initial_states[:, 0].cpu(), env.saved[entry])
         assert torch.equal(storage.initial_states[:, 1].cpu(), env.saved[4])
         state = rollout.state_dict(slot=num_slots - 1)
         assert state["archive"] is rollout.archive
@@ -1446,9 +1449,19 @@ def _assert_restored_rows_start_from_their_donors_carries(
         rollout.close()
 
 
+# Entry 0 is a slot number like any other; at entry 2, a row restored from the entry of
+# its own number starts from another carry.
+@pytest.mark.parametrize("entry", [0, 2])
 @pytest.mark.parametrize("num_slots", [1, 2])
-def test_a_restored_row_starts_from_its_donors_saved_carry(num_slots: int) -> None:
-    _assert_restored_rows_start_from_their_donors_carries("cpu", num_slots)
+def test_a_restored_row_starts_from_its_donors_saved_carry(
+    num_slots: int,
+    entry: int,
+) -> None:
+    _assert_restored_rows_start_from_their_donors_carries(
+        "cpu",
+        num_slots=num_slots,
+        entry=entry,
+    )
 
 
 @pytest.mark.parametrize("num_slots", [1, 2])
@@ -1510,11 +1523,18 @@ def test_without_practice_the_rollout_keeps_no_carries() -> None:
 
 
 @pytest.mark.gpu_triton
-def test_a_restored_row_starts_from_its_donors_saved_carry_on_the_gpu() -> None:
+@pytest.mark.parametrize("entry", [0, 2])
+def test_a_restored_row_starts_from_its_donors_saved_carry_on_the_gpu(
+    entry: int,
+) -> None:
     """The captured step saves through its own ops; the tail and the gather are eager."""
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
-    _assert_restored_rows_start_from_their_donors_carries("cuda", 2)
+    _assert_restored_rows_start_from_their_donors_carries(
+        "cuda",
+        num_slots=2,
+        entry=entry,
+    )
 
 
 @pytest.mark.gpu_triton
@@ -2623,26 +2643,34 @@ def test_a_feature_is_refused_a_bootstrap_row() -> None:
         )
 
 
-@pytest.mark.parametrize("donor", [False, True], ids=["fresh_window", "donor"])
+@pytest.mark.parametrize(
+    ("donor", "entry"),
+    [(False, 0), (True, 0), (True, 2)],
+    ids=["fresh_window", "donor", "donor_entry_2"],
+)
 @pytest.mark.parametrize("sliding", [False, True], ids=["refill", "sliding"])
 def test_a_restored_rows_feature_resumes_its_donors_saved_history_or_a_window(
     *,
     sliding: bool,
     donor: bool,
+    entry: int,
 ) -> None:
     _assert_restored_rows_read_their_donors_histories(
         "cpu",
         sliding=sliding,
         donor=donor,
+        entry=entry,
     )
 
 
 @pytest.mark.gpu_triton
 @pytest.mark.gpu_torch_cuda
+@pytest.mark.parametrize("entry", [0, 2])
 @pytest.mark.parametrize("sliding", [False, True], ids=["refill", "sliding"])
 def test_a_captured_rollout_saves_and_restores_feature_histories(
     *,
     sliding: bool,
+    entry: int,
 ) -> None:
     """The step graph saves the donors' histories; each plan of the feature captures."""
     if not torch.cuda.is_available():
@@ -2651,6 +2679,7 @@ def test_a_captured_rollout_saves_and_restores_feature_histories(
         "cuda",
         sliding=sliding,
         donor=True,
+        entry=entry,
     )
 
 
@@ -2661,6 +2690,7 @@ def _assert_restored_rows_read_their_donors_histories(
     *,
     sliding: bool,
     donor: bool,
+    entry: int,
 ) -> None:
     """Rows 5 and 4 save mid-rollout and on its last step; rows 0 and 1 are restored."""
     config = _world_model_feature()
@@ -2674,7 +2704,7 @@ def _assert_restored_rows_read_their_donors_histories(
         _FramedEnv.make(num_envs=6, num_buffers=2, seed=20),
         carry_slots=5,
         save_rows=slice(4, 6),
-        saves={(1, 0): {5: 0}, (1, 2): {4: 4}},
+        saves={(1, 0): {5: entry}, (1, 2): {4: 4}},
     )
     policy_config = tiny_policy()
     proj = policy_config.proj_feature = Linear.Config()
@@ -2701,20 +2731,20 @@ def _assert_restored_rows_read_their_donors_histories(
         if donor:
             histories = rollout.histories
             assert histories is not None
-            assert set(env.histories) == {0, 4}
+            assert set(env.histories) == {entry, 4}
             for slot, saved in env.histories.items():
                 for name, value in saved.items():
                     assert torch.equal(histories[name][slot].cpu(), value), (slot, name)
         else:
             assert rollout.histories is None
-        env.restore_slots[:2] = torch.tensor([0, 4], dtype=torch.int32)
+        env.restore_slots[:2] = torch.tensor([entry, 4], dtype=torch.int32)
         env.terminals[:2] = 0.0
         observations = env.observations[:3].clone().to(device)
         storage = rollout.collect(1)
         reference = _narrowed(source.make_engine(rows=3, device=torch.device(device)))
         previous = reference.restore_history(
             rollout.histories,
-            torch.tensor([0, 4, -1]),
+            torch.tensor([entry, 4, -1]),
         )
         reference.ensure_room(1)
         feature = reference(

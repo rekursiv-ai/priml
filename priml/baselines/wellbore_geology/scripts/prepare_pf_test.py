@@ -49,13 +49,16 @@ def test_preparation_refuses_to_write_its_cache_over_the_dataset(
         prepare_pf.prepare(study, check_only=False)
 
 
+@pytest.mark.parametrize("position", ["first", "last"])
 def test_preparation_stages_only_the_experiments_particle_families(
     tmp_path: Path,
+    position: str,
 ) -> None:
     for split in ("train", "test"):
         write_training_wells(tmp_path / "data" / split, count=2)
     study = _study(tmp_path)
-    study.families.reverse()
+    if position == "last":
+        study.families.reverse()
     prepare_pf.prepare(study, check_only=False)
     assert [path.name for path in (tmp_path / "cache").iterdir()] == ["0803_V2"]
     for split in ("train", "test"):
