@@ -13,6 +13,7 @@ from torch.nn import functional
 
 import torch
 
+from priml.math.custom_types import TensorFn
 from priml.model.custom_types import PreservesGrid, infer_same_width
 
 
@@ -108,7 +109,7 @@ class RMSNorm(nn.Module):
 
 
 class RMSNormGated(nn.Module):
-    """Normalize per value head, then scale by the float32 SiLU of a gate."""
+    """Normalize per value head, then scale by a gate's float32 activation."""
 
     class Config(Fig["RMSNormGated"]):
         channels_in: int = -1
@@ -117,11 +118,15 @@ class RMSNormGated(nn.Module):
         eps: float = 1e-6
         """Epsilon added to the fp32 mean square."""
 
+        activation: TensorFn = functional.silu
+        """Applied to the fp32 gate; Qwen4 gates with ``torch.sigmoid``."""
+
     def __init__(self, config: Config) -> None:
         if not math.isfinite(config.eps) or config.eps <= 0:
             raise ValueError("eps must be finite and positive.")
         super().__init__()
         self.eps = config.eps
+        self.activation = config.activation
         self.weight = nn.Parameter(torch.ones(config.channels_in))
 
     def reset_parameters(self) -> None:
@@ -145,7 +150,7 @@ class RMSNormGated(nn.Module):
         dtype = x.dtype
         x = functional.rms_norm(x.float(), self.weight.shape, eps=self.eps)
         x = self.weight * x.to(dtype)
-        return (x * functional.silu(gate.float())).to(dtype)
+        return (x * self.activation(gate.float())).to(dtype)
 
 
 class CenteredRMSNorm(nn.Module):
@@ -188,6 +193,53 @@ class CenteredRMSNorm(nn.Module):
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
         normed = functional.rms_norm(input.float(), self.weight.shape, eps=self.eps)
+        return ((1.0 + self.weight.float()) * normed).type_as(input)
+
+
+class GroupedCenteredRMSNorm(CenteredRMSNorm):
+    """``CenteredRMSNorm`` taking each RMS over a group of channels, one scale for all.
+
+    Qwen4 normalizes its stacked residual streams this way: each stream's width
+    is a group, while the learned ``1 + weight`` spans every stream's channels.
+    """
+
+    class Config(
+        Makes["GroupedCenteredRMSNorm"],
+        CenteredRMSNorm.Config,
+        kw_only=False,
+    ):
+        _: KW_ONLY
+
+        group_size: int = -1
+        """Channels each RMS is taken over; -1 takes it over the whole width."""
+
+    def __init__(self, config: Config) -> None:
+        """Hold the group width; reject one that does not divide the channels.
+
+        Raises:
+          ValueError: ``group_size`` neither -1 nor a positive divisor of the width.
+
+        """
+        if config.group_size != -1 and (
+            config.group_size < 1 or config.channels_in % config.group_size
+        ):
+            raise ValueError(
+                f"group_size={config.group_size} must be -1 or divide "
+                f"channels_in={config.channels_in}.",
+            )
+        super().__init__(config)
+        self.group_size = (
+            config.channels_in if config.group_size == -1 else config.group_size
+        )
+
+    @override
+    def forward(self, input: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        normed = functional.rms_norm(
+            input.float().unflatten(-1, (-1, self.group_size)),
+            (self.group_size,),
+            eps=self.eps,
+        ).flatten(-2)
         return ((1.0 + self.weight.float()) * normed).type_as(input)
 
 

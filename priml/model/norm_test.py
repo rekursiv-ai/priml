@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Final, cast
 
 from configgle import Fig, Makeable
-from torch import nn
+from torch import Tensor, nn
 
 import pytest
 import torch
@@ -21,6 +21,7 @@ from priml.model.norm import (
     BatchRenorm,
     CenteredRMSNorm,
     CenteredRMSNormGated,
+    GroupedCenteredRMSNorm,
     GroupNorm,
     GroupNorm2d,
     LayerNorm,
@@ -299,6 +300,16 @@ def test_gated_norm_scales_the_normalized_input_by_the_silu_gate() -> None:
         cast(Callable[..., object], norm)(x)
     norm.reset_parameters()
     assert torch.equal(norm.weight, torch.ones(3))
+
+
+def test_gated_qwen_norm_gates_with_its_activation() -> None:
+    """Qwen4 gates with a sigmoid where Qwen3.5 gates with SiLU."""
+    config = RMSNormGated.Config(channels_in=3)
+    config.activation = torch.sigmoid
+    norm = config.make()
+    x, gate = torch.randn(2, 3), torch.randn(2, 3)
+    expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(norm(x, gate=gate), expected * torch.sigmoid(gate))
 
 
 @pytest.mark.parametrize("eps", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
@@ -822,6 +833,30 @@ def test_centered_rms_norm_returns_the_input_dtype(dtype: torch.dtype) -> None:
     config = CenteredRMSNorm.Config()
     config.channels_in = 8
     assert config.make()(torch.ones(2, 3, 8, dtype=dtype)).dtype == dtype
+
+
+def test_grouped_centered_rmsnorm_normalizes_each_group_alone() -> None:
+    # Three groups of four: each group's RMS is its own, one scale spans all.
+    grouped = GroupedCenteredRMSNorm.Config(12, group_size=4).make()
+    fill_parameters(grouped, std=0.5)
+    x = weyl_randn(2 * 12).reshape(2, 12)
+    pieces: list[Tensor] = []
+    for start in (0, 4, 8):
+        single = CenteredRMSNorm.Config(4).make()
+        with torch.no_grad():
+            single.weight.copy_(grouped.weight[start : start + 4])
+        pieces.append(single(x[:, start : start + 4]))
+    assert torch.equal(grouped(x), torch.cat(pieces, dim=-1))
+    whole = GroupedCenteredRMSNorm.Config(12).make()
+    assert torch.equal(whole(x), CenteredRMSNorm.Config(12).make()(x))
+
+
+@pytest.mark.parametrize("group_size", [0, 5])
+def test_grouped_centered_rmsnorm_refuses_a_group_that_does_not_divide(
+    group_size: int,
+) -> None:
+    with pytest.raises(ValueError, match="must be -1 or divide"):
+        GroupedCenteredRMSNorm.Config(12, group_size=group_size).make()
 
 
 if __name__ == "__main__":

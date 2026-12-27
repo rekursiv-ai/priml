@@ -67,9 +67,9 @@ class Qwen35(Transformer):
             """
             config = _text_config(config)
             result = cls()
-            result.channels_in = _positive(config, name="hidden_size")
-            result.channels_out = _positive(config, name="vocab_size")
-            count = _positive(config, name="num_hidden_layers")
+            result.channels_in = positive_field(config, name="hidden_size")
+            result.channels_out = positive_field(config, name="vocab_size")
+            count = positive_field(config, name="num_hidden_layers")
             norm = CenteredRMSNorm.Config()
             # Treekle passes an integral float through as an int; one would
             # print unlike the float a caller declares.
@@ -103,33 +103,39 @@ class Qwen35(Transformer):
                 block.norm1 = norm.copy_tree()
                 block.norm2 = norm.copy_tree()
                 ffn = SwiGLU.Config()
-                ffn.channels_hidden = _positive(config, name="intermediate_size")
+                ffn.channels_hidden = positive_field(config, name="intermediate_size")
                 ffn.init_weight = init
                 ffn.init_weight_out = init
                 block.ffn = ffn
                 if layer_type == "full_attention":
-                    attention = _full_attention(config)
+                    attention = gated_attention_config(config)
                     attention.init_weight = init
                     attention.norm_qk = norm.copy_tree()
                     block.attn = attention
                 else:
                     delta = qwen35_delta_net(eps=norm.eps)
-                    delta.num_heads_k = _positive(config, name="linear_num_key_heads")
-                    delta.num_heads_v = _positive(config, name="linear_num_value_heads")
+                    delta.num_heads_k = positive_field(
+                        config,
+                        name="linear_num_key_heads",
+                    )
+                    delta.num_heads_v = positive_field(
+                        config,
+                        name="linear_num_value_heads",
+                    )
                     if delta.num_heads_v % delta.num_heads_k:
                         raise ValueError(
                             "linear_num_value_heads must be a multiple of "
                             "linear_num_key_heads.",
                         )
-                    delta.channels_k_head = _positive(
+                    delta.channels_k_head = positive_field(
                         config,
                         name="linear_key_head_dim",
                     )
-                    delta.channels_v_head = _positive(
+                    delta.channels_v_head = positive_field(
                         config,
                         name="linear_value_head_dim",
                     )
-                    delta.conv_kernel_size = _positive(
+                    delta.conv_kernel_size = positive_field(
                         config,
                         name="linear_conv_kernel_dim",
                     )
@@ -200,7 +206,7 @@ class Qwen35(Transformer):
         config: Config,
         hf_state_dict: Mapping[str, Tensor],
         *,
-        non_text: Literal["reject", "discard"] = "reject",
+        non_text: Literal["reject", "discard"],
     ) -> Qwen35:
         """Build ``config`` with a Hugging Face checkpoint's tensors as its weights.
 
@@ -342,70 +348,47 @@ def qwen35_delta_net(*, eps: float) -> GatedDeltaNet.Config:
     return delta
 
 
-def _text_config(config: Mapping[str, object]) -> dict[str, object]:
-    model_type = config.get("model_type")
-    if model_type == "qwen3_5":
-        result = from_plain(config.get("text_config"), dict[str, object])
-        if "tie_word_embeddings" in config:
-            result["tie_word_embeddings"] = config["tie_word_embeddings"]
-    elif model_type == "qwen3_5_text":
-        result = dict(config)
-    else:
-        raise ValueError(f"Expected a dense Qwen3.5 text config, got {model_type!r}.")
-    if result.get("model_type", "qwen3_5_text") != "qwen3_5_text":
-        raise ValueError("The nested text config must have model_type='qwen3_5_text'.")
-    if result.get("hidden_act", "silu") != "silu":
-        raise ValueError("Only the SwiGLU/silu Qwen3.5 architecture is supported.")
-    if (
-        result.get("quantization_config") is not None
-        or config.get("quantization_config") is not None
-    ):
-        raise ValueError("Quantized checkpoint configurations are unsupported.")
-    if result.get("sliding_window") is not None:
-        raise ValueError("Sliding-window attention is unsupported.")
-    return result
+def positive_field(config: Mapping[str, object], *, name: str) -> int:
+    """Return the positive integer ``config[name]``.
 
+    Args:
+      config: A Hugging Face text config.
+      name: The field.
 
-def _positive(config: Mapping[str, object], *, name: str) -> int:
+    Returns:
+      value: Its value.
+
+    Raises:
+      ValueError: It is not positive.
+
+    """
     value = from_plain(config.get(name), int)
     if value <= 0:
         raise ValueError(f"{name} must be positive.")
     return value
 
 
-def _layer_types(config: Mapping[str, object], *, count: int) -> list[str]:
-    raw = config.get("layer_types")
-    if raw is None:
-        interval = (
-            4
-            if "full_attention_interval" not in config
-            else from_plain(config["full_attention_interval"], int)
-        )
-        if interval <= 0:
-            raise ValueError("full_attention_interval must be positive.")
-        return [
-            "full_attention" if (i + 1) % interval == 0 else "linear_attention"
-            for i in range(count)
-        ]
-    layers = from_plain(raw, list[str])
-    if len(layers) != count or any(
-        layer not in ("full_attention", "linear_attention") for layer in layers
-    ):
-        raise ValueError(
-            "layer_types must name one supported attention type per layer.",
-        )
-    return layers
+def gated_attention_config(config: Mapping[str, object]) -> GatedAttention.Config:
+    """Return the gated attention a Qwen3.5-family text config describes.
 
+    Args:
+      config: Text config with head counts, ``head_dim`` and rotary parameters.
 
-def _full_attention(config: Mapping[str, object]) -> GatedAttention.Config:
+    Returns:
+      attention: Its heads, rotary prefix and base; the caller sets init and norms.
+
+    Raises:
+      ValueError: A field is unsupported or invalid.
+
+    """
     attention = GatedAttention.Config()
-    attention.num_heads = _positive(config, name="num_attention_heads")
-    attention.num_heads_kv = _positive(config, name="num_key_value_heads")
+    attention.num_heads = positive_field(config, name="num_attention_heads")
+    attention.num_heads_kv = positive_field(config, name="num_key_value_heads")
     if attention.num_heads % attention.num_heads_kv:
         raise ValueError(
             "num_attention_heads must be divisible by num_key_value_heads.",
         )
-    attention.channels_head = _positive(config, name="head_dim")
+    attention.channels_head = positive_field(config, name="head_dim")
     attention.bias = from_plain(config.get("attention_bias"), bool, default=False)
     attention.dropout = float(
         from_plain(config.get("attention_dropout"), float, default=0.0),
@@ -449,6 +432,54 @@ def _full_attention(config: Mapping[str, object]) -> GatedAttention.Config:
     rope.frequencies = frequencies
     attention.rope = rope
     return attention
+
+
+def _text_config(config: Mapping[str, object]) -> dict[str, object]:
+    model_type = config.get("model_type")
+    if model_type == "qwen3_5":
+        result = from_plain(config.get("text_config"), dict[str, object])
+        if "tie_word_embeddings" in config:
+            result["tie_word_embeddings"] = config["tie_word_embeddings"]
+    elif model_type == "qwen3_5_text":
+        result = dict(config)
+    else:
+        raise ValueError(f"Expected a dense Qwen3.5 text config, got {model_type!r}.")
+    if result.get("model_type", "qwen3_5_text") != "qwen3_5_text":
+        raise ValueError("The nested text config must have model_type='qwen3_5_text'.")
+    if result.get("hidden_act", "silu") != "silu":
+        raise ValueError("Only the SwiGLU/silu Qwen3.5 architecture is supported.")
+    if (
+        result.get("quantization_config") is not None
+        or config.get("quantization_config") is not None
+    ):
+        raise ValueError("Quantized checkpoint configurations are unsupported.")
+    if result.get("sliding_window") is not None:
+        raise ValueError("Sliding-window attention is unsupported.")
+    return result
+
+
+def _layer_types(config: Mapping[str, object], *, count: int) -> list[str]:
+    raw = config.get("layer_types")
+    if raw is None:
+        interval = (
+            4
+            if "full_attention_interval" not in config
+            else from_plain(config["full_attention_interval"], int)
+        )
+        if interval <= 0:
+            raise ValueError("full_attention_interval must be positive.")
+        return [
+            "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+            for i in range(count)
+        ]
+    layers = from_plain(raw, list[str])
+    if len(layers) != count or any(
+        layer not in ("full_attention", "linear_attention") for layer in layers
+    ):
+        raise ValueError(
+            "layer_types must name one supported attention type per layer.",
+        )
+    return layers
 
 
 def _pop_tensor(messages: dict[str, object], *, name: str) -> Tensor | None:

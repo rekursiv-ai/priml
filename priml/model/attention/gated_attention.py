@@ -311,8 +311,9 @@ class GatedAttention(nn.Module):
                 **kwargs,
             )
             return self.proj_out(self._gate(output, gate))
-        groups = self.num_heads // self.num_heads_kv
-        k, v = k.repeat_interleave(groups, dim=-2), v.repeat_interleave(groups, dim=-2)
+        # Grouped heads go to the kernel as they are; it groups them head-major, as
+        # Hugging Face's ``repeat_kv`` does. A copy here, sequence-major, made a CPU
+        # matmul's query gradient differ from the reference's in the last bit.
         if attn_mask is None:
             is_causal = k.shape[-3] == q.shape[-3]
             # A window reaching the whole context returns None. In a rectangular
