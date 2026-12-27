@@ -123,17 +123,14 @@ class Qwen4(Transformer):
     """A stack of hyper-connection blocks, an embedding, and a mixer before the head."""
 
     class Config(Makes["Qwen4"], Transformer.Config):
-        """Qwen4-35B-A3B's text model; ``from_hf`` reads another's."""
+        """Qwen4-35B-A3B's text model; widths come from ``from_hf``.
 
-        channels_in: int = 2048
-        """Model width."""
-
-        channels_out: int = 248_320
-        """Vocabulary size."""
+        ``channels_in`` is ``hidden_size`` and ``channels_out`` the vocabulary, which
+        sizes the embedding's rows too.
+        """
 
         proj_in: Makeable[TensorModule] | None = field(
             default_factory=lambda: Embedding.Config(
-                channels_in=248_320,
                 init_weight=partial(nn.init.normal_, std=0.02),
             ),
         )

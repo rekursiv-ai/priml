@@ -16,6 +16,7 @@ import torch
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.attention.indexed_attention import IndexedAttention
 from priml.model.custom_types import ChannelsInOutConfig
+from priml.model.embedding import Embedding
 from priml.model.hyper_connection import HyperConnectionBlock
 from priml.model.linear import Linear
 from priml.model.moe import MoE
@@ -86,8 +87,12 @@ def test_packed_rows_score_as_each_row_alone_in_float64() -> None:
 
 
 def test_config_defaults_are_the_published_checkpoint() -> None:
-    # Like Qwen3's for Qwen3-0.6B: a bare config is Qwen4-35B-A3B, field by field.
+    # Every field but the widths, which a config states for itself, as Qwen3's does.
     ours, published = Qwen4.Config(), Qwen4.Config.from_hf(published_hf_config())
+    assert ours.channels_in == ours.channels_out == -1
+    ours.channels_in, ours.channels_out = published.channels_in, published.channels_out
+    assert isinstance(ours.proj_in, Embedding.Config)
+    ours.proj_in.channels_in = published.channels_out
     layers = [_layers(ours), _layers(published)]
     ours.block = published.block = list[ChannelsInOutConfig]()
     assert ours.pformat(finalize=False) == published.pformat(finalize=False)
