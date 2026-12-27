@@ -76,6 +76,8 @@ def test_an_eval_is_one_fresh_evaluation_played_and_closed() -> None:
     assert batches == [
         {"valid_count": 1, "metric_only": True, "played": evaluator.played},
     ]
+    assert batches[0]["played"] is evaluator.played
+    assert batches[0]["metric_only"] is True
     assert evaluator.closed
 
 

@@ -19,6 +19,7 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
+from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import run_main
 from priml.baselines.mlsbench.dl.vision.testing import (
     Keyed,
     Returning,
@@ -481,31 +482,18 @@ def test_main_captures_the_root_and_cifar100_it_is_given_and_writes_the_goldens(
     *,
     real: bool,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_from})
-    root, out, cifar100 = tmp_path / "root", tmp_path / "out", tmp_path / "cifar"
-    argv = ["--root", str(root), "--out", str(out)]
-    argv += ["--cifar100", str(cifar100)] if real else []
-    assert capture_reference.main(argv, sides=sides) == 0
-    given = "cifar" if real else None
-    assert read_tensors(out / "reference.pt").keys() == {f"x/{root}/True/{given}"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
-
-
-def captured_from(
-    root: Path,
-    scratch: Path,
-    *,
-    cifar100: Path | None,
-    sides: CaptureSides,
-) -> vision_reference.Captured:
-    """Stand in for the capture: a value named by the paths and if scratch exists."""
-    del sides
-    return vision_reference.Captured(
-        record=Keyed("x")(root, scratch.is_dir(), cifar100 and cifar100.name)
-        | {"settings/a": torch.ones(2)},
-        sites={},
-        report=[],
+    cifar100 = tmp_path / "cifar" if real else None
+    record = {"x": torch.zeros(2), "settings/x": torch.ones(2)}
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+        argv=["--cifar100", str(cifar100)] if real else [],
+        cifar100=cifar100,
     )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
 
 
 def test_help_describes_this_capture() -> None:

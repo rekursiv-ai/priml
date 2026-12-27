@@ -79,6 +79,16 @@ def test_the_default_generator_is_the_cuda_devices_own(
         default_generator(torch.device("cuda", len(generators)))
 
 
+def test_the_default_generator_is_torchs_own_for_each_device_of_this_host() -> None:
+    """As many as torch lists here, none on a host without CUDA; reads them only."""
+    generators = torch.cuda.default_generators
+    default_generator = accelerator_module._default_generator
+    for index, generator in enumerate(generators):
+        assert default_generator(torch.device("cuda", index)) is generator
+    with pytest.raises(IndexError):
+        default_generator(torch.device("cuda", len(generators)))
+
+
 def test_the_host_waits_for_nothing_captures_nothing_and_has_no_lanes() -> None:
     host = HostAccelerator(torch.device("cpu"))
     assert not host.captures

@@ -181,6 +181,7 @@ def test_the_record_joins_every_component(tmp_path: Path) -> None:
         },
     )
     record = reference.port_record(tmp_path, sides=sides)
+    assert record["best/accuracy"] is epochs["eval/epochs"]
     assert record["best/accuracy"].tolist() == [1, 2]
     assert set(record) == {
         "eval/epochs",

@@ -67,6 +67,7 @@ def _write_synthetic_checkpoint(
     *,
     layers: int = 1,
     tie: bool = False,
+    drop: tuple[str, ...] = (),
     **changes: object,
 ) -> None:
     """Write a random tiny Qwen3 checkpoint in the HF on-disk layout."""
@@ -83,6 +84,8 @@ def _write_synthetic_checkpoint(
         tie_word_embeddings=tie,
         **changes,
     )
+    for name in drop:
+        del hf[name]
     (directory / "config.json").write_text(json.dumps(hf))
     torch.save(
         synth_hf_state_dict(Qwen3.Config.from_hf(hf)),
@@ -90,10 +93,30 @@ def _write_synthetic_checkpoint(
     )
 
 
-def test_load_defaults_to_the_declared_dtype(tmp_path: Path) -> None:
-    _write_synthetic_checkpoint(tmp_path, dtype="float16")
+@pytest.mark.parametrize(
+    ("dtype", "torch_dtype", "expected"),
+    [
+        ("float16", "float32", torch.float16),
+        (None, "float16", torch.float16),
+        (None, "float32", torch.float32),
+        (None, None, torch.bfloat16),
+    ],
+)
+def test_load_defaults_to_the_declared_dtype(
+    tmp_path: Path,
+    dtype: str | None,
+    torch_dtype: str | None,
+    expected: torch.dtype,
+) -> None:
+    declared = {"dtype": dtype, "torch_dtype": torch_dtype}
+    _write_synthetic_checkpoint(
+        tmp_path,
+        drop=tuple(name for name, value in declared.items() if value is None),
+        dtype=dtype,
+        torch_dtype=torch_dtype,
+    )
     graft = Qwen3MMDiTGraft.load(tmp_path, device="cpu")
-    assert {parameter.dtype for parameter in graft.parameters()} == {torch.float16}
+    assert {parameter.dtype for parameter in graft.parameters()} == {expected}
 
 
 def test_load_places_every_stream_on_the_requested_device(tmp_path: Path) -> None:

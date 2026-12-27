@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, NamedTuple, override
 
+import inspect
 import math
 import re
 
@@ -321,6 +322,16 @@ def test_compiled_updates_wrap_each_eager_update_once(
 
     assert compiled == tuple(
         _Compiled(update, fullgraph=True) for update in pdlp._UPDATES
+    )
+
+
+def test_compiled_updates_are_torchs_wrappers_of_the_eager_updates() -> None:
+    """``torch.compile`` only wraps here; it compiles at a wrapper's first call."""
+    compiled = pdlp._compiled_updates()
+
+    assert all(
+        update is not eager and inspect.unwrap(update) is eager
+        for update, eager in zip(compiled, pdlp._UPDATES, strict=True)
     )
 
 

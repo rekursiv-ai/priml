@@ -417,7 +417,7 @@ def test_write_rejects_a_non_string_key_column(tmp_path: Path) -> None:
 def test_buffer_processor_rejects_a_non_string_key() -> None:
     processor = BufferProcessor.Config().make()
     samples: list[dict[str, object]] = [{"key": 3}]
-    with pytest.raises(TypeError, match="got int"):
+    with pytest.raises(TypeError, match=r"'key' .*got int"):
         list(processor(iter(samples)))
 
 

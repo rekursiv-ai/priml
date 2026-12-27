@@ -25,13 +25,13 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
 )
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
     after_writing,
-    captured_clone,
     edited_scripts,
     network_differs,
     port_losses,
     port_record,
     port_updates,
     reference_passes,
+    run_main,
     script_record,
     script_updates,
     task_settings,
@@ -180,12 +180,15 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_clone})
-    out = tmp_path / "out"
-    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {"clone"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
+    record = {"x": torch.zeros(2), "settings/x": torch.ones(2)}
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
 
 
 def test_help_describes_this_capture() -> None:

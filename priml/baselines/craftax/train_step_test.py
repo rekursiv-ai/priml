@@ -207,13 +207,14 @@ def test_the_learner_rollout_is_agent_major_with_clamped_rewards() -> None:
     for entry in fields(rollout):
         value = cast("torch.Tensor | None", getattr(rollout, entry.name))
         assert value is None or value.is_contiguous(), entry.name
-    minibatch = rollout.minibatch(1, 3)
-    assert torch.equal(minibatch.values, rollout.values[1:4])
-    assert torch.equal(minibatch.initial_states, rollout.initial_states[:, 1:4])
-    assert torch.equal(minibatch.branch_starts, buffers[8][1:4])
-    assert minibatch.observations.is_contiguous()
-    assert minibatch.features is not None
-    assert torch.equal(minibatch.features, rollout.features[1:4])
+    for rows, taken in ((2, slice(1, 3)), (3, slice(1, 4))):
+        minibatch = rollout.minibatch(1, rows)
+        assert torch.equal(minibatch.values, rollout.values[taken])
+        assert torch.equal(minibatch.initial_states, rollout.initial_states[:, taken])
+        assert torch.equal(minibatch.branch_starts, buffers[8][taken])
+        assert minibatch.observations.is_contiguous()
+        assert minibatch.features is not None
+        assert torch.equal(minibatch.features, rollout.features[taken])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -1386,13 +1387,14 @@ def test_a_gradient_reduction_needs_agent_windows_and_no_trained_feature(
         _check_recipe(config)
 
 
-def test_each_replica_plays_its_own_slice_of_one_runs_streams() -> None:
+@pytest.mark.parametrize("seed", [0, 11])
+def test_each_replica_plays_its_own_slice_of_one_runs_streams(seed: int) -> None:
     """Rank ``r`` plays environments, buffers and archive stream ``r`` of one larger run.
 
     Rank 0 keeps the configured streams; the step's config is not touched.
     """
     config = tiny_train_step()
-    config.env.seed = 11
+    config.env.seed = seed
     config.env.practice = FrontierPractice.Config()
     env, sampler = replica_streams(config, 0)
     assert env is config.env
@@ -1405,7 +1407,7 @@ def test_each_replica_plays_its_own_slice_of_one_runs_streams() -> None:
     assert env.seed == config.env.seed + 3 * config.env.num_envs
     assert sampler.seed == config.sampler.seed + 3 * config.env.num_buffers
     assert env.practice.seed == config.env.practice.seed + 3
-    assert (config.env.seed, config.sampler.seed) == (11, 73)
+    assert (config.env.seed, config.sampler.seed) == (seed, 73)
     assert config.env.practice.seed == FrontierPractice.Config().seed
 
 

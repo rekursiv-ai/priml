@@ -306,7 +306,7 @@ def test_unbroken_picks_among_the_wins_that_fit_or_adds_the_next_longer(
     added: int,
 ) -> None:
     wins = [_ghost(k, "win", 10 * k) for k in range(1, 11)]
-    pool = _pool(*wins, _ghost(50, "win", 45))
+    pool = _pool(*wins, _ghost(50, "win", 45), _ghost(60, "death", 5))
     chosen = unbroken_set([pool], pinned=50, count=count, steps=steps)
     assert [g.decisions for _, g in chosen.episodes] == decisions
     assert chosen.composition.qualified == qualified

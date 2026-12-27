@@ -41,7 +41,15 @@ def _reference(
     return parameter
 
 
-def test_two_steps_match_the_longhand_arithmetic() -> None:
+@pytest.mark.parametrize(
+    ("steps", "eps", "weight_decay"),
+    [(2, 0.1, 0.3), (1, 1e-10, 0.0)],
+)
+def test_the_steps_match_the_longhand_arithmetic(
+    steps: int,
+    eps: float,
+    weight_decay: float,
+) -> None:
     """The compiled kernel computes what the module says it computes.
 
     Compared with a tolerance rather than ``torch.equal``: the reference runs
@@ -52,7 +60,7 @@ def test_two_steps_match_the_longhand_arithmetic() -> None:
     """
     torch.manual_seed(0)
     initial = torch.randn(8, 4)
-    gradients = [torch.randn(8, 4), torch.randn(8, 4)]
+    gradients = [torch.randn(8, 4) for _ in range(steps)]
 
     parameter = initial.clone().requires_grad_(True)
     # Eager: this asserts the arithmetic, which is the same either way, and
@@ -62,8 +70,8 @@ def test_two_steps_match_the_longhand_arithmetic() -> None:
         [parameter],
         lr=0.6,
         betas=(0.8, 0.95),
-        eps=0.1,
-        weight_decay=0.3,
+        eps=eps,
+        weight_decay=weight_decay,
         compile=False,
     )
     for gradient in gradients:
@@ -76,8 +84,8 @@ def test_two_steps_match_the_longhand_arithmetic() -> None:
         lr=0.6,
         beta1=0.8,
         beta2=0.95,
-        eps=0.1,
-        weight_decay=0.3,
+        eps=eps,
+        weight_decay=weight_decay,
     )
     torch.testing.assert_close(parameter.detach(), expected, rtol=0, atol=1e-6)
 

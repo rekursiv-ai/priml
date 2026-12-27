@@ -572,8 +572,12 @@ def test_a_recorded_hash_the_replay_misses_is_refused(
         (1, 255, ""),
     ],
 )
+@pytest.mark.parametrize(("world_seed", "python_hash"), [(1, False), (2, True)])
 def test_a_long_records_stride_hashes_are_checked_up_to_its_cut(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    world_seed: int,
+    python_hash: bool,
     index: int,
     limit: int | None,
     message: str,
@@ -582,16 +586,18 @@ def test_a_long_records_stride_hashes_are_checked_up_to_its_cut(
     # last. The stand-in replay's State hash after decision ``t`` is ``t + 7``.
     monkeypatch.setattr(exact, "replay_frames", _stand_in_replay)
     with eager(world=tiny_world):
-        states, _ = replay.reset_world(2)
+        states, _ = replay.reset_world(world_seed)
         initial = int(replay.fnv1a_numba(states.view(np.uint8)))
-        monkeypatch.setattr(
-            replay,
-            "fnv1a_numba",
-            partial(_as_python_int, replay.fnv1a_numba),
-        )
-        # `numpy` reads so small a hash as int64, which beside uint64 widens to float64.
-        assert initial < 2**63
-        record = _long_record(initial)
+        if python_hash:
+            monkeypatch.setattr(
+                replay,
+                "fnv1a_numba",
+                partial(_as_python_int, replay.fnv1a_numba),
+            )
+            # `numpy` reads so small a hash as int64, which beside uint64 widens to
+            # float64.
+            assert initial < 2**63
+        record = _long_record(initial, world_seed=world_seed)
         hashes = record.hashes.clone()
         hashes[index] ^= 1
         damaged = dataclasses.replace(record, hashes=hashes)
@@ -753,13 +759,13 @@ def _as_python_int(
     return int(kernel(data))
 
 
-def _long_record(initial: int) -> Episode:
-    """Return a 300-decision record of world 2 whose hashes the stand-in replay gives."""
+def _long_record(initial: int, *, world_seed: int) -> Episode:
+    """Return a 300-decision record whose hashes the stand-in replay gives."""
     hashes = np.array([initial, 256 + 6, 300 + 6], np.uint64)
     empty = torch.empty(0)
     return Episode(
         receipt=Receipt(
-            world_seed=2,
+            world_seed=world_seed,
             sampling_seed=0,
             initial_state_hash=initial,
             arm=0,

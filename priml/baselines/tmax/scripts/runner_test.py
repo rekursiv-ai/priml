@@ -416,14 +416,18 @@ def test_serialization_refuses_missing_behavior_logprobs() -> None:
         )
 
 
-def test_mocked_orchestration_collects_and_shards_updates(tmp_path: Path) -> None:
+@pytest.mark.parametrize("start_step", [0, 3])
+def test_mocked_orchestration_collects_and_shards_updates(
+    tmp_path: Path,
+    start_step: int,
+) -> None:
     # The fixed-corpus loop collects each update and appends its shard.
     session = testing.session(_api())
     config = RunnerConfig(
         output_dir=tmp_path,
         run_name="mock",
         num_updates=2,
-        start_step=3,
+        start_step=start_step,
         num_prompts=1,
         samples_per_prompt=2,
     )
@@ -439,12 +443,12 @@ def test_mocked_orchestration_collects_and_shards_updates(tmp_path: Path) -> Non
 
     paths = run_updates(config, session, collect_update=collect)
 
-    assert [step for _, _, step in calls] == [3, 4]
+    assert [step for _, _, step in calls] == [start_step, start_step + 1]
     assert all(call[0] is session and call[1] is config for call in calls)
     assert paths == [tmp_path / "mock_rollouts_000000.jsonl"] * 2
     lines = paths[0].read_text(encoding="utf-8").splitlines()
     assert len(lines) == 4
-    assert json.loads(lines[2])["step"] == 4
+    assert json.loads(lines[2])["step"] == start_step + 1
     assert json.loads(lines[2])["tool_mask"] == [1, 0]
 
 

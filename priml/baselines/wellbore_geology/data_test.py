@@ -2232,7 +2232,7 @@ def test_fold_observations_reconstruct_complete_rows_from_printable_inputs(
 def test_queries_and_support_may_come_from_different_splits(tmp_path: Path) -> None:
     write_study_inputs(tmp_path, rows=13)
     shutil.copyfile(
-        tmp_path / "test" / "well2__horizontal_well.csv",
+        tmp_path / "test" / "well3__horizontal_well.csv",
         tmp_path / "test" / "well0__horizontal_well.csv",
     )
     training = load_split(tmp_path / "train")
@@ -2580,7 +2580,7 @@ def test_reference_drift_averages_three_rows_of_its_normal_draws(
     spacing: float,
     window: float,
 ) -> None:
-    depth = (np.arange(9) * spacing).astype(np.float32)
+    depth = (-180 + np.arange(9) * spacing).astype(np.float32)
     well = replace(_peaked_well(), reference_depth=depth)
     reference = np.random.RandomState(7)
     reference.normal(size=2)

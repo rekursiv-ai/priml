@@ -13,7 +13,7 @@ import dataclasses
 import sys
 import time
 
-from treekle import PlainTree, json_loads
+from treekle import PlainTree, from_plain, json_loads
 
 import pytest
 import torch
@@ -134,7 +134,7 @@ def test_evaluate_tallies_every_validation_batch_on_the_device(
     assert tallied == batches
     assert result == {"tallies": 2}
     assert (run["corpus"], run["batches"]) == ("corpora/smoke.json", 2)
-    assert 0 <= cast(float, run["seconds"]) <= time.monotonic() - clock
+    assert 0 <= from_plain(run["seconds"], float) <= time.monotonic() - clock
 
 
 @dataclasses.dataclass(kw_only=True, slots=True)

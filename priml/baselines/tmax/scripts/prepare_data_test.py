@@ -86,8 +86,26 @@ def test_main_stages_the_requested_directories(
     ]
 
 
-def _run_main(monkeypatch: pytest.MonkeyPatch, *flags: str) -> list[tuple[object, ...]]:
-    """Run the CLI with every stage stubbed; return the stages in call order."""
+def test_main_accepts_a_first_run_with_the_real_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _run_main(monkeypatch, f"--base-dir={tmp_path}", stub_verification=False)
+    assert [stage for stage, *_ in calls] == [
+        "checkpoint",
+        "rollouts",
+        "dataset",
+        "upstream",
+        "manifest",
+    ]
+
+
+def _run_main(
+    monkeypatch: pytest.MonkeyPatch,
+    *flags: str,
+    stub_verification: bool = True,
+) -> list[tuple[object, ...]]:
+    """Run the CLI with its stages stubbed; return the stages in call order."""
     calls: list[tuple[object, ...]] = []
 
     def record(stage: str, *paths: Path, **named: Path | None) -> Path:
@@ -96,11 +114,12 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, *flags: str) -> list[tuple[object
 
     for stage in ("checkpoint", "rollouts", "dataset", "upstream"):
         monkeypatch.setattr(prepare_data, f"_stage_{stage}", partial(record, stage))
-    monkeypatch.setattr(
-        prepare_data,
-        "_verify_staged_assets",
-        partial(record, "verify"),
-    )
+    if stub_verification:
+        monkeypatch.setattr(
+            prepare_data,
+            "_verify_staged_assets",
+            partial(record, "verify"),
+        )
     monkeypatch.setattr(prepare_data, "_write_manifest", partial(record, "manifest"))
     monkeypatch.setattr("sys.argv", ["prepare_data", *flags])
     assert prepare_data.main() == 0

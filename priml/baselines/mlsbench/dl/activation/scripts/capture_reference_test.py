@@ -24,6 +24,7 @@ from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
+from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import run_main
 from priml.baselines.mlsbench.dl.vision.testing import (
     Returning,
     ScriptedSides,
@@ -59,9 +60,10 @@ def script_passes(
     *,
     dataset: str = "cifar100",
 ) -> tuple[Batches, Batches]:
-    """Stand in for the script's loaders: one batch per split, keyed by the dataset."""
+    """Stand in for the script's loaders: one batch a split, its media named by dataset."""
     del script
-    return [[{dataset: torch.zeros(2)}]], [[{dataset: torch.zeros(2)}]]
+    batch = {dataset: torch.zeros(2), "label": torch.arange(2)}
+    return [[batch]], [[batch]]
 
 
 def stand_in_settings(
@@ -80,7 +82,8 @@ def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     scripts = {name: object() for name in reference.ACTIVATIONS}
     zero = {"w": torch.zeros(2)}
     lockstep = ({"lockstep/x/loss": torch.zeros(2)}, [zero] * vision_reference.STEPS)
-    batch, moved = {"cifar10": torch.zeros(2)}, {"cifar10": torch.ones(2)}
+    batch = {"cifar10": torch.zeros(2), "label": torch.arange(2)}
+    moved = {"cifar10": torch.ones(2), "label": torch.arange(2)}
     sides = ScriptedSides(
         {
             upstream.variants: Returning(scripts),
@@ -184,24 +187,15 @@ def test_the_setting_comparison_runs_resnet20_alike_in_both_modes() -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_root})
-    out = tmp_path / "out"
-    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {"clone"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
-
-
-def captured_root(
-    root: Path,
-    scratch: Path,
-    *,
-    sides: object,
-) -> vision_reference.Captured:
-    """Stand in for the capture: a value and a setting's, both keyed by the root."""
-    del scratch, sides
-    record = {root.name: torch.zeros(2), f"settings/{root.name}": torch.ones(2)}
-    return vision_reference.Captured(record=record, sites={}, report=[])
+    record = {"x": torch.zeros(2), "settings/x": torch.ones(2)}
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
 
 
 def test_help_describes_this_capture() -> None:

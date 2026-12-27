@@ -746,6 +746,8 @@ def test_invalid_recipe_family_and_comparison_declarations_fail() -> None:
     ],
 )
 def test_a_study_refuses_an_invalid_recipe(recipe: ObservedRecipe.Config) -> None:
+    with pytest.raises(ValueError, match="Recipes"):
+        recipe.make()
     cfg = _small_study()
     cfg.recipes.append(recipe)
     with pytest.raises(ValueError, match="Recipes"):

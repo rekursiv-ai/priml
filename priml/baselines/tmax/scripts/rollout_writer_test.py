@@ -385,16 +385,23 @@ def test_the_first_update_creates_the_run_directory(
 
 
 @pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    ("size", "shards"),
+    [(2, (0, 1, 2)), (3, (0, 0, 1))],
+    ids=["exactly-full", "overfull"],
+)
 def test_a_full_shard_rolls_over_to_the_next_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
+    size: int,
+    shards: tuple[int, ...],
     resume: bool,
 ) -> None:
     """The shard follows the samples already staged, by this run or an earlier one."""
-    monkeypatch.setattr(rollout_writer, "ROLLOUT_SHARD_SIZE", 3)
+    monkeypatch.setattr(rollout_writer, "ROLLOUT_SHARD_SIZE", size)
     writer = RolloutWriter(tmp_path, "mock")
-    for step, shard in enumerate((0, 0, 1)):
+    for step, shard in enumerate(shards):
         assert writer.write(step, _records(step)) == _shard(tmp_path, shard)
         if resume:
             writer = RolloutWriter(tmp_path, "mock")

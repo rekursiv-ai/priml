@@ -205,6 +205,12 @@ def test_a_rotation_of_a_square_image_matches_pillow(angle: float) -> None:
     assert_pillow(lambda x: ops.rotate(x, angle), lambda p: p.rotate(angle), square())
 
 
+@pytest.mark.parametrize("angle", [90.0, 270.0])
+def test_a_quarter_turn_of_an_odd_sided_square_matches_pillow(angle: float) -> None:
+    odd = image()[:, :HEIGHT, :HEIGHT]
+    assert_pillow(lambda x: ops.rotate(x, angle), lambda p: p.rotate(angle), odd)
+
+
 @pytest.mark.parametrize(
     "matrix",
     [

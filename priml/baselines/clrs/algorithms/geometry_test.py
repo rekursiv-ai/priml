@@ -67,15 +67,19 @@ def _meet(points: list[tuple[int, int]]) -> bool:
     )
 
 
-def test_segments_intersect_agrees_with_exact_parameters_on_a_grid() -> None:
+# Undivided, no cross product falls between 0 and 1; divided by 4, none reaches 1. A
+# wrong threshold on either side needs its own grid.
+@pytest.mark.parametrize("divisor", [1, 4])
+def test_segments_intersect_agrees_with_exact_parameters_on_a_grid(
+    divisor: int,
+) -> None:
     # Every crossing, touch, overlap, and degenerate point on a 3 x 3 grid,
     # sampled: each sign case of the orientation test is met many times.
     rng = np.random.RandomState(0)
     for _ in range(400):
         xs, ys = rng.randint(3, size=4), rng.randint(3, size=4)
         points = [(xs.item(k), ys.item(k)) for k in range(4)]
-        # Unscaled, no cross product falls between 0 and 1, hiding a wrong threshold.
-        probes = geometry.segments_intersect(xs / 4, ys / 4)
+        probes = geometry.segments_intersect(xs / divisor, ys / divisor)
         assert probes.final["intersect"].tolist() == int(_meet(points)), points
 
 

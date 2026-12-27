@@ -15,6 +15,7 @@ import functools
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import run_main
 from priml.baselines.mlsbench.dl.vision.testing import (
     Keyed,
     Returning,
@@ -235,27 +236,18 @@ def test_compare_full_size_names_the_setting_of_each_differing_tensor() -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_from})
-    root, out = tmp_path / "root", tmp_path / "out"
-    argv = ["--root", str(root), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {f"{root}/True"}
-    assert (out / "reference_sites.txt").read_text() == "port a@b.py:c 2\n"
-
-
-def captured_from(
-    root: Path,
-    scratch: Path,
-    *,
-    sides: CaptureSides,
-) -> vision_reference.Captured:
-    """Stand in for the capture: a value named by the root and if scratch exists."""
-    del sides
-    return vision_reference.Captured(
-        record={f"{root}/{scratch.is_dir()}": torch.zeros(2)},
-        sites={"port": {"a@b.py:c": 2}},
-        report=[],
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(
+            record={"x": torch.zeros(2)},
+            sites={"port": {"a@b.py:c": 2}},
+            report=[],
+        ),
+        directory=tmp_path,
     )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert (out / "reference_sites.txt").read_text() == "port a@b.py:c 2\n"
 
 
 def test_help_describes_this_capture() -> None:

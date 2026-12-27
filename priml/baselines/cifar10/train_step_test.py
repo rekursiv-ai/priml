@@ -215,7 +215,12 @@ def test_an_arbitrary_callable_serves_as_a_schedule() -> None:
     """A schedule is injected, so it need not come from the library at all."""
     config = tiny_step()
     config.warmup_fraction = 0.0
-    config.schedule = PartialConfig(_constant_half)
+
+    def constant_half(progress: float) -> float:
+        del progress
+        return 0.5
+
+    config.schedule = PartialConfig(constant_half)
     step = config.make()
     step.train_step(**tiny_batch())
     group = cast(dict[str, float], step.optimizer.param_groups[0])

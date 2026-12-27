@@ -432,14 +432,15 @@ def test_a_stopped_run_records_the_initial_state_and_no_update(tmp_path: Path) -
 
 
 def test_the_lockstep_record_has_the_ports_keys_and_dtypes(tmp_path: Path) -> None:
-    script = scripts(tmp_path)["generalized_ce"]
-    record, states = upstream.upstream_lockstep(script, "generalized_ce")
-    assert {k: v.dtype for k, v in record.items()} == {
-        k: v.dtype
-        for k, v in read_tensors(DATA / "reference.pt").items()
-        if k.startswith("lockstep/generalized_ce/")
-    }
-    assert len(states) == 2
+    variants = scripts(tmp_path)
+    for name in ("generalized_ce", "bootstrap"):
+        record, states = upstream.upstream_lockstep(variants[name], name)
+        assert {k: v.dtype for k, v in record.items()} == {
+            k: v.dtype
+            for k, v in read_tensors(DATA / "reference.pt").items()
+            if k.startswith(f"lockstep/{name}/")
+        }
+        assert len(states) == 2
 
 
 def test_the_lockstep_metrics_end_in_the_robustness_mean(tmp_path: Path) -> None:

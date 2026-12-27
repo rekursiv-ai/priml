@@ -116,8 +116,8 @@ def test_nlls_compute_in_the_logits_dtype(dtype: torch.dtype) -> None:
 
 def test_modality_loss_sums_modality_means_and_z_loss() -> None:
     action = Nll(
-        nll=torch.tensor([1.0, 3.0, math.inf]),
-        logz_sq=torch.tensor([4.0, 4.0, math.inf]),
+        nll=torch.tensor([1.0, 3.0, 100.0, math.inf]),
+        logz_sq=torch.tensor([4.0, 4.0, 9.0, math.inf]),
     )
     board = Nll(
         nll=torch.tensor([[2.0, 2.0, 2.0], [7.0, 7.0, 7.0]]),
@@ -125,7 +125,7 @@ def test_modality_loss_sums_modality_means_and_z_loss() -> None:
     )
     loss = modality_loss(
         {
-            "action": (action, torch.tensor([True, True, False])),
+            "action": (action, torch.tensor([True, True, False, False])),
             "board": (board, torch.tensor([[True] * 3, [False] * 3])),
         },
         z_loss=0.5,

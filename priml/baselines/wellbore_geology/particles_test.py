@@ -1248,12 +1248,17 @@ def test_each_tracking_and_emission_constant_reaches_the_record(name: str) -> No
     assert any(not np.array_equal(wanted[key], actual[key]) for key in wanted)
 
 
-def test_fewer_seed_runs_than_profiles_skip_the_unallocated_profiles() -> None:
+@pytest.mark.parametrize("order", ["shipped", "reversed"])
+def test_fewer_seed_runs_than_profiles_skip_the_unallocated_profiles(
+    order: str,
+) -> None:
     config = _small_prior()
     config.seeds = 2
-    config.profiles.reverse()
+    if order == "reversed":
+        config.profiles.reverse()
     record = config.make()(suffix_particle_well(64), has_target=False)
     for name in PROBABILITIES:
+        assert record[name].shape == (8, 7)
         mass = record[name].astype(np.float32).sum(axis=1)
         np.testing.assert_allclose(mass, [1, 1, 1, *[0] * 5], atol=1e-6)
 

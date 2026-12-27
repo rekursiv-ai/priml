@@ -195,6 +195,13 @@ def test_the_zero_term_is_on_the_logits_device() -> None:
     assert zero.device.type == "meta"
 
 
+def test_a_regularizer_that_returns_is_reported(tmp_path: Path) -> None:
+    root = clone(tmp_path)
+    script = root / upstream.PRISTINE
+    script.write_text(script.read_text().replace("raise NotImplementedError(", "("))
+    assert not upstream.pristine_raises(root)
+
+
 def test_a_regularizer_that_computes_from_all_it_is_given_is_reported(
     tmp_path: Path,
 ) -> None:
@@ -311,6 +318,7 @@ def test_lockstep_adds_the_term_to_cross_entropy(tmp_path: Path, name: str) -> N
     trace = traced(root)
     record, states = upstream.upstream_lockstep(variants[name], name, trace)
     regularization = record[f"lockstep/{name}/regularization"]
+    assert record[f"lockstep/{name}/loss"].shape == (reference.STEPS,)
     for index in range(reference.STEPS):
         torch.testing.assert_close(
             record[f"lockstep/{name}/loss"][index],
@@ -420,7 +428,7 @@ def test_the_record_holds_every_regularizer_and_the_recipe(tmp_path: Path) -> No
     assert record["schedule/lr"].shape == (200,)
     assert record["optimizer/settings"].shape == (len(reference.HYPERPARAMETERS),)
     assert "lockstep/zero/probe" in record
-    assert record["draws/exp000"] is trace.draws
+    assert torch.equal(record["draws/exp000"], trace.draws)
     assert record["best/accuracy"].dtype == torch.float64
     assert record["best/accuracy"].item() == trace.best
 

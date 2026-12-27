@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, cast
 
 import contextlib
+import inspect
 import io
 
 from priml.baselines.mlsbench.dl.vision.sides import RunSides
@@ -32,7 +33,8 @@ class ScriptedSides:
     """Runs a capture's steps as scripted: each stand-in in place of its step.
 
     A step with no stand-in runs itself, so a test scripts only the runs it
-    keeps out of the capture.
+    keeps out of the capture. A stand-in may accept any call, so the call is
+    held to the step's own signature, and a runner handed on must be this one.
 
     Args:
       stand_ins: Each scripted step to the callable run in its place, on the
@@ -53,10 +55,20 @@ class ScriptedSides:
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> T:
-        """Run ``step``'s stand-in, or ``step`` when it has none."""
+        """Run ``step``'s stand-in, or ``step`` when it has none.
+
+        Raises:
+          TypeError: A scripted step is called as its own signature refuses.
+          ValueError: A step is handed another runner than this one; holds both.
+
+        """
+        runner = kwargs.get("sides", self)
+        if runner is not self:
+            raise ValueError(step, runner)
         stand_in = self.stand_ins.get(step)
         if stand_in is None:
             return step(*args, **kwargs)
+        inspect.signature(step).bind(*args, **kwargs)
         return cast(T, stand_in(*args, **kwargs))
 
     def replacing(

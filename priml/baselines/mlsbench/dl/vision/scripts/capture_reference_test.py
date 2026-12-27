@@ -28,11 +28,12 @@ from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from priml.baselines.mlsbench.dl.vision.data import Cifar100Data
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
     from priml.baselines.mlsbench.dl.vision.sides import CaptureSides
+    from priml.baselines.mlsbench.dl.vision.testing import CaptureMain
     from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
 
 
@@ -480,6 +481,33 @@ def test_compare_task_settings_joins_each_variant_and_each_non_cifar100_loader(
     ]
 
 
+def test_compare_task_settings_runs_the_initialized_shallowest_network_by_default(
+    clone: Path,
+    tmp_path: Path,
+) -> None:
+    pristine = upstream.load_script(clone / upstream.PRISTINE)
+    setting = reference.SETTINGS["resnet110-cifar100"]
+    record, _ = capture_reference.compare_task_settings(
+        {"a": pristine},
+        {"resnet110-cifar100": {"a": setting.experiment}},
+        tmp_path,
+        pristine="a",
+        sides=ScriptedSides(
+            {
+                capture_reference.compare_setting: Returning(list[str]()),
+                reference.task_settings_record: Returning(dict[str, torch.Tensor]()),
+            },
+        ),
+    )
+    expected = upstream.tiny_setting_record(
+        pristine,
+        setting.arch,
+        "resnet110-cifar100/a",
+        build=upstream.initialized_tiny,
+    )
+    assert mismatches(expected, record) == []
+
+
 def edited_scripts(
     root: Path,
     scratch: Path,
@@ -761,39 +789,77 @@ def test_the_split_and_site_writers_place_each_value_in_its_golden(
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_pipelines})
-    out = tmp_path / "out"
-    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {"clone"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
+    keys = [
+        "x",
+        "settings/x",
+        "transform/train",
+        "transform/test",
+        "transform/fmnist/train",
+        "transform/fmnist/test",
+    ]
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        reference.Captured(
+            record=dict.fromkeys(keys, torch.zeros(2)),
+            sites={},
+            report=[],
+        ),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
     assert read_tensors(out / "reference_test_pipeline.pt").keys() == {"transform/test"}
 
 
-def captured_clone(
+def run_main(
+    main: CaptureMain,
+    capture: Callable[..., reference.Captured],
+    captured: reference.Captured,
+    *,
+    directory: Path,
+    argv: Sequence[str] = (),
+    **options: object,
+) -> Path:
+    """Run a capture's ``main`` with ``captured`` as its result; return ``--out``.
+
+    ``main`` must hand the capture its whole ``--root``, ``options`` and a
+    directory outside ``--out`` that lasts only as long as the run;
+    ``ScriptedSides`` holds it to its own runner.
+    """
+    handed: list[dict[str, object]] = []
+    scratches: list[Path] = []
+    stand_in = partial(
+        given_result,
+        captured=captured,
+        handed=handed,
+        scratches=scratches,
+    )
+    root, out = directory / "clone", directory / "out"
+    given = ["--root", str(root), "--out", str(out), *argv]
+    assert main(given, sides=ScriptedSides({capture: stand_in})) == 0
+    assert handed == [{"root": root, **options}]
+    (scratch,) = scratches
+    assert not scratch.is_relative_to(out)
+    assert not scratch.exists()
+    return out
+
+
+def given_result(
     root: Path,
     scratch: Path,
     *,
     sides: CaptureSides,
+    captured: reference.Captured,
+    handed: list[dict[str, object]],
+    scratches: list[Path],
+    **options: object,
 ) -> reference.Captured:
-    """Stand in for a capture: a value and a setting's, both keyed by the clone."""
-    value = sides(signature, root.name)
-    record = {root.name: value, f"settings/{root.name}": value}
-    written = after_writing(scratch, value=record)
-    return reference.Captured(record=written, sites={}, report=[])
-
-
-def captured_pipelines(
-    root: Path,
-    scratch: Path,
-    *,
-    sides: CaptureSides,
-) -> reference.Captured:
-    """Stand in for the capture: the clone's values and the four image pipelines."""
-    captured = captured_clone(root, scratch, sides=sides)
-    for pipeline in ("train", "test", "fmnist/train", "fmnist/test"):
-        captured.record[f"transform/{pipeline}"] = torch.zeros(2)
-    return captured
+    """Stand in for a capture: note what it is handed, and write to ``scratch``."""
+    del sides
+    handed.append({"root": root, **options})
+    scratches.append(scratch)
+    return after_writing(scratch, value=captured)
 
 
 def test_help_describes_the_command(capsys: pytest.CaptureFixture[str]) -> None:

@@ -522,7 +522,10 @@ def test_incomplete_original_metadata_is_rejected(
 ) -> None:
     metadata, _ = _observations(repeat=0, particle=False, names=())
     metadata[0][field] = np.zeros(3, dtype=np.float32)
-    with pytest.raises(ValueError, match="lengths differ"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Original prediction (metadata|sidecar) lengths differ\.$",
+    ):
         _small_builder().make()(
             np.zeros((2, 6), dtype=np.float32),
             metadata=metadata,
@@ -554,7 +557,10 @@ def test_repeat_aggregation_requires_the_declared_complete_row_multiplicity() ->
         include_target=True,
     )
     for repeats in (1, 3):
-        with pytest.raises(ValueError, match="repeat count"):
+        with pytest.raises(
+            ValueError,
+            match=r"^Every OOF row must have the configured repeat count\.$",
+        ):
             builder.average_repeats([table, table], curves={}, repeats=repeats)
     with pytest.raises(
         ValueError,

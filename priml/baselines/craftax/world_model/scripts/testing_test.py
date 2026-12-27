@@ -121,7 +121,8 @@ def test_the_allocator_reports_fixed_sizes_and_records_each_call() -> None:
 def test_cpu_torch_maps_cuda_to_the_cpu_and_records_compiles() -> None:
     fake = CpuTorch()
     assert fake.device("cuda") == torch.device("cpu")
-    assert fake.device("meta") == torch.device("meta")
+    for other in ("meta", "mps"):
+        assert fake.device(other) == torch.device(other)
     assert fake.compile(sum, fullgraph=True) is sum
     assert fake.compiled == [{"fullgraph": True}]
     assert torch.equal(

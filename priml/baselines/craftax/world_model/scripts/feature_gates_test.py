@@ -311,9 +311,12 @@ def test_attention_gap_asks_two_queries_a_row_even_of_an_empty_cache(
         assert seqused.tolist() == [2, 2, 2]
 
 
+@pytest.mark.parametrize(("rows", "refilled"), [(2, 1), (5, 2)])
 def test_time_step_divides_the_replays_and_shares_the_reprefill(
     source: WorldModelFeature,
     monkeypatch: pytest.MonkeyPatch,
+    rows: int,
+    refilled: int,
 ) -> None:
     fake = _install(monkeypatch)
     monkeypatch.setattr(feature_gates, "time", Clock(itertools.count(7.0, 0.5)))
@@ -325,17 +328,17 @@ def test_time_step_divides_the_replays_and_shares_the_reprefill(
         partialmethod(_counted_reprefill, original, reprefills),
     )
     frame = decode(*(part[0, 0] for part in _frames(1, 1)[:2]))
-    timing = time_step(source, rows=5, frame=frame)
+    timing = time_step(source, rows=rows, frame=frame)
     assert timing == {
-        "rows": 5.0,
+        "rows": rows,
         "fill_before": 3 * T_MAX // 4,
         "step_ms": 0.25,
-        "reprefill_rows": 2.0,
+        "reprefill_rows": refilled,
         "reprefill_ms": 500.0,
         "reprefill_share_of_a_block": 500 / (500 + HOOK * 0.25),
     }
     assert fake.cuda.replays == 1 + 32
-    assert reprefills == [2, 2]
+    assert reprefills == [refilled] * 2
 
 
 def test_main_refuses_an_unknown_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -351,11 +354,13 @@ def test_help_shows_what_the_program_does() -> None:
     assert "exec uv" not in text
 
 
+@pytest.mark.parametrize("after", [1, 2])
 @pytest.mark.parametrize("attention", ["fa4", "masked"])
 def test_main_writes_every_gate_and_exits_as_they_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     attention: str,
+    after: int,
 ) -> None:
     fake = _install(monkeypatch)
     asked = mock.Mock(wraps=fake.device)
@@ -379,7 +384,7 @@ def test_main_writes_every_gate_and_exits_as_they_pass(
             "feature_gates.py",
             *(str(checkpoint), str(corpus), str(output)),
             *("--experiment", "exp.smoke", "--override", "a=1"),
-            *("--episodes", "1", "--decisions", "10", "--replicate", "2"),
+            *("--episodes", "1", "--decisions", str(8 + after), "--replicate", "2"),
             *("--hook", str(HOOK), "--t-max", str(T_MAX), "--layers", "2"),
             *("--attention", attention, "--timing-rows", "3", "--compile"),
         ],
@@ -398,9 +403,9 @@ def test_main_writes_every_gate_and_exits_as_they_pass(
     assert report["reprefill_step"] == 2 * HOOK
     g2a = from_plain(report["g2a"], dict[str, dict[str, float]])
     assert list(g2a) == ["all", "before_reprefill", "after_reprefill"]
-    assert g2a["all"]["points"] == 2 * 10
+    assert g2a["all"]["points"] == 2 * (8 + after)
     assert g2a["before_reprefill"]["points"] == 2 * 8
-    assert g2a["after_reprefill"]["points"] == 2 * 2
+    assert g2a["after_reprefill"]["points"] == 2 * after
     assert g2a["all"]["argmax_agree"] == 1
     g2c = from_plain(report["g2c"], dict[str, float])
     assert (g2c["kernel_vs_sdpa"] == 0) is (attention == "masked")

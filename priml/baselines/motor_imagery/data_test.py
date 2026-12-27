@@ -59,11 +59,12 @@ def test_window_alignment_retains_trial_ids_and_short_test_padding() -> None:
     trial = np.arange(21, dtype=np.float64).reshape(7, 3)
     actual = processor.windows(trial, pad_short=False)
     assert np.array_equal(actual, np.stack([trial[:5].T, trial[2:].T]))
-    short = processor.windows(trial[:4], pad_short=True)
-    assert np.array_equal(short[0, :, :4], trial[:4].T)
-    assert short.shape == (1, 3, 5)
-    assert not short[0, :, 4:].any()
-    assert processor.windows(trial[:4], pad_short=False).shape == (0, 3, 5)
+    for rows in (3, 4):
+        short = processor.windows(trial[:rows], pad_short=True)
+        assert np.array_equal(short[0, :, :rows], trial[:rows].T)
+        assert short.shape == (1, 3, 5)
+        assert not short[0, :, rows:].any()
+        assert processor.windows(trial[:rows], pad_short=False).shape == (0, 3, 5)
 
 
 def test_subject_split_keeps_every_window_of_a_person_together() -> None:
@@ -99,6 +100,8 @@ def test_submission_refuses_a_value_that_is_no_probability(
     output = tmp_path / "submission.csv"
     with pytest.raises(ValueError, match="finite"):
         write_submission(output, probabilities=[0.5, probability], expected_rows=2)
+    with pytest.raises(ValueError, match="finite"):
+        write_submission(output, probabilities=[probability], expected_rows=1)
     assert not output.exists()
 
 
@@ -472,6 +475,9 @@ def test_cpu_storage_rejects_a_trial_without_materialized_values() -> None:
 @pytest.mark.parametrize("field", ["window_size", "window_step"])
 def test_window_geometry_must_advance(field: str) -> None:
     cfg = Preprocessing.Config()
+    setattr(cfg, field, 0)
+    with pytest.raises(ValueError, match="positive"):
+        cfg.make()
     cfg.window_size = cfg.window_step = 1
     setattr(cfg, field, 0)
     with pytest.raises(ValueError, match="positive"):

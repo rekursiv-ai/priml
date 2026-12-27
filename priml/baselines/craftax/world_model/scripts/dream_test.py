@@ -155,6 +155,7 @@ def test_main_reports_both_sides_and_the_runs_settings(
     assert isinstance(seconds, float)
     assert 0 < seconds < 60
     assert run.pop("decisions_per_second") == 6 / seconds
+    assert from_plain(run.pop("decisions_generated"), int) == 6
     assert run == {
         "checkpoint": str(tmp_path / "step.pt"),
         "experiment": experiment,
@@ -166,7 +167,6 @@ def test_main_reports_both_sides_and_the_runs_settings(
         "device": "cpu",
         "dtype": "torch.float32",
         "t_max": t_g,
-        "decisions_generated": 6,
     }
 
 

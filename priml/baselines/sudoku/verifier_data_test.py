@@ -273,15 +273,18 @@ def test_verifier_data_streams_seeded_epochs_with_contradictions(
     data = cfg.make()
     assert data.device == torch.device("cpu")
     epochs = [data.train_dataloader() for _ in range(3)]
+    first_candidates: list[Tensor] = []
     for epoch, loader in enumerate(epochs):
         assert len(loader) == 2
         generator = torch.Generator().manual_seed(cfg.seed + epoch)
         batches = list(loader)
         assert len(batches) == 2
+        first_candidates.append(batches[0]["candidate"])
         for batch in batches:
             expected = data.generate_batch(generator)
             assert batch["puzzle"].shape == (10, 81)
             assert torch.equal(batch["candidate"], expected["candidate"])
+    assert not torch.equal(first_candidates[0], first_candidates[1])
 
 
 def test_a_batch_orders_its_strata_and_labels_them_exactly(tmp_path: Path) -> None:

@@ -216,13 +216,20 @@ def test_a_decode_step_casts_its_model() -> None:
     assert {p.dtype for p in cfg.make().parameters()} == {torch.float16}
 
 
-def test_decode_cost_traces_each_step_at_its_context() -> None:
+@pytest.mark.parametrize(
+    ("num_decode_steps", "dtype"),
+    [(NUM_DECODE_STEPS, torch.float32), (4, torch.bfloat16)],
+)
+def test_decode_cost_traces_each_step_at_its_context(
+    num_decode_steps: int,
+    dtype: torch.dtype,
+) -> None:
     """The report extrapolates from two traced contexts, in the model's dtype."""
     cfg = tiny_benchmark()
-    cfg.num_decode_steps, cfg.dtype = 4, torch.bfloat16
+    cfg.num_decode_steps, cfg.dtype = num_decode_steps, dtype
     bench = cfg.make()
     report = bench.measure()
-    step = DecodeStep.Config(model=bench.config.model, dtype=torch.bfloat16)
+    step = DecodeStep.Config(model=bench.config.model, dtype=dtype)
     token = report.tokens[:, -1:]
     traced = [
         cost(

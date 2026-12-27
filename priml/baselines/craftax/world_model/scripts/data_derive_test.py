@@ -330,7 +330,12 @@ def test_a_larger_draw_extends_a_smaller_one(tmp_path: Path) -> None:
     assert large[: len(small)] == small
 
 
-def test_each_branch_of_a_world_is_ranked_by_itself(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("shard_decisions", "shards"), [(8, [8] * 6), (100, [48])])
+def test_each_branch_of_a_world_is_ranked_by_itself(
+    tmp_path: Path,
+    shard_decisions: int,
+    shards: list[int],
+) -> None:
     directory = shard_directory(tmp_path / "src", split=TRAIN, arm=0, worker=0)
     directory.mkdir(parents=True)
     parent = _episode(4, seed=100, arm=0, split=TRAIN)
@@ -354,9 +359,9 @@ def test_each_branch_of_a_world_is_ranked_by_itself(tmp_path: Path) -> None:
             shares=(1, 0, 0, 0),
             max_decisions=0,
             seed=seed,
-            shard_decisions=8,
+            shard_decisions=shard_decisions,
         )
-        assert [line.decisions for _, line in entries] == [8] * 6
+        assert [line.decisions for _, line in entries] == shards
         episodes = _episodes(entries)[0]
         drawn = ["branch" in e.summary for e in episodes]
         assert drawn.count(True) == 6

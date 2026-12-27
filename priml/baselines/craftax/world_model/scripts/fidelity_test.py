@@ -827,9 +827,11 @@ def test_flatten_keeps_numbers_under_slash_joined_keys() -> None:
     assert flat == {"a/b": 1.0, "a/e/f": 2.0}
 
 
+@pytest.mark.parametrize("decisions", [1, 3])
 def test_measure_reports_every_part_on_a_tiny_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    decisions: int,
 ) -> None:
     without_decoding(monkeypatch, fidelity)
     corpus = validation_corpus(
@@ -845,7 +847,7 @@ def test_measure_reports_every_part_on_a_tiny_model(
         decisions=4,
         real_episodes=2,
         prefix=2,
-        continuation=1,
+        continuation=decisions,
         seed=5,
         resamples=4,
     )

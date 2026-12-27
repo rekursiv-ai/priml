@@ -306,6 +306,7 @@ def test_the_settings_golden_bites_on_one_ulp() -> None:
     bumped = expected[loss].clone()
     bumped[1] = torch.nextafter(bumped[1], torch.tensor(torch.inf))
     port = reference.setting_lockstep_record(key)
+    assert_exact(stored_settings(loss.removesuffix("loss")), port)
     assert mismatches({loss: bumped}, {loss: port[loss]}) == [f"{loss}: 1/2 differ"]
 
 

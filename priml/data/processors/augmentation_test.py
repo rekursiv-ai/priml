@@ -927,21 +927,38 @@ def test_mixup_cutmix_reads_media_tensor_by_default() -> None:
     ],
     ids=["list", "int32", "uint8"],
 )
+@pytest.mark.parametrize(
+    ("switch_prob", "kept"),
+    [(0.0, 0.75), (1.0, 0.8)],
+    ids=["mixup", "cutmix"],
+)
 def test_mixup_cutmix_mixes_labels_of_any_integer_type(
     monkeypatch: pytest.MonkeyPatch,
     labels: Tensor | list[int],
+    switch_prob: float,
+    kept: float,
 ) -> None:
+    def draw_center(low: int, high: int) -> int:
+        del low, high
+        return 2
+
     monkeypatch.setattr(torch, "randperm", _swap_pair)
     monkeypatch.setattr(random, "betavariate", _constant_draw(0.75))
+    # Cutmix then pastes a 2x2 box, which leaves 16 of the 20 pixels.
+    monkeypatch.setattr(random, "randint", draw_center)
     batch: MixupCutmix.Input = {
         "media_tensor": torch.zeros(2, 3, 4, 5),
         "label": labels,
     }
-    config = MixupCutmix.Config(num_classes=2, label_smoothing=0.0, switch_prob=0.0)
+    config = MixupCutmix.Config(
+        num_classes=2,
+        label_smoothing=0.0,
+        switch_prob=switch_prob,
+    )
 
     _, label = _mixed(next(iter(config.make()(iter([batch])))))
 
-    assert torch.equal(label, torch.tensor([[0.75, 0.25], [0.25, 0.75]]))
+    assert torch.equal(label, torch.tensor([[kept, 1 - kept], [1 - kept, kept]]))
 
 
 @pytest.mark.gpu_torch_cuda

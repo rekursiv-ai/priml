@@ -662,6 +662,7 @@ def test_the_lockstep_records_each_updates_loss_and_state(tmp_path: Path) -> Non
     trace = upstream.trace_driver(script, reference.FIRST)
     record, states = upstream.lockstep(script, trace)
     assert record.keys() == reference.lockstep_record().keys()
+    assert record["lockstep/loss"].shape == (vision_reference.STEPS,)
     assert record["lockstep/logits"].shape == record["lockstep/probe"].shape
     assert record["lockstep/probe"].shape[-1] == vision_reference.CLASSES
     for index, loss in enumerate(record["lockstep/loss"]):

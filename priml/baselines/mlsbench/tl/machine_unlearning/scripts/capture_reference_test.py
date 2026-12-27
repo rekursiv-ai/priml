@@ -16,8 +16,8 @@ from torch import Tensor
 import torch
 
 from priml.baselines.mlsbench.dl.vision.reference import Captured
+from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import run_main
 from priml.baselines.mlsbench.dl.vision.testing import (
-    Keyed,
     Returning,
     ScriptedSides,
     help_text,
@@ -60,9 +60,14 @@ def method_lockstep(
     script: upstream.Driver,
     module: upstream.MethodModule,
     name: str,
+    *,
+    harnesses: list[upstream.Driver],
 ) -> tuple[dict[str, torch.Tensor], list[dict[str, torch.Tensor]]]:
-    """Stand in for the harness's lockstep: one probe, a state per update and teacher."""
-    del script
+    """Stand in for the harness's lockstep: one probe, a state per update and teacher.
+
+    Adds the harness it is given to ``harnesses``.
+    """
+    harnesses.append(script)
     teachers = int(hasattr(module.UnlearningMethod(), "teacher"))
     states = [state(0)] * (len(reference.SCHEDULE) + teachers)
     return {f"methods/{name}/probe": torch.zeros(2)}, states
@@ -87,6 +92,14 @@ def full_forward_differs(script: object, key: str, *, sides: object) -> list[str
     return [f"full/{key}/train: {script} differs"]
 
 
+def port_recipe(
+    *,
+    sides: CaptureSides,
+) -> tuple[dict[str, Tensor], dict[str, dict[str, Tensor]]]:
+    """Stand in for the port's record: its recipe, and a state per setting."""
+    return sides(reference.recipe_record), dict.fromkeys(reference.SETTINGS, state(0))
+
+
 def test_capture_runs_every_harness_comparison_against_the_port(tmp_path: Path) -> None:
     root = tmp_path / "clone"
     write_clone(root)
@@ -94,24 +107,30 @@ def test_capture_runs_every_harness_comparison_against_the_port(tmp_path: Path) 
     scratch.mkdir()
     no_values: dict[str, Tensor] = {}
     driver = upstream.driver(root)
+    harnesses: list[upstream.Driver] = []
     sides = ScriptedSides(
         {
             upstream.driver: {root: driver}.__getitem__,
             reference.method_lockstep: port_method_lockstep,
             reference.port_main: port_main_in,
-            reference.port_record: Returning(
-                (no_values, dict.fromkeys(reference.SETTINGS, no_values)),
-            ),
+            reference.port_record: port_recipe,
+            reference.recipe_record: Returning(no_values),
             upstream.upstream_main: drawing_main,
-            upstream.upstream_method_lockstep: method_lockstep,
+            upstream.upstream_method_lockstep: functools.partial(
+                method_lockstep,
+                harnesses=harnesses,
+            ),
             capture_reference.compare_full_forward: full_forward_differs,
         },
     )
     captured = capture_reference.capture(root, scratch, sides=sides)
     variants = list(reference.VARIANTS)
-    assert {f"full/{key}/train: {driver} differs" for key in reference.SETTINGS} <= set(
-        captured.report,
-    )
+    assert len(harnesses) == len(variants)
+    assert all(harness is driver for harness in harnesses)
+    differs = f"/train: {driver} differs"
+    assert [line for line in captured.report if line.endswith(differs)] == [
+        f"full/{key}{differs}" for key in reference.SETTINGS
+    ]
     assert {k.split("/")[0] for k in captured.record} == {
         "recipe",
         "split",
@@ -257,17 +276,14 @@ def test_the_golden_holds_every_value(tmp_path: Path) -> None:
 def test_main_captures_the_root_it_is_given_and_writes_the_golden(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_from})
-    root, out = tmp_path / "root", tmp_path / "out"
-    argv = ["--root", str(root), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {f"x/{root}/True"}
-
-
-def captured_from(root: Path, scratch: Path, *, sides: CaptureSides) -> Captured:
-    """Stand in for the capture: a value named by the root and if scratch exists."""
-    del sides
-    return Captured(record=Keyed("x")(root, scratch.is_dir()), sites={}, report=[])
+    record = {"x": torch.zeros(2), "settings/y": torch.ones(2)}
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == record.keys()
 
 
 def test_help_describes_this_capture() -> None:

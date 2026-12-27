@@ -348,7 +348,10 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
     with pytest.raises(ValueError, match="requires its SHA256 pin"):
         wrong.make()
     wrong.sha256, wrong.model = pinned.sha256, tiny_fpnet()
-    with pytest.raises(ValueError, match=r"architecture 'dreams_fp' for FPNet\.Config"):
+    with pytest.raises(
+        ValueError,
+        match=r"Unknown neural checkpoint architecture 'dreams_fp' for FPNet\.Config",
+    ):
         wrong.make()
     declared = pinned.model
     assert isinstance(declared, DreamsFP.Config)
@@ -498,7 +501,9 @@ def test_dreams_precision_recipe_preserves_training_only_under_bfloat16(
     attention = block.attn
     assert isinstance(attention, DreamAttention.Config)
     attention.precision.dtype = torch.float32 if expected else None
-    assert config.make().dtype_autocast is dtype
+    loaded = config.make()
+    assert isinstance(loaded.model, DreamsFP)
+    assert loaded.dtype_autocast is dtype
     attention.precision.dtype = None if expected else torch.float32
     with pytest.raises(ValueError, match="attention precision"):
         config.make()

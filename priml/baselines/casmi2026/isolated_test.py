@@ -351,6 +351,10 @@ def test_structures_without_an_element_graph_are_absent_not_empty(
     table = AnalogTable(directory)
     assert table.row(0).graph is None
     assert table.row(1).graph is not None
+    np.save(directory / "graph_bond_off.npy", np.array([0, 2, 2]))
+    bondless = AnalogTable(directory).row(1).graph
+    assert bondless is not None
+    assert bondless.bonds.shape == (0, 2)
 
 
 def _write_graphs(

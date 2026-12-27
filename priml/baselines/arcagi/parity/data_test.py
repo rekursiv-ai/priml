@@ -483,23 +483,33 @@ def test_nonpositive_batch_sizes_are_rejected(
         config.make()
 
 
-def test_task_limits_cut_each_split_to_its_first_tasks(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("num_tasks", "groups", "puzzles", "identifiers"),
+    [(1, [0, 1], [0, 2], [1]), (2, [0, 1, 2], [0, 2, 3], [1, 2])],
+)
+def test_task_limits_cut_each_split_to_its_first_tasks(
+    tmp_path: Path,
+    num_tasks: int,
+    groups: list[int],
+    puzzles: list[int],
+    identifiers: list[int],
+) -> None:
     _write_three_tasks(tmp_path)
     data = Arc2Data.Config(
         working_dir=tmp_path,
         batch_size=2,
         eval_batch_size=3,
         device="meta",
-        num_tasks=2,
-        num_eval_tasks=2,
+        num_tasks=num_tasks,
+        num_eval_tasks=num_tasks,
     ).make()
 
     for split in (data.prepared.train_dataloader(), data.prepared.eval_dataloader()):
         assert split.inputs.device == split.labels.device == torch.device("meta")
-        assert split.inputs.shape == split.labels.shape == (3, 9)
-        assert split.groups.tolist() == [0, 1, 2]
-        assert split.puzzles.tolist() == [0, 1, 3]
-        assert split.identifiers.tolist() == [1, 2]
+        assert split.inputs.shape == split.labels.shape == (puzzles[-1], 9)
+        assert split.groups.tolist() == groups
+        assert split.puzzles.tolist() == puzzles
+        assert split.identifiers.tolist() == identifiers
     assert data.prepared.train_dataloader().batch_size == 2
     assert data.prepared.eval_dataloader().batch_size == 3
 
@@ -517,16 +527,16 @@ def test_a_split_its_limit_does_not_cut_keeps_puzzles_outside_every_task(
     train = config.make().prepared.train_dataloader()
 
     assert len(train.inputs) == 4
-    assert train.puzzles.tolist() == [0, 1, 3, 4]
+    assert train.puzzles.tolist() == [0, 2, 3, 4]
     assert train.identifiers.tolist() == [1, 2, 3]
 
 
 def _write_three_tasks(root: Path) -> None:
-    """Write splits of three tasks holding one, two, and one examples."""
+    """Write splits of three tasks holding two, one, and one examples."""
     write_tree(root)
     for split in ("train", "test"):
         for name, values in (
-            ("puzzle_indices", [0, 1, 3, 4]),
+            ("puzzle_indices", [0, 2, 3, 4]),
             ("group_indices", [0, 1, 2, 3]),
             ("puzzle_identifiers", [1, 2, 3]),
         ):

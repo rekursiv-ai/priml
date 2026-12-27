@@ -275,8 +275,9 @@ def test_context_features_read_each_windows_last_obs_at_the_tap() -> None:
     assert torch.equal(got, torch.stack([hidden[0, 2 * 1], hidden[1, 1 + 2 * 2]]))
 
 
-def test_context_reference_equals_each_windows_own_features() -> None:
-    model = tiny_model(small_schema(), global_layers=2)
+@pytest.mark.parametrize("global_layers", [1, 2])
+def test_context_reference_equals_each_windows_own_features(global_layers: int) -> None:
+    model = tiny_model(small_schema(), global_layers=global_layers)
     contexts = random_contexts(
         torch.tensor([[1, 2]]),
         torch.tensor([[True, True]]),

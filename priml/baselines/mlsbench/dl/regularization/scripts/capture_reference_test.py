@@ -27,7 +27,6 @@ from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
     Pooled,
     after_writing,
     built_network,
-    captured_clone,
     decoded_batches,
     edited_scripts,
     named_scripts,
@@ -35,6 +34,7 @@ from priml.baselines.mlsbench.dl.vision.scripts.capture_reference_test import (
     port_losses,
     port_updates,
     reference_passes,
+    run_main,
     script_record,
     script_updates,
     setting_differs,
@@ -471,27 +471,29 @@ def test_the_goldens_hold_every_value_but_the_settings_parameter_gradients(
     assert read_tensors(tmp_path / "reference_settings.pt").keys() == {"settings/s/x"}
 
 
+def test_a_settings_golden_left_without_values_is_still_written(tmp_path: Path) -> None:
+    record = {"x": torch.zeros(2), "settings/x/parameters_grad": torch.ones(2)}
+    capture_reference.write_goldens(
+        tmp_path,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+    )
+    assert read_tensors(tmp_path / "reference.pt").keys() == {"x"}
+    assert read_tensors(tmp_path / "reference_settings.pt").keys() == set()
+
+
 def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    sides = ScriptedSides({capture_reference.capture: captured_gradients})
-    out = tmp_path / "out"
-    argv = ["--root", str(tmp_path / "clone"), "--out", str(out)]
-    assert capture_reference.main(argv, sides=sides) == 0
-    assert read_tensors(out / "reference.pt").keys() == {"clone"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/clone"}
-
-
-def captured_gradients(
-    root: Path,
-    scratch: Path,
-    *,
-    sides: CaptureSides,
-) -> vision_reference.Captured:
-    """Stand in for the capture: the clone's values and a setting's gradient."""
-    captured = captured_clone(root, scratch, sides=sides)
-    captured.record["settings/x/parameters_grad"] = torch.zeros(2)
-    return captured
+    keys = ["x", "settings/x", "settings/x/parameters_grad"]
+    record = dict.fromkeys(keys, torch.zeros(2))
+    out = run_main(
+        capture_reference.main,
+        capture_reference.capture,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+        directory=tmp_path,
+    )
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/x"}
 
 
 def test_help_describes_this_capture() -> None:

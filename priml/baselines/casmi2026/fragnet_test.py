@@ -91,6 +91,10 @@ def test_complete_reader_preserves_duplicates_invalid_rows_and_local_bonds(
     for index in (-1, 3):
         with pytest.raises(IndexError, match=f"^{index}$"):
             table.row(index)
+    np.save(tmp_path / "bond_off.npy", np.array([0, 2, 2, 2]))
+    bondless = FragnetTable(tmp_path).row(2)
+    assert bondless is not None
+    np.testing.assert_array_equal(bondless["bonds"], np.empty((0, 2), dtype=np.int32))
 
 
 def test_reader_refuses_malformed_ragged_arrays_and_scientific_versions(
@@ -132,6 +136,7 @@ def test_reader_refuses_malformed_ragged_arrays_and_scientific_versions(
         ("atom_off", np.array([0, 2, 2, 5]), "ragged offsets"),
         ("atom_off", np.array([0, 2, 1, 4]), "ragged offsets"),
         ("bond_off", np.array([0, 2, 1, 2]), "ragged offsets"),
+        ("bond_off", np.array([0, 1, 3, 2]), "ragged offsets"),
     ):
         path = tmp_path / f"{name}.npy"
         correct = cast("NDArray[np.generic]", np.load(path))
@@ -982,6 +987,7 @@ def test_peaks_flag_the_five_strongest_of_each_spectrum() -> None:
     assert peaks is not None
     assert peaks.pk_off.tolist() == [0, 6, 9]
     assert peaks.top.tolist() == [0, 1, 1, 1, 1, 1, 1, 1, 1]
+    assert peaks.top.dtype == np.int64
 
 
 def test_each_spectrum_lists_its_ion_carriers_and_fills_up_with_zeros() -> None:
@@ -1018,6 +1024,7 @@ def test_peak_contexts_skip_empty_spectra_and_read_either_polarity_spelling() ->
     peaks = prepare_peaks(
         [
             protonated([]),
+            protonated([50.0, 70.0], [0.0, 0.0]),
             {**protonated([30.0, 60.0]), "mode": "positive"},
             {**protonated([80.0]), "mode": "negative"},
         ],

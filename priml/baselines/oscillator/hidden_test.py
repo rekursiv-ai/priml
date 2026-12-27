@@ -411,7 +411,7 @@ def test_invalid_components_and_premature_prediction_are_rejected() -> None:
         method.predict(torch.zeros(2, 60, 1))
     episode = data.sample(count=2, seed=1)
     method.fit(episode.windows, validation=episode.windows, dynamics=data.dynamics)
-    for shape in ((2, 39, 1), (2, 60), (2, 60, 2)):
+    for shape in ((2, 20, 1), (2, 39, 1), (2, 60), (2, 60, 2)):
         with pytest.raises(ValueError, match="covering"):
             method.predict(torch.zeros(shape))
 

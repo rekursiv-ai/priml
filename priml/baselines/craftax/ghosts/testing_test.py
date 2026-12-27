@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from priml.baselines.craftax.game.state import ACHIEVEMENT_REWARD_MAP, Achievement
 from priml.baselines.craftax.ghosts.extract import ENDED, NEW_TILE
@@ -24,8 +25,15 @@ def test_an_even_ghost_reaches_new_tiles_every_70th_decision_and_ends() -> None:
     assert ghost.events.escapes.shape == (0, 5)
 
 
-def test_an_odd_ghost_descends_halfway_and_has_an_escape_row() -> None:
-    ghost = made_ghost(1, decisions=51, outcome="win", world_seed=9, sampling_seed=4)
+@pytest.mark.parametrize("decisions", [50, 51])
+def test_an_odd_ghost_descends_halfway_and_has_an_escape_row(decisions: int) -> None:
+    ghost = made_ghost(
+        1,
+        decisions=decisions,
+        outcome="win",
+        world_seed=9,
+        sampling_seed=4,
+    )
     assert (ghost.world_seed, ghost.sampling_seed) == (9, 4)
     assert ghost.end == (1, 24, 25, 2)
     assert ghost.floor_first == (0, 25, *[-1] * 7)

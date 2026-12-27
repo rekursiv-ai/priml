@@ -500,11 +500,24 @@ class TestSlots:
 
 
 class TestLoad:
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [
+            ({"dtype": "float16", "torch_dtype": "float32"}, torch.float16),
+            ({"torch_dtype": "float16"}, torch.float16),
+            ({"torch_dtype": "float32"}, torch.float32),
+            ({}, torch.bfloat16),
+        ],
+    )
     def test_load_defaults_to_the_declared_dtype(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        declared: dict[str, object],
+        expected: torch.dtype,
     ) -> None:
-        config_dict = hf_config(num_hidden_layers=1, dtype="float16")
+        config_dict = hf_config(num_hidden_layers=1)
+        del config_dict["torch_dtype"]
+        config_dict.update(declared)
         cfg = Qwen3.Config.from_hf(config_dict).finalize()
         monkeypatch.setattr(
             hub,
@@ -515,7 +528,7 @@ class TestLoad:
         model = Qwen3.load("Qwen/tiny-qwen")
 
         assert isinstance(model.proj_in, Embedding)
-        assert model.proj_in.weight.dtype == torch.float16
+        assert model.proj_in.weight.dtype == expected
 
     def test_local_load_reads_config_and_local_weights(
         self,
