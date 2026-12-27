@@ -31,6 +31,45 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+@pytest.mark.parametrize(
+    ("most_alone", "num_warps", "grids"),
+    [(14, 16, [(1,)]), (13, 2, [(2,), (1,), (2,)])],
+)
+def test_align_launches_alone_up_to_its_most_pairs_and_split_past_them(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    most_alone: int,
+    num_warps: int,
+    grids: list[tuple[int, ...]],
+) -> None:
+    """14 pairs, 8 a program: one program takes them all, or two count and two place.
+    A program alone counts in registers, so it is handed its cursor as the counts.
+    """
+    launches = _Launches()
+    monkeypatch.setattr(moe_kernel, "_kernels", lambda: launches)
+    moe_kernel._aligned(
+        torch.zeros(7, 2, dtype=torch.long),
+        num_experts=5,
+        block_m=16,
+        align=AlignTiles(
+            block=8,
+            pairs=most_alone,
+            block_name=64,
+            num_warps=16,
+            num_warps_split=2,
+        ),
+    )
+    assert [launch.grid for launch in launches.made] == grids
+    layout = launches.made[len(grids) // 2]
+    alone = len(grids) == 1
+    assert layout.kwargs["place"] is alone
+    assert layout.kwargs["num_warps"] == num_warps
+    assert (layout.kwargs["chunk"], layout.kwargs["chunk_name"]) == (8, 64)
+    _, counts, *outputs = layout.args
+    assert (counts is outputs[-1]) is alone
+    assert [cast(Tensor, x).dtype for x in (counts, *outputs)] == [torch.int32] * 5
+
+
 @torch.no_grad()
 def test_align_lays_each_experts_pairs_in_whole_blocks() -> None:
     """Ten pairs over six experts, blocks of two: experts 2 and 4 get none, expert 5
@@ -93,7 +132,7 @@ def test_align_places_every_pair_in_its_experts_run(*, align_pairs: int) -> None
 
 @pytest.mark.parametrize(
     ("tokens", "block_m"),
-    [(3, 16), (4, 16), (5, 32), (6, 32), (7, 32)],
+    [(3, 16), (4, 16), (5, 32), (6, 32), (7, 64), (9, 64)],
 )
 def test_a_step_launches_with_the_first_tiles_that_serve_its_tokens(
     monkeypatch: pytest.MonkeyPatch,
@@ -101,7 +140,7 @@ def test_a_step_launches_with_the_first_tiles_that_serve_its_tokens(
     tokens: int,
     block_m: int,
 ) -> None:
-    """Tiles for up to four tokens, then for up to six, which serve any more too."""
+    """Tiles for up to four tokens, up to six, then up to eight, which serve any more."""
     launch = Mock(return_value=torch.zeros(tokens, 3))
     monkeypatch.setattr(moe_kernel, "_launch", launch)
     config = moe_kernel.FusedExperts.Config()
@@ -110,8 +149,15 @@ def test_a_step_launches_with_the_first_tiles_that_serve_its_tokens(
     config.tiles = [
         ExpertsTiles(max_tokens=4, block_m=16, up=small, down=large),
         ExpertsTiles(max_tokens=6, block_m=32, up=large, down=small, descriptors=True),
+        ExpertsTiles(max_tokens=8, block_m=64, up=large, down=small),
     ]
-    config.align = AlignTiles(block=64, pairs=100)
+    config.align = AlignTiles(
+        block=64,
+        pairs=100,
+        block_name=256,
+        num_warps=16,
+        num_warps_split=2,
+    )
     config.combine_block = 256
     kernel = config.make()
     kernel.bind(_moe().experts)
@@ -121,7 +167,7 @@ def test_a_step_launches_with_the_first_tiles_that_serve_its_tokens(
         "up": small if block_m == 16 else large,
         "down": large if block_m == 16 else small,
         "descriptors": block_m == 32,
-        "align": AlignTiles(block=64, pairs=100),
+        "align": config.align,
         "combine_block": 256,
     }
 
@@ -161,13 +207,18 @@ def test_a_combine_no_launch_can_take_is_refused() -> None:
 def test_a_matmul_without_a_stage_is_refused(matmul: str) -> None:
     config = moe_kernel.FusedExperts.Config()
     tiles = config.tiles[1]
-    {"up": tiles.up, "down": tiles.down}[matmul].num_stages = 0
+    sizes = {"up": tiles.up, "down": tiles.down}[matmul]
+    sizes.num_stages = 1
+    config.make()
+    sizes.num_stages = 0
     with pytest.raises(ValueError, match="num_stages must be positive; got 0"):
         config.make()
 
 
 def test_an_align_of_no_pairs_is_refused() -> None:
     config = moe_kernel.FusedExperts.Config()
+    config.align.pairs = 1
+    config.make()
     config.align.pairs = 0
     with pytest.raises(ValueError, match=r"align\.pairs must be positive; got 0"):
         config.make()
@@ -382,11 +433,15 @@ def test_the_kernel_slot_matches_the_loop_from_the_same_state_dict(
 @torch.no_grad()
 def test_the_experts_stay_views_of_the_stacks_after_a_move() -> None:
     """A move replaces every parameter; ``MoE`` binds the kernel again, so a state
-    dict loaded after the move reaches the kernel's stacks.
+    dict loaded after the move reaches the kernel's stacks. A frozen expert stays so.
     """
     moe = _moe()
-    fused = _fused_config(_moe_config()).make().to(torch.bfloat16)
+    fused = _fused_config(_moe_config()).make()
+    fused.experts[3].requires_grad_(False)
+    fused.to(torch.bfloat16)
     fused.load_state_dict(moe.state_dict())
+    frozen = [not p.requires_grad for p in fused.experts.parameters()]
+    assert frozen == [index == 3 for index in range(5) for _ in range(2)]
     kernel = fused.experts_kernel
     assert isinstance(kernel, moe_kernel.FusedExperts)
     assert kernel._stacks is not None

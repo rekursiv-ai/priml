@@ -230,7 +230,9 @@ class FusedExperts:
 
     def __init__(self, config: Config) -> None:
         if not config.tiles:
-            raise ValueError("tiles must not be empty.")
+            raise ValueError(
+                "tiles must not be empty.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+            )
         served = [tiles.max_tokens for tiles in config.tiles]
         if served != sorted(served):
             raise ValueError(f"tiles must be ordered by max_tokens; got {served}.")
@@ -274,14 +276,14 @@ class FusedExperts:
         for expert in experts:
             if not isinstance(expert, SwiGLU) or not _plain(expert):
                 raise ValueError(
-                    "FusedExperts runs gated SiLU SwiGLUs of plain Linear "
+                    "FusedExperts runs gated SiLU SwiGLUs of plain Linear "  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
                     f"projections without bias, norm or middle; got {expert!r}.",
                 )
-            channels_in = expert.up_proj.weight.shape[-1]
-            channels_out = expert.down_proj.weight.shape[-2]
+            _, channels_in = expert.up_proj.weight.shape
+            channels_out, _ = expert.down_proj.weight.shape
             if channels_in != channels_out:
                 raise ValueError(
-                    "FusedExperts returns tokens as wide as it reads; got an expert "
+                    "FusedExperts returns tokens as wide as it reads; got an expert "  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
                     f"of {channels_in} features in and {channels_out} out.",
                 )
             swiglus.append(expert)
@@ -323,7 +325,9 @@ class FusedExperts:
         """
         del kwargs
         if self._stacks is None:
-            raise RuntimeError("FusedExperts.bind was not called: no experts yet.")
+            raise RuntimeError(
+                "FusedExperts.bind was not called: no experts yet.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+            )
         config = self.config
         tiles = next(
             (tiles for tiles in config.tiles if x.shape[0] <= tiles.max_tokens),
@@ -356,7 +360,7 @@ class FusedSoftmaxRouter(SoftmaxRouter):
     def __init__(self, config: Config) -> None:
         if config.jitter_noise:
             raise ValueError(
-                "FusedSoftmaxRouter serves inference and applies no jitter; got "
+                "FusedSoftmaxRouter serves inference and applies no jitter; got "  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
                 f"jitter_noise={config.jitter_noise}.",
             )
         super().__init__(config)
