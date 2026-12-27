@@ -368,7 +368,8 @@ KimiK2.Config(
         │       │       compiler=None
         │       │   ),
         │       │   aux_loss_weight=0.01,
-        │       │   depth_index=((1, 2),)
+        │       │   depth_index=((1, 2),),
+        │       │   experts_kernel=None
         │       ),
         │       norm1=RMSNorm.Config(
         │           channels_in=16,

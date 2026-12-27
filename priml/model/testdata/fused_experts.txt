@@ -1,0 +1,84 @@
+FusedExperts.Config(
+        tiles=[
+        │   ExpertsTiles(
+        │       max_tokens=4,
+        │       block_m=16,
+        │       up=MatmulTiles(block_n=64, block_k=128, num_warps=4, num_stages=4),
+        │       down=MatmulTiles(
+        │           block_n=128,
+        │           block_k=128,
+        │           num_warps=4,
+        │           num_stages=4
+        │       ),
+        │       descriptors=False
+        │   ),
+        │   ExpertsTiles(
+        │       max_tokens=32,
+        │       block_m=16,
+        │       up=MatmulTiles(
+        │           block_n=128,
+        │           block_k=128,
+        │           num_warps=4,
+        │           num_stages=3
+        │       ),
+        │       down=MatmulTiles(
+        │           block_n=128,
+        │           block_k=128,
+        │           num_warps=4,
+        │           num_stages=2
+        │       ),
+        │       descriptors=False
+        │   ),
+        │   ExpertsTiles(
+        │       max_tokens=128,
+        │       block_m=16,
+        │       up=MatmulTiles(
+        │           block_n=128,
+        │           block_k=128,
+        │           num_warps=4,
+        │           num_stages=2
+        │       ),
+        │       down=MatmulTiles(
+        │           block_n=128,
+        │           block_k=128,
+        │           num_warps=4,
+        │           num_stages=3
+        │       ),
+        │       descriptors=False
+        │   ),
+        │   ExpertsTiles(
+        │       max_tokens=512,
+        │       block_m=32,
+        │       up=MatmulTiles(block_n=64, block_k=128, num_warps=4, num_stages=2),
+        │       down=MatmulTiles(
+        │           block_n=128,
+        │           block_k=128,
+        │           num_warps=4,
+        │           num_stages=3
+        │       ),
+        │       descriptors=False
+        │   ),
+        │   ExpertsTiles(
+        │       max_tokens=4_096,
+        │       block_m=128,
+        │       up=MatmulTiles(block_n=128, block_k=64, num_warps=8, num_stages=4),
+        │       down=MatmulTiles(block_n=256, block_k=64, num_warps=8, num_stages=4),
+        │       descriptors=True
+        │   ),
+        │   ExpertsTiles(
+        │       max_tokens=16_384,
+        │       block_m=128,
+        │       up=MatmulTiles(block_n=128, block_k=64, num_warps=8, num_stages=3),
+        │       down=MatmulTiles(block_n=256, block_k=64, num_warps=8, num_stages=4),
+        │       descriptors=True
+        │   )
+        ],
+        align=AlignTiles(
+            block=1_024,
+            pairs=4_096,
+            block_name=128,
+            num_warps=32,
+            num_warps_split=4
+        ),
+        combine_block=1_024
+    )

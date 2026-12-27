@@ -394,7 +394,7 @@ class GatedSharedMoE(MoE):
             and self.router.scoring_func == "softmax"
             else logits.new_zeros(())
         )
-        y = self._dispatch_routed(x_flat, weights, indices, x_flat.shape[0], **kwargs)
+        y = self._routed(x_flat, weights, indices, **kwargs)
         if shared:
             total = shared[0]
             for output in shared[1:]:
