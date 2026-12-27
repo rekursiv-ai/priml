@@ -32,7 +32,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -101,7 +105,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -170,7 +178,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -306,7 +318,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -375,7 +391,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -444,7 +464,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -580,7 +604,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -649,7 +677,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -718,7 +750,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -854,7 +890,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -923,7 +963,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -992,7 +1036,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1128,7 +1176,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1197,7 +1249,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1266,7 +1322,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1402,7 +1462,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1471,7 +1535,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1540,7 +1608,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1676,7 +1748,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1745,7 +1821,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1814,7 +1894,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -1950,7 +2034,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -2019,7 +2107,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,
@@ -2088,7 +2180,11 @@ TMaxTrainLoop.Config(
         │   │   │           channels_k_head=128,
         │   │   │           channels_v_head=128,
         │   │   │           conv_kernel_size=4,
-        │   │   │           norm=RMSNormGated.Config(channels_in=128, eps=1e-06),
+        │   │   │           norm=RMSNormGated.Config(
+        │   │   │               channels_in=128,
+        │   │   │               eps=1e-06,
+        │   │   │               activation=torch.nn.functional.silu
+        │   │   │           ),
         │   │   │           proj_qkv=None,
         │   │   │           proj_z=None,
         │   │   │           proj_b=None,

@@ -351,7 +351,15 @@ class SdpaNaive(nn.Module):
         q, k, v = (t.movedim(-3, -2) for t in (q, k, v))
         groups = q.shape[-3] // k.shape[-3]
         if groups > 1:
-            k, v = (t.repeat_interleave(groups, dim=-3) for t in (k, v))
+            # Hugging Face's ``repeat_kv``, view for view: with one key head its
+            # reshape keeps a stride-0 view, and a CPU matmul over another layout
+            # rounds differently.
+            k, v = (
+                t.unsqueeze(-3)
+                .expand(*t.shape[:-2], groups, *t.shape[-2:])
+                .reshape(*t.shape[:-3], -1, *t.shape[-2:])
+                for t in (k, v)
+            )
         logits = torch.matmul(q, k.transpose(-2, -1))
         attn = (
             self.scale_logits(logits, q.shape[-1]) if scale is None else logits * scale

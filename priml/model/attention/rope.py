@@ -836,11 +836,41 @@ def rotate_activation_dtype(
       ValueError: The factors cover more channels than a head has.
 
     """
-    return _rotate_head_major(q, cos=cos, sin=sin), _rotate_head_major(
+    return rotated_head_major(q, cos=cos, sin=sin), rotated_head_major(
         k,
         cos=cos,
         sin=sin,
     )
+
+
+# Head-major layout preserves the upstream q/k norm weight-gradient reduction order.
+def rotated_head_major(x: Tensor, *, cos: Tensor, sin: Tensor) -> Tensor:
+    """Rotate one ``[..., S, heads, channels]`` tensor as :func:`rotate_activation_dtype` does.
+
+    Args:
+      x: Heads to rotate.
+      cos: Half-width cosine factors ``[..., S, 1, rotated // 2]``, in ``x``'s dtype.
+      sin: Sine factors, same shape as ``cos``.
+
+    Returns:
+      rotated: ``x`` with its first ``rotated`` channels turned, in its dtype.
+
+    Raises:
+      ValueError: The factors cover more channels than a head has.
+
+    """
+    x = x.movedim(-3, -2)
+    cos, sin = cos.movedim(-3, -2), sin.movedim(-3, -2)
+    cos, sin = torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
+    width = cos.shape[-1]
+    if width > x.shape[-1]:
+        raise ValueError(
+            f"Rotary width {width} exceeds attention head width {x.shape[-1]}.",
+        )
+    rotated, passthrough = x[..., :width], x[..., width:]
+    first, second = rotated.chunk(2, dim=-1)
+    rotated = rotated * cos + torch.cat((-second, first), dim=-1) * sin
+    return torch.cat((rotated, passthrough), dim=-1).movedim(-3, -2)
 
 
 def rotate_conjugate(x: Tensor, *, cos: Tensor, sin: Tensor) -> Tensor:
@@ -1067,20 +1097,3 @@ def _yarn_apply(
     else:
         m = _yarn_mscale(yarn.factor, yarn.mscale)
     return inv_freq_yarn, m
-
-
-# Head-major layout preserves the upstream q/k norm weight-gradient reduction order.
-def _rotate_head_major(x: Tensor, *, cos: Tensor, sin: Tensor) -> Tensor:
-    """Rotate in activation dtype and head-major layout, including backward."""
-    x = x.movedim(-3, -2)
-    cos, sin = cos.movedim(-3, -2), sin.movedim(-3, -2)
-    cos, sin = torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
-    width = cos.shape[-1]
-    if width > x.shape[-1]:
-        raise ValueError(
-            f"Rotary width {width} exceeds attention head width {x.shape[-1]}.",
-        )
-    rotated, passthrough = x[..., :width], x[..., width:]
-    first, second = rotated.chunk(2, dim=-1)
-    rotated = rotated * cos + torch.cat((-second, first), dim=-1) * sin
-    return torch.cat((rotated, passthrough), dim=-1).movedim(-3, -2)

@@ -25,7 +25,11 @@ Qwen35.Config(
         │           channels_k_head=4,
         │           channels_v_head=4,
         │           conv_kernel_size=4,
-        │           norm=RMSNormGated.Config(channels_in=4, eps=1e-06),
+        │           norm=RMSNormGated.Config(
+        │               channels_in=4,
+        │               eps=1e-06,
+        │               activation=torch.nn.functional.silu
+        │           ),
         │           proj_qkv=None,
         │           proj_z=None,
         │           proj_b=None,
