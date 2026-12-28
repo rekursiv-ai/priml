@@ -296,6 +296,8 @@ Dependencies point down, never up -- `math/` imports nothing from priml, and a
 `model/` module reaching into `train/` is a layering error even when it
 type-checks.
 
+Triton code goes in `<op>_kernel.py` beside its caller, which keeps the torch version.
+
 Import from the module that DEFINES a symbol
 (`from priml.model.init import kaiming_uniform`), never a re-exporter. Before writing
 anything, grep priml: ~40 exports in `model/`, 15 in `optimizers/`, ten `math/`

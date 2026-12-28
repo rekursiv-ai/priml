@@ -86,7 +86,7 @@ from priml.baselines.craftax.policies.encoder import MLP, BoardEncoder, ConvNext
 from priml.baselines.craftax.policies.gtrxl import GTrXLPolicy
 from priml.baselines.craftax.policies.pqn import EpsilonGreedy
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN
-from priml.baselines.craftax.rollout import PhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.train_step import (
     AgentWindows,
     CraftaxTrainStep,

@@ -23,7 +23,8 @@ from priml.baselines.craftax.learners.update import shuffles
 from priml.baselines.craftax.lib.adam import ClippedAdam
 from priml.baselines.craftax.model import FeasibilityLoss, Policy
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN
-from priml.baselines.craftax.rollout import PhiloxSampler, Rollout, TorchPhiloxSampler
+from priml.baselines.craftax.rollout import Rollout, TorchPhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.testing import (
     FakeEnv,
     assert_golden,

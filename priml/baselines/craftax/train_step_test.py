@@ -45,12 +45,8 @@ from priml.baselines.craftax.learners.practice import FrontierPractice
 from priml.baselines.craftax.learners.update import ShuffledTransitions
 from priml.baselines.craftax.model import DenseObservation, MinGRUPolicy, Policy
 from priml.baselines.craftax.policies.pqn import GreedySampler
-from priml.baselines.craftax.rollout import (
-    CAPTURE_LOCK,
-    PhiloxSampler,
-    Rollout,
-    TorchPhiloxSampler,
-)
+from priml.baselines.craftax.rollout import CAPTURE_LOCK, Rollout, TorchPhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.testing import (
     FakeEnv,
     SmokeWeights,
@@ -106,7 +102,7 @@ from priml.baselines.craftax.world_model.testing import (
 from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.model.linear import Linear
-from priml.model.min_gru import TritonScan
+from priml.model.min_gru_kernel import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
 from priml.runtime import MultiProcess
 from priml.train.parallelism import ManualDataParallel, NoParallel, SumGradients

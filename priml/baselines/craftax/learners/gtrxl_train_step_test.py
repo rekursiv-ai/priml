@@ -23,12 +23,8 @@ from priml.baselines.craftax.game.state import ATN_DIM, OBS_SIZE
 from priml.baselines.craftax.learners.gtrxl_train_step import TrajectoryWindows
 from priml.baselines.craftax.lib.adam import ClippedAdam
 from priml.baselines.craftax.policies.gtrxl import GTrXLPolicy
-from priml.baselines.craftax.rollout import (
-    PhiloxSampler,
-    Rollout,
-    RolloutStorage,
-    TorchPhiloxSampler,
-)
+from priml.baselines.craftax.rollout import Rollout, RolloutStorage, TorchPhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.testing import (
     FakeEnv,
     host_agnostic_pipeline,

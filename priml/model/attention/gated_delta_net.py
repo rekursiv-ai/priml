@@ -25,7 +25,7 @@ from torch.utils.flop_counter import register_flop_formula
 import torch
 
 from priml.math import gated_delta_rule
-from priml.model.attention.paged_delta import PagedDelta
+from priml.model.attention.paged_delta_kernel import PagedDelta
 from priml.model.attention.paged_kvcache import PagedDeltaState, PageSlots
 from priml.model.custom_types import (
     ChannelsIn,

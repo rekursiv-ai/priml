@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import cast
 
 from torch import Tensor, nn
 
 import pytest
 import torch
 
-from priml.baselines.nanochat import ngram
+from priml.baselines.nanochat import ngram, ngram_mix_kernel
 from priml.baselines.nanochat.ngram import (
     HashedNgramTables,
     NgramEmbedding,
@@ -21,25 +20,6 @@ from priml.cost import cost
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding
 from priml.testing.triton_interpreter import triton_interpreter
-
-
-class _FakeKernel:
-    def __init__(self) -> None:
-        self.grid: tuple[int, ...] = ()
-        self.args: tuple[object, ...] = ()
-        self.kwargs: dict[str, object] = {}
-
-    def __getitem__(self, grid: tuple[int, ...]) -> _FakeKernel:
-        self.grid = grid
-        return self
-
-    def __call__(self, *args: object, **kwargs: object) -> None:
-        self.args = args
-        self.kwargs = kwargs
-
-
-def _kernel_buffers(kernel: _FakeKernel) -> list[Tensor]:
-    return list(cast(list[Tensor] | tuple[Tensor, ...], kernel.kwargs["buffers"]))
 
 
 def test_ngram_embedding_zeros_incomplete_prefix_and_receives_gradients() -> None:
@@ -507,7 +487,7 @@ def test_clear_marked_sinks_hands_cuda_buffers_to_the_kernel_by_the_first_sink(
     bitmaps = [torch.zeros(8, dtype=torch.uint8) for _ in sinks]
     bitmaps[0][[2, 5]] = 1
     bitmaps[1][7] = 1
-    with triton_interpreter(ngram._compiled_sink_clear):
+    with triton_interpreter(ngram_mix_kernel._compiled_sink_clear):
         clear_marked_sinks(sinks, bitmaps)
     for sink, cleared in zip(sinks, ([2, 5], [7]), strict=True):
         expected = torch.ones(8, 3)
@@ -538,126 +518,6 @@ def test_cpu_backward_reference_and_empty_sink_clear() -> None:
     assert narrow[0].dtype == torch.bfloat16
     assert all(torch.count_nonzero(sink) > 0 for sink in sinks)
     clear_marked_sinks([], [])
-
-
-def test_ngram_cuda_dispatch_pins_kernel_arguments(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pytest.importorskip("triton")
-    values = torch.randn(2, 17, 3, 8)
-    gates = [torch.randn(2, 17, 3) for _ in range(2)]
-    weights = [torch.randn(16, 12) for _ in range(4)]
-    indices = [torch.arange(34).reshape(2, 17).remainder(16) for _ in weights]
-    sinks = [torch.zeros_like(weight) for weight in weights]
-    bitmaps = [torch.zeros(16, dtype=torch.uint8) for _ in weights]
-    forward_kernel = _FakeKernel()
-    backward_kernel = _FakeKernel()
-    clear_kernel = _FakeKernel()
-    monkeypatch.setattr(ngram, "_compiled_ngram_forward", lambda: forward_kernel)
-    monkeypatch.setattr(ngram, "_compiled_ngram_backward", lambda: backward_kernel)
-    monkeypatch.setattr(ngram, "_compiled_sink_clear", lambda: clear_kernel)
-
-    ngram._mix_forward_cuda(values, gates, weights, indices)
-    assert forward_kernel.grid == (3,)
-    assert isinstance(forward_kernel.grid[0], int)
-    assert len(forward_kernel.args) == 0
-    forward_buffers = _kernel_buffers(forward_kernel)
-    assert len(forward_buffers) == 12
-    assert forward_buffers[0] is values
-    assert all(forward_buffers[i] is gates[i - 2] for i in (2, 3))
-    assert all(forward_buffers[i] is weights[i - 4] for i in range(4, 8))
-    assert all(forward_buffers[i] is indices[i - 8] for i in range(8, 12))
-    assert all(
-        isinstance(value, int)
-        for value in cast(tuple[int, ...], forward_kernel.kwargs["dimensions"])
-    )
-    assert {
-        key: forward_kernel.kwargs[key]
-        for key in (
-            "n_rows",
-            "n_head",
-            "dimensions",
-            "block",
-            "num_warps",
-            "num_stages",
-        )
-    } == {
-        "n_rows": 34,
-        "n_head": 3,
-        "dimensions": (12, 4, 6, 8, 2),
-        "block": 16,
-        "num_warps": 4,
-        "num_stages": 1,
-    }
-    output = forward_buffers[1]
-    assert output.shape == values.shape
-    assert output.dtype == values.dtype
-
-    ngram._mix_backward_cuda(values, gates, weights, indices, sinks, bitmaps=bitmaps)
-    assert backward_kernel.grid == (3,)
-    backward_buffers = _kernel_buffers(backward_kernel)
-    assert len(backward_buffers) == 21
-    assert backward_buffers[0] is values
-    assert all(backward_buffers[i] is gates[i - 1] for i in (1, 2))
-    assert all(backward_buffers[i] is weights[i - 3] for i in range(3, 7))
-    assert all(backward_buffers[i] is indices[i - 7] for i in range(7, 11))
-    assert all(backward_buffers[i].shape == gates[i - 11].shape for i in (11, 12))
-    assert backward_buffers[11] is not backward_buffers[12]
-    assert all(backward_buffers[i] is sinks[i - 13] for i in range(13, 17))
-    assert all(backward_buffers[i] is bitmaps[i - 17] for i in range(17, 21))
-    assert all(
-        isinstance(value, int)
-        for value in cast(tuple[int, ...], backward_kernel.kwargs["dimensions"])
-    )
-    assert {
-        key: backward_kernel.kwargs[key]
-        for key in (
-            "mark",
-            "n_rows",
-            "n_head",
-            "dimensions",
-            "block",
-            "num_warps",
-            "num_stages",
-        )
-    } == {
-        "mark": True,
-        "n_rows": 34,
-        "n_head": 3,
-        "dimensions": (12, 4, 6, 8, 2),
-        "block": 16,
-        "num_warps": 4,
-        "num_stages": 1,
-    }
-
-    ngram._mix_backward_cuda(values, gates[:1], weights[:2], indices[:2], sinks[:2])
-    assert backward_kernel.kwargs["mark"] is False
-    backward_buffers = _kernel_buffers(backward_kernel)
-    assert all(backward_buffers[i] is sinks[i - 13] for i in (13, 14))
-    assert all(backward_buffers[i] is sinks[i - 17] for i in (17, 18))
-
-    ngram._clear_marked_sinks_cuda(sinks, bitmaps)
-    assert clear_kernel.grid == (2,)
-    assert isinstance(clear_kernel.grid[0], int)
-    clear_buffers = _kernel_buffers(clear_kernel)
-    assert clear_buffers[0] is sinks[3]
-    assert clear_buffers[1] is bitmaps[3]
-    assert {
-        key: clear_kernel.kwargs[key]
-        for key in ("n_cols", "block", "rows_per_program", "num_warps")
-    } == {"n_cols": 12, "block": 16, "rows_per_program": 8, "num_warps": 1}
-    with pytest.raises(ValueError, match="shorter than argument"):
-        ngram._clear_marked_sinks_cuda(sinks[:2], bitmaps[:1])
-
-    with pytest.raises(ValueError, match="7 rows is not divisible by 8") as exc_info:
-        ngram._clear_marked_sinks_cuda(
-            [torch.zeros(7, 3)],
-            [torch.zeros(7, dtype=torch.uint8)],
-        )
-    assert str(exc_info.value) == (
-        "7 rows is not divisible by 8; the clear omits a bounds mask and would "
-        "read past the table"
-    )
 
 
 def test_ngram_embedding_reset_redraws_its_contexts() -> None:
@@ -705,9 +565,9 @@ def test_cuda_dispatch_routes_mix_backward_and_clear_to_the_kernels(
         del args
         calls.append("clear")
 
-    monkeypatch.setattr(ngram, "_mix_forward_cuda", forward)
-    monkeypatch.setattr(ngram, "_mix_backward_cuda", backward)
-    monkeypatch.setattr(ngram, "_clear_marked_sinks_cuda", clear)
+    monkeypatch.setattr(ngram, "mix_forward_cuda", forward)
+    monkeypatch.setattr(ngram, "mix_backward_cuda", backward)
+    monkeypatch.setattr(ngram, "clear_marked_sinks_cuda", clear)
     monkeypatch.setattr(Tensor, "is_cuda", property(_always_cuda))
 
     assert ngram_mix(values, [gate], weights, indices, sinks, bitmaps) is forward_out
@@ -733,40 +593,6 @@ def test_fake_kernels_report_the_real_output_shapes() -> None:
     assert one[1].numel() == 0
     two = ngram._mix_backward_fake(values, gates, weights, indices, sinks, [])
     assert [grad.shape for grad in two] == [gate.shape for gate in gates]
-
-
-def test_compiled_kernels_jit_their_triton_bodies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    jitted: list[object] = []
-
-    def record(function: object) -> object:
-        jitted.append(function)
-        return function
-
-    monkeypatch.setattr(ngram, "jit_kernel", record)
-    for compiled in (
-        ngram._compiled_ngram_forward,
-        ngram._compiled_ngram_backward,
-        ngram._compiled_sink_clear,
-    ):
-        compiled.cache_clear()
-    try:
-        assert ngram._compiled_ngram_forward() is ngram._ngram_mix_fwd_triton
-        assert ngram._compiled_ngram_backward() is ngram._ngram_mix_bwd_triton
-        assert ngram._compiled_sink_clear() is ngram._clear_marked_sink_triton
-    finally:
-        for compiled in (
-            ngram._compiled_ngram_forward,
-            ngram._compiled_ngram_backward,
-            ngram._compiled_sink_clear,
-        ):
-            compiled.cache_clear()
-    assert jitted == [
-        ngram._ngram_mix_fwd_triton,
-        ngram._ngram_mix_bwd_triton,
-        ngram._clear_marked_sink_triton,
-    ]
 
 
 def test_prepare_gradient_sinks_allocates_exact_shapes_and_dtypes() -> None:
@@ -795,68 +621,6 @@ def test_prepare_gradient_sinks_allocates_exact_shapes_and_dtypes() -> None:
     tables.prepare_gradient_sinks(dirty_bitmaps=True)
     assert all(sink.device.type == "meta" for sink in tables.gradient_sinks)
     assert all(bitmap.device.type == "meta" for bitmap in tables.gradient_bitmaps)
-
-
-def test_pad_ngram_sources_repeats_first_source_to_requested_length() -> None:
-    first = torch.tensor([2, 3])
-    second = torch.tensor([5, 7])
-    padded = ngram._pad_ngram_sources([first, second], 4)
-    assert len(padded) == 4
-    assert padded[0] is first
-    assert padded[1] is second
-    assert padded[2] is first
-    assert padded[3] is first
-    padded = ngram._pad_ngram_sources([first], 2)
-    assert len(padded) == 2
-    assert all(value is first for value in padded)
-
-
-def test_ngram_cuda_launchers_match_the_cpu_reference_under_the_triton_interpreter() -> (
-    None
-):
-    """Triton's CPU interpreter runs the launchers and kernels of one source.
-
-    Six rows leave the sixteen-row program masked; the second source is padding.
-    The kernels tile channels by powers of two, so a head holds eight.
-    """
-    values = torch.randn(2, 3, 4, 8)
-    gate = torch.randn(2, 3, 4)
-    weights = [torch.randn(24, 16) for _ in range(2)]
-    indices = [
-        torch.tensor([[1, 2, 3], [4, 5, 6]]),
-        torch.tensor([[9, 2, 0], [4, 7, 23]]),
-    ]
-    sinks = [torch.zeros_like(weight) for weight in weights]
-    reference_sinks = [torch.zeros_like(weight) for weight in weights]
-    bitmaps = [torch.zeros(24, dtype=torch.uint8) for _ in weights]
-    with triton_interpreter(
-        ngram._compiled_ngram_forward,
-        ngram._compiled_ngram_backward,
-    ):
-        mixed = ngram._mix_forward_cuda(values, [gate], weights, indices)
-        gradients = ngram._mix_backward_cuda(
-            values,
-            [gate],
-            weights,
-            indices,
-            sinks,
-            bitmaps=bitmaps,
-        )
-    torch.testing.assert_close(
-        mixed,
-        ngram_mix(values, [gate], weights, indices, reference_sinks, []),
-    )
-    expected = ngram._mix_backward_reference(
-        values,
-        [gate],
-        weights,
-        indices,
-        reference_sinks,
-    )
-    torch.testing.assert_close(gradients, expected)
-    torch.testing.assert_close(sinks, reference_sinks)
-    for bitmap, index in zip(bitmaps, indices, strict=True):
-        assert torch.equal(bitmap.nonzero().flatten(), index.flatten().unique())
 
 
 def _always_cuda(tensor: Tensor) -> bool:

@@ -444,6 +444,7 @@ differ.
 | `env.py` | The learner's view: 2,048 envs in four buffers on worker threads |
 | `model.py` | The MinGRU policy |
 | `rollout.py` | Action sampling and the actor's CUDA graphs |
+| `sample_kernel.py`, `step_kernel.py` | Their Triton kernels |
 | `train_step.py` | One PPO epoch |
 | `metric.py`, `evaluation.py` | The score and the eval protocol |
 | `data.py` | The loop's cadence: one tick per epoch |

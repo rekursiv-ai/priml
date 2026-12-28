@@ -12,7 +12,7 @@ names its file here.
 | `LightningDiT` | [JingfengYao/LightningDiT](https://github.com/JingfengYao/LightningDiT) @ `9860985` | MIT | `model/ae/latent_norm.py` |
 | `Muon` | [KellerJordan/Muon](https://github.com/KellerJordan/Muon) | MIT | `optimizers/muon.py` |
 | `PSLP` | [dance858/PSLP](https://github.com/dance858/PSLP) | Apache-2.0 | `baselines/convextok/presolver` |
-| `PufferLib` | [PufferAI/PufferLib](https://github.com/PufferAI/PufferLib) @ `6ffa5b10` | MIT | `baselines/craftax`, `loss/policy_gradient*.py`, `math/advantage.py`, `model/embedding.py`, `model/min_gru.py`, `optimizers/fused_muon.py` |
+| `PufferLib` | [PufferAI/PufferLib](https://github.com/PufferAI/PufferLib) @ `6ffa5b10` | MIT | `baselines/craftax`, `loss/policy_gradient*.py`, `math/advantage.py`, `model/embedding.py`, `model/multi_hot_kernel.py`, `model/min_gru*.py`, `optimizers/fused_muon.py`, `optimizers/muon_kernel.py` |
 | `PyTorch` | [pytorch/pytorch](https://github.com/pytorch/pytorch) | BSD-3-Clause | `math/pooling.py` |
 | `RAE` | [bytetriper/RAE](https://github.com/bytetriper/RAE) @ `a4d18c4` | MIT | `model/ae/rae.py` |
 | `REG` | [SwayStar123/REG](https://github.com/SwayStar123/REG) @ `3c51606` | MIT | `model/ae/invae.py` |

@@ -26,7 +26,7 @@ from priml.model.attention.kernel import (
     divide_by_root,
     multiply_by_inverse_root,
 )
-from priml.model.attention.paged_decode import PagedDecode
+from priml.model.attention.paged_decode_kernel import PagedDecode
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
 from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden

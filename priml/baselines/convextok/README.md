@@ -155,7 +155,7 @@ at 56.9 GiB.
 | `presolver/` | LP -> reduced LP and postsolve (`core.py` Numba kernels, `bulk.py` torch sorts, `presolve.py` main loop) |
 | `scaling.py` | reduced LP -> scaled LP |
 | `step_size.py` | scaled matrix -> initial step (power iteration) |
-| `spmv.py` | deterministic CSR products (Triton on CUDA) |
+| `spmv.py` | deterministic CSR products (on CUDA, `spmv_kernel.py`'s Triton) |
 | `pdlp.py` | scaled LP -> solution (`Pdlp.Config` holds the solver constants) |
 | `rounding.py` | `t`, candidates -> vocabulary (`det`, `bias`, `all_ones`) |
 | `export.py` | vocabulary -> `tokenizer.json` |

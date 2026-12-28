@@ -68,7 +68,8 @@ from priml.baselines.craftax.policies.pqn import (
     PreviousAction,
 )
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN
-from priml.baselines.craftax.rollout import PhiloxSampler, TorchPhiloxSampler
+from priml.baselines.craftax.rollout import TorchPhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.testing import (
     assert_golden,
     config_deltas,
@@ -93,7 +94,8 @@ from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.math.schedules import linear
 from priml.model.init import fan_in_truncated_normal, kaiming_uniform
-from priml.model.min_gru import TorchScan, TritonScan
+from priml.model.min_gru import TorchScan
+from priml.model.min_gru_kernel import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden

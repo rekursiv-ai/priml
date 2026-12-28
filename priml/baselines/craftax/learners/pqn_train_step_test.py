@@ -35,7 +35,8 @@ from priml.baselines.craftax.learners.pqn_train_step import (
 )
 from priml.baselines.craftax.learners.practice import FrontierPractice
 from priml.baselines.craftax.policies.pqn import EpsilonGreedy, GreedySampler
-from priml.baselines.craftax.rollout import PhiloxSampler, TorchPhiloxSampler
+from priml.baselines.craftax.rollout import TorchPhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.testing import (
     FakeEnv,
     StoppingAccelerator,

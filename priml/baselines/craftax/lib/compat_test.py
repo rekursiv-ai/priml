@@ -19,15 +19,15 @@ import pytest
 import torch
 
 from priml.baselines.craftax.experiments import exp000
-from priml.baselines.craftax.lib import compat
+from priml.baselines.craftax.lib import compat, exact_kernel
 from priml.baselines.craftax.lib.compat import (
-    LAUNCH_OPTIONS,
     ExactMuon,
     ExactPhiloxSampler,
     ExactPPO,
     ExactScan,
     sum_squares,
 )
+from priml.baselines.craftax.lib.exact_kernel import LAUNCH_OPTIONS
 from priml.baselines.craftax.testing import portable_uniform
 from priml.baselines.craftax.train_step import AgentWindows
 from priml.loss import policy_gradient_kernel
@@ -38,7 +38,7 @@ from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden
 from priml.testing.launches import DispatchLog
 from priml.testing.policy_gradient import random_minibatch
-from priml.testing.triton_interpreter import is_jit, triton_interpreter
+from priml.testing.triton_interpreter import triton_interpreter
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -202,31 +202,6 @@ def test_the_exact_muon_reproduces_its_golden(regenerate_b4b: bool) -> None:
     )
 
 
-def test_the_sum_kernels_jit_their_bodies_once_with_the_shared_tree() -> None:
-    kernels = compat._sum_squares_kernels()
-    assert compat._sum_squares_kernels() is kernels
-    for kernel, body in (
-        (kernels.partials, compat._sum_squares_partials_triton),
-        (kernels.total, compat._sum_squares_total_triton),
-    ):
-        assert kernel.fn.__code__ is body.__code__
-        tree = cast(object, kernel.fn.__globals__["_halving_tree_triton"])
-        assert is_jit(tree)
-        assert tree.fn.__code__ is compat._halving_tree_triton.__code__
-    ordered = compat._ordered_sum_kernel()
-    assert compat._ordered_sum_kernel() is ordered
-    assert ordered.fn.__code__ is compat._ordered_sum_triton.__code__
-
-
-@pytest.mark.usefixtures("interpreted_kernels")
-def test_the_interpreted_sum_of_squares_kernels_follow_the_torch_tree() -> None:
-    # A second grid-stride pass needs over 65,536 values, 1.2 s interpreted; the
-    # GPU test covers it.
-    generator = torch.Generator().manual_seed(0)
-    values = torch.randn(300, generator=generator).to(torch.bfloat16)
-    assert torch.equal(compat._sum_squares_cuda(values), sum_squares(values))
-
-
 @pytest.mark.usefixtures("interpreted_kernels")
 def test_the_interpreted_block_sum_adds_the_blocks_in_order() -> None:
     partials = torch.zeros(3, len(TorchPPO.Config.LOSS_NAMES))
@@ -309,8 +284,8 @@ def test_the_exact_rule_issues_pufferlibs_intrinsics() -> None:
 
 @pytest.fixture
 def interpreted_kernels() -> Iterator[None]:
-    """Run the module's Triton kernels through Triton's CPU interpreter, uncached."""
-    with triton_interpreter(compat._sum_squares_kernels, compat._ordered_sum_kernel):
+    """Run the ordered sum's Triton kernel through Triton's CPU interpreter, uncached."""
+    with triton_interpreter(exact_kernel._ordered_sum_kernel):
         yield
 
 

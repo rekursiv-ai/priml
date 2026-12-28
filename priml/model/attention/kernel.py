@@ -22,7 +22,7 @@ from torch.nn import functional
 import torch
 
 from priml.model.attention import flash
-from priml.model.attention.paged_decode import PagedDecode
+from priml.model.attention.paged_decode_kernel import PagedDecode
 from priml.model.attention.window import causal_chunk_mask, combined_mask, segment_mask
 
 

@@ -13,9 +13,9 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.model.attention import paged_decode
+from priml.model.attention import paged_decode_kernel
 from priml.model.attention.kernel import _gathered
-from priml.model.attention.paged_decode import PagedDecode
+from priml.model.attention.paged_decode_kernel import PagedDecode
 from priml.testing.triton_interpreter import triton_interpreter
 
 
@@ -39,7 +39,7 @@ def test_keys_split_until_the_programs_fill_eight_per_processor(
     properties = Mock(return_value=SimpleNamespace(multi_processor_count=170))
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     device = torch.device("cuda", 0)
-    splits = paged_decode._splits(
+    splits = paged_decode_kernel._splits(
         rows,
         8,
         device,
@@ -67,7 +67,7 @@ def test_the_split_reads_its_programs_per_processor_and_most_splits(
     """
     properties = Mock(return_value=SimpleNamespace(multi_processor_count=132))
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
-    splits = paged_decode._splits(
+    splits = paged_decode_kernel._splits(
         128,
         8,
         torch.device("cuda", 0),
@@ -102,7 +102,7 @@ def test_steps_of_more_than_128_sequences_read_128_keys_a_block(
     """
     launches: list[_Launch] = []
     recorded = (_Recorded(launches), _Recorded(launches))
-    monkeypatch.setattr(paged_decode, "_kernels", lambda: recorded)
+    monkeypatch.setattr(paged_decode_kernel, "_kernels", lambda: recorded)
     properties = Mock(return_value=SimpleNamespace(multi_processor_count=132))
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     _decoded(PagedDecode.Config(), rows=rows, dim=dim)
@@ -127,7 +127,7 @@ def test_the_config_sets_every_launch_size_and_where_the_large_block_starts(
     """No size is fixed in the kernel's module: another GPU's fastest are a config's."""
     launches: list[_Launch] = []
     recorded = (_Recorded(launches), _Recorded(launches))
-    monkeypatch.setattr(paged_decode, "_kernels", lambda: recorded)
+    monkeypatch.setattr(paged_decode_kernel, "_kernels", lambda: recorded)
     properties = Mock(return_value=SimpleNamespace(multi_processor_count=10))
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     config = PagedDecode.Config()
@@ -169,6 +169,31 @@ def test_a_decode_refuses_a_size_no_launch_can_take(
         config.make()
 
 
+def test_a_decode_takes_the_smallest_sizes_and_the_callers_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launches: list[_Launch] = []
+    recorded = (_Recorded(launches), _Recorded(launches))
+    monkeypatch.setattr(paged_decode_kernel, "_kernels", lambda: recorded)
+    properties = Mock(return_value=SimpleNamespace(multi_processor_count=1))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    config = PagedDecode.Config()
+    config.programs_per_processor = config.num_stages = config.num_stages_large = 1
+    pool = torch.empty(3, 4, 2, 16)
+    config.make()(
+        torch.empty(2, 6, 16),
+        pool,
+        pool,
+        seqused_k=torch.tensor([5, 7], dtype=torch.int32),
+        page_table=torch.zeros(2, 3, dtype=torch.int32),
+        window=-1,
+        scale=0.5,
+    )
+    [(grid, _, kwargs)] = launches
+    assert grid == (2, 2, 1)
+    assert (kwargs["logit_scale"], kwargs["num_stages"]) == (0.5, 1)
+
+
 @pytest.mark.parametrize("window", [-1, 0, 5])
 @pytest.mark.parametrize("splits", [1, 2, 4])
 @pytest.mark.parametrize("block_n", [64, 128])
@@ -186,8 +211,8 @@ def test_decode_matches_attention_over_gathered_pages(
     q = torch.randn(3, 6, 16)
     seqused_k = torch.tensor([9, 2, 0], dtype=torch.int32)
     page_table = torch.tensor([[4, 1, 0], [2, 0, 0], [0, 0, 0]], dtype=torch.int32)
-    with triton_interpreter(paged_decode._kernels):
-        out = paged_decode._launch(
+    with triton_interpreter(paged_decode_kernel._kernels):
+        out = paged_decode_kernel._launch(
             q,
             k,
             v,
@@ -224,7 +249,7 @@ def test_the_op_splits_by_the_device_and_scales_by_the_width_by_default(
     q = torch.randn(6, 3, 16).transpose(0, 1)
     seqused_k = torch.tensor([7, 3, 5], dtype=torch.int32)
     page_table = torch.tensor([[1, 3], [2, 0], [0, 3]], dtype=torch.int32)
-    with triton_interpreter(paged_decode._kernels):
+    with triton_interpreter(paged_decode_kernel._kernels):
         out = PagedDecode.Config().make()(
             q,
             k,
@@ -254,10 +279,10 @@ def test_split_spans_meet_in_float32_scratch(monkeypatch: pytest.MonkeyPatch) ->
     """
     launches: list[_Launch] = []
     recorded = (_Recorded(launches), _Recorded(launches))
-    monkeypatch.setattr(paged_decode, "_kernels", lambda: recorded)
+    monkeypatch.setattr(paged_decode_kernel, "_kernels", lambda: recorded)
     q = torch.randn(3, 4, 16, dtype=torch.bfloat16)
     pool = torch.randn(5, 3, 2, 16, dtype=torch.bfloat16)
-    out = paged_decode._launch(
+    out = paged_decode_kernel._launch(
         q,
         pool,
         pool,
@@ -282,7 +307,7 @@ def test_split_spans_meet_in_float32_scratch(monkeypatch: pytest.MonkeyPatch) ->
 def test_the_decode_fake_declares_a_contiguous_output() -> None:
     q = torch.empty(4, 3, 16).transpose(0, 1)
     pool = torch.empty(5, 3, 2, 16)
-    out = paged_decode._paged_decode_fake(
+    out = paged_decode_kernel._paged_decode_fake(
         q,
         pool,
         pool,

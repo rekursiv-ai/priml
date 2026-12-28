@@ -68,11 +68,11 @@ from priml.baselines.craftax.model import MinGRUPolicy, Policy, PolicyConfig
 from priml.baselines.craftax.rollout import (
     CAPTURE_LOCK,
     FeatureSource,
-    PhiloxSampler,
     Rollout,
     Sampler,
     TorchPhiloxSampler,
 )
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.world_model.context import (
     ContextReplay,
     Contexts,
@@ -85,7 +85,7 @@ from priml.baselines.craftax.world_model.feature import (
 from priml.loss.policy_gradient import PPO, TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.math.schedules import Schedule, cosine
-from priml.model.min_gru import TritonScan
+from priml.model.min_gru_kernel import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
 from priml.optimizers.lr import remember_initial_lrs
 from priml.paths import resolve_working_dir
