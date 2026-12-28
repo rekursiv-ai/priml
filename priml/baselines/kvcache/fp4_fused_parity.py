@@ -3,7 +3,7 @@
 Triton compiles for a named target without a GPU, but the first compile in a
 process costs most of a second, so the tile matrix runs here, by hand, with
 ``pytest -m '' -n 0`` and this file. Each tile's launch metadata is a text
-golden; ``--regenerate-golden`` records it anew. ``fp4_fused_test`` owns it,
+golden; ``--regenerate-golden`` records it anew. ``fp4_attention_kernel_test`` owns it,
 checking the recorded tiles are the ones the module launches, and keeps the
 interpreted kernel's numbers.
 """
@@ -18,7 +18,7 @@ import inspect
 import pytest
 import torch
 
-from priml.baselines.kvcache.fp4_fused import (
+from priml.baselines.kvcache.fp4_attention_kernel import (
     _compiled_fp4_attention,
     _fp4_attention_forward_triton,
 )

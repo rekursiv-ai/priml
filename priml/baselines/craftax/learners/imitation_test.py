@@ -24,7 +24,7 @@ import torch
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.learners.imitation import BranchImitation, imitation_loss
 from priml.baselines.craftax.model import MinGRUPolicy
-from priml.baselines.craftax.rollout import PhiloxSampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.baselines.craftax.testing import (
     packed_observations,
     portable_uniform,
@@ -38,7 +38,7 @@ from priml.baselines.craftax.train_step import (
     LearnerRollout,
 )
 from priml.loss.policy_gradient_kernel import TritonPPO
-from priml.model.min_gru import TritonScan
+from priml.model.min_gru_kernel import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_tensor_golden

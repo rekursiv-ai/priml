@@ -13,8 +13,8 @@ import pytest
 import torch
 
 from priml.math.gated_delta_rule import recurrent_gated_delta_rule
-from priml.model.attention import paged_delta
-from priml.model.attention.paged_delta import PagedDelta
+from priml.model.attention import paged_delta_kernel
+from priml.model.attention.paged_delta_kernel import PagedDelta
 from priml.testing.triton_interpreter import triton_interpreter
 
 
@@ -41,7 +41,7 @@ def test_each_sequence_convolves_after_its_slot_s_history_and_leaves_its_last_in
     slots = torch.tensor([3, 1, 4])
     bounds = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0, dtype=torch.int32)
     before = conv.clone()
-    with triton_interpreter(paged_delta._kernels):
+    with triton_interpreter(paged_delta_kernel._kernels):
         out = config.make().convolve(
             x,
             conv=conv,
@@ -74,7 +74,7 @@ def test_rows_that_lie_apart_convolve_as_rows_side_by_side(lengths: list[int]) -
     results: list[tuple[Tensor, Tensor]] = []
     for x in (wide[:, :6], wide[:, :6].contiguous()):
         conv = history.clone()
-        with triton_interpreter(paged_delta._kernels):
+        with triton_interpreter(paged_delta_kernel._kernels):
             out = delta.convolve(
                 x,
                 conv=conv,
@@ -93,7 +93,7 @@ def test_a_float32_convolution_answers_in_the_layer_s_dtype() -> None:
     x = torch.randn(3, 5, dtype=torch.bfloat16)
     conv = torch.zeros(4, 5, 2)
     slots = torch.tensor([1, 3, 2])
-    with triton_interpreter(paged_delta._kernels):
+    with triton_interpreter(paged_delta_kernel._kernels):
         out = (
             PagedDelta.Config()
             .make()
@@ -128,7 +128,7 @@ def test_a_step_matches_the_recurrent_rule_and_writes_only_its_slots(
     beta = torch.rand(3, 4)
     slots = torch.tensor([4, 1, 5])
     before = recurrent.clone()
-    with triton_interpreter(paged_delta._kernels):
+    with triton_interpreter(paged_delta_kernel._kernels):
         out = config.make().step(qkv, recurrent=recurrent, g=g, beta=beta, slots=slots)
     expected, state = _stepped(qkv, before[slots], g=g, beta=beta)
     torch.testing.assert_close(out, expected)
@@ -145,7 +145,7 @@ def test_a_bfloat16_step_keeps_its_state_in_float32() -> None:
     beta = torch.rand(2, 3, dtype=torch.bfloat16)
     slots = torch.tensor([2, 1])
     expected, state = _stepped(qkv, recurrent[slots], g=g, beta=beta)
-    with triton_interpreter(paged_delta._kernels):
+    with triton_interpreter(paged_delta_kernel._kernels):
         out = (
             PagedDelta.Config()
             .make()
@@ -171,7 +171,7 @@ def test_the_config_sets_every_launch_size(
     """
     launches: list[tuple[tuple[int, ...], dict[str, object]]] = []
     recorded = _Recorded(launches)
-    monkeypatch.setattr(paged_delta, "_kernels", lambda: (recorded,) * 3)
+    monkeypatch.setattr(paged_delta_kernel, "_kernels", lambda: (recorded,) * 3)
     config = PagedDelta.Config()
     config.block = 2
     config.num_warps = 4
@@ -232,7 +232,7 @@ def test_a_delta_refuses_a_size_no_launch_can_take(field: str) -> None:
 def test_the_fakes_declare_each_output() -> None:
     x = torch.empty(2, 21)
     slots = torch.zeros(2, dtype=torch.long)
-    mixed = paged_delta._convolve_slots_fake(
+    mixed = paged_delta_kernel._convolve_slots_fake(
         x,
         torch.empty(4, 21, 2),
         # The 1: GatedDeltaNet's conv1d groups by channel, so each has one input.
@@ -245,7 +245,7 @@ def test_the_fakes_declare_each_output() -> None:
         num_warps_prompt=4,
     )
     assert (mixed.shape, mixed.dtype) == (x.shape, x.dtype)
-    out = paged_delta._step_slots_fake(
+    out = paged_delta_kernel._step_slots_fake(
         x,
         torch.empty(4, 3, 8, 5),
         g=torch.empty(2, 3),

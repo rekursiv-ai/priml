@@ -341,7 +341,8 @@ score.
 | File | Responsibility |
 |---|---|
 | `experiments.py` | Experiment factories and budgeted training loop |
-| `model.py`, `attention.py`, `ngram.py` | Model, gates, memory, and fused kernels |
+| `model.py`, `attention.py`, `ngram.py` | Model, gates, and memory |
+| `*_kernel.py` | Their fused Triton kernels, and the sparse update's |
 | `train_step.py` | Training, losses, and reference metric |
 | `optimizers.py` | Sparse updates and schedules |
 | `data.py` | Online packing, prepared rows, and reference replay |

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from configgle import PartialConfig
 from torch import Tensor, nn
@@ -27,11 +26,6 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Identity
-from priml.testing.triton_interpreter import triton_interpreter
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 def test_memory_gates_start_at_zero_without_bias() -> None:
@@ -339,8 +333,8 @@ def test_qk_ops_dispatch_cuda_tensors_to_the_cuda_launchers(
         return first, second
 
     monkeypatch.setattr(_CudaLooking, "is_cuda", property(_reports_cuda))
-    monkeypatch.setattr(attention, "_qk_forward_cuda", forward_cuda)
-    monkeypatch.setattr(attention, "_qk_backward_cuda", backward_cuda)
+    monkeypatch.setattr(attention, "qk_forward_cuda", forward_cuda)
+    monkeypatch.setattr(attention, "qk_backward_cuda", backward_cuda)
     q = torch.randn(2, 3, 4, 8).as_subclass(_CudaLooking)
     k = torch.randn(2, 3, 4, 8)
     cos, sin = torch.ones(3, 4), torch.zeros(3, 4)
@@ -593,40 +587,6 @@ def test_reset_parameters_redraws_every_memory_gate() -> None:
         assert not bool(gate.weight.isnan().any())
 
 
-def _unjitted(function: Callable[..., object]) -> Callable[..., object]:
-    return function
-
-
-def test_the_qk_kernels_autotune_over_every_block_and_warp_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tuned: list[tuple[int, list[str]]] = []
-
-    def autotune(
-        *,
-        configs: list[object],
-        key: list[str],
-    ) -> Callable[[object], object]:
-        tuned.append((len(configs), key))
-        return lambda kernel: kernel
-
-    def config(meta: dict[str, int], **options: int) -> object:
-        return (meta, options)
-
-    triton = SimpleNamespace(autotune=autotune, Config=config)
-    monkeypatch.setattr(attention, "triton", triton)
-    monkeypatch.setattr(attention, "jit_kernel", _unjitted)
-    attention._compiled_qk_forward.cache_clear()
-    attention._compiled_qk_backward.cache_clear()
-    try:
-        _ = attention._compiled_qk_forward()
-        _ = attention._compiled_qk_backward()
-    finally:
-        attention._compiled_qk_forward.cache_clear()
-        attention._compiled_qk_backward.cache_clear()
-    assert tuned == [(12, ["n_rows"]), (12, ["n_rows"])]
-
-
 def test_qk_validation_rejects_bad_shapes_and_widths() -> None:
     with pytest.raises(ValueError, match="must share one"):
         fused_qk_norm_rope(
@@ -646,43 +606,6 @@ def test_qk_validation_rejects_bad_shapes_and_widths() -> None:
             match=rf"^Head width {width} must be twice a power of two\.$",
         ):
             fused_qk_norm_rope(bad, bad, torch.ones(3, 2), torch.zeros(3, 2))
-
-
-@pytest.mark.parametrize(
-    "shape",
-    [(2, 4, 8, 16), (2, 3, 5, 4)],
-    ids=["whole-blocks", "masked-rows"],
-)
-def test_the_qk_kernels_match_the_fp32_reference_under_the_triton_interpreter(
-    shape: tuple[int, int, int, int],
-) -> None:
-    """Triton's CPU interpreter runs each launcher and kernel body.
-
-    Sixty-four rows fill every block; thirty rows leave the last one masked.
-    """
-    batch, tokens, heads, width = shape
-    # A strided query reaches the launchers' contiguous copies.
-    q = torch.randn(batch, tokens, heads, 2 * width)[..., ::2]
-    k = torch.randn(shape)
-    dq, dk = torch.randn(shape), torch.randn(shape)
-    # The launchers broadcast phase across the head axis.
-    phase = torch.randn(tokens, 1, width // 2)
-    cos, sin = phase.cos(), phase.sin()
-    with triton_interpreter(
-        attention._compiled_qk_forward,
-        attention._compiled_qk_backward,
-    ):
-        outputs = attention._qk_forward_cuda(q, k, cos, sin)
-        gradients = attention._qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
-    for actual, value in zip(outputs, (q, k), strict=True):
-        assert actual.is_contiguous()
-        torch.testing.assert_close(actual, _qk_reference(value, cos, sin))
-    for actual, gradient, value in zip(gradients, (dq, dk), (q, k), strict=True):
-        assert actual.is_contiguous()
-        torch.testing.assert_close(
-            actual,
-            _qk_backward_reference(gradient, value, cos, sin),
-        )
 
 
 if __name__ == "__main__":

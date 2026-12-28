@@ -32,7 +32,7 @@ import torch
 from priml.cost import cost
 from priml.math import gated_delta_rule
 from priml.math.probability import weyl_randn
-from priml.model.attention import gated_delta_net, paged_delta
+from priml.model.attention import gated_delta_net, paged_delta_kernel
 from priml.model.attention.gated_attention_test import spied
 from priml.model.attention.gated_delta_net import GatedDeltaNet, _fla_chunk
 from priml.model.attention.paged_kvcache import PagedDeltaState, PageSlots
@@ -1578,8 +1578,8 @@ def _varlen_rows(
 def _decode_on_the_host(monkeypatch: pytest.MonkeyPatch) -> Mock:
     """Stand in for the in-place decode kernels; return the delta step's mock."""
     stepped = Mock(side_effect=_step_slots)
-    monkeypatch.setattr(paged_delta, "_convolve_slots", _convolve_slots)
-    monkeypatch.setattr(paged_delta, "_step_slots", stepped)
+    monkeypatch.setattr(paged_delta_kernel, "_convolve_slots", _convolve_slots)
+    monkeypatch.setattr(paged_delta_kernel, "_step_slots", stepped)
     return stepped
 
 

@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from contextlib import AbstractContextManager
 
-    from priml.model.attention.paged_decode import PagedDecode
+    from priml.model.attention.paged_decode_kernel import PagedDecode
     from priml.model.custom_types import TensorModule
 
 

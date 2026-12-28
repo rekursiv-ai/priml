@@ -77,14 +77,11 @@ adds ``exp(logit - logsumexp)`` in action order until it exceeds the draw. A
 fall-through lands on the last action, which may be masked, and snaps to the
 last legal one. The log-probability is the sampled logit minus the logsumexp.
 
-:class:`PhiloxSampler` runs that kernel, on a CUDA device only, with Triton's
-``exp`` and ``log``; a subclass replaces the logsumexp's last step and the
-CDF's accumulation by name (:attr:`PhiloxSampler.helpers`), with its launch
-options, for another implementation's rounding. :class:`TorchPhiloxSampler`
+:class:`~priml.baselines.craftax.sample_kernel.PhiloxSampler` runs that as
+one Triton kernel, on a CUDA device only. :class:`TorchPhiloxSampler`
 runs the same algorithm in torch on any device, on the same streams (the
 uniforms are exact) but with torch's precise ``exp``: the reference for the
-algorithm, not for the kernel's bits. The kernel refuses a CPU tensor rather
-than falling back to it, so one config gives one set of bits on every host.
+algorithm, not for the kernel's bits.
 
 Two things here are numpy rather than torch. The Philox reference
 (:func:`philox_uniform`) computes on uint64 words, and torch's CPU kernels
@@ -106,22 +103,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
-from functools import lru_cache, partial
-from typing import (
-    TYPE_CHECKING,
-    ClassVar,
-    Final,
-    NoReturn,
-    Protocol,
-    cast,
-    override,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 
-import re
 import threading
 
-from configgle import Fig, Makes
+from configgle import Fig
 from torch import Tensor
 
 import numpy as np
@@ -139,26 +125,18 @@ from priml.baselines.craftax.game.state import (
     OBS_ROWS,
     OBS_TILE_CHANNELS,
 )
+from priml.baselines.craftax.step_kernel import launch_emit, launch_ingest
 from priml.loss.policy_gradient import TorchPPO
-from priml.loss.policy_gradient_kernel import add_log_triton, masked_logsumexp_triton
-from priml.triton_jit import Kernel, jit_kernel, registered_once, require_power_of_two
+from priml.triton_jit import registered_once
 
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
 
     from numpy.typing import NDArray
-    from triton import language
-
-    import triton
 
     from priml.baselines.craftax.model import Policy
     from priml.baselines.craftax.world_model.feature import RecentDecisions
-else:
-    from wrapt import lazy_import
-
-    triton = lazy_import("triton")
-    language = lazy_import("triton.language")
 
 
 CAPTURE_LOCK: Final = threading.Lock()
@@ -532,101 +510,6 @@ class TorchPhiloxSampler:
 
         """
         return (self.seed + buffer) & (2**64 - 1)
-
-
-class PhiloxSampler(TorchPhiloxSampler):
-    """Sample by masked inverse CDF from one Philox stream per agent, as one kernel.
-
-    CUDA only. It takes :class:`TorchPhiloxSampler`'s seed, counts and keys,
-    but not its sampling: that is the algorithm on other devices, with other
-    bits.
-    """
-
-    class Config(Makes["PhiloxSampler"], TorchPhiloxSampler.Config):
-        """The stream seed and the kernel's launch geometry."""
-
-        block: int = 256
-        """Agents per program."""
-
-        num_warps: int = 8
-        """Warps per program: one agent per thread at the default block."""
-
-    helpers: ClassVar[dict[str, Callable[..., object]]] = {}
-    """Device functions the kernel calls, by name, in place of its own
-    (``add_log_triton``, ``_accumulate_exp_triton``); empty for Triton's
-    standard arithmetic."""
-
-    launch_options: ClassVar[dict[str, bool]] = {}
-    """Keywords the launch adds to Triton's defaults."""
-
-    def __init__(self, config: Config) -> None:
-        """Keep the seed and the launch geometry.
-
-        Args:
-          config: The seed and the geometry.
-
-        Raises:
-          ValueError: The seed is not a 64-bit unsigned value, or the geometry
-            is not a power of two.
-
-        """
-        super().__init__(config)
-        require_power_of_two(block=config.block, num_warps=config.num_warps)
-        self.block = config.block
-        self.num_warps = config.num_warps
-
-    @override
-    def __call__(
-        self,
-        decoded: Tensor,
-        action_mask: Tensor,
-        draws: Tensor,
-        *,
-        buffer: int,
-        dtype: torch.dtype | None = None,
-    ) -> Sampled:
-        """Draw one action per agent and advance every agent's stream, in one launch.
-
-        Args:
-          decoded: ``[agents, num_actions + 1]``, logits then value, on a
-            CUDA device.
-          action_mask: ``[agents, num_actions]``, nonzero where legal.
-          draws: The buffer's draw counts from :meth:`draws`; incremented.
-          buffer: Which buffer these agents are, for the stream seed.
-          dtype: The log-probabilities' and values' dtype; ``decoded``'s if
-            None.
-
-        Returns:
-          sampled: Actions, log-probabilities and values.
-
-        Raises:
-          ValueError: ``decoded`` is not on a CUDA device.
-
-        """
-        agents = decoded.shape[0]
-        actions = torch.empty(agents, dtype=torch.float32, device=decoded.device)
-        logprobs = torch.empty(
-            agents,
-            dtype=dtype or decoded.dtype,
-            device=decoded.device,
-        )
-        values = torch.empty_like(logprobs)
-        key = self.key(buffer)
-        _sample_op(type(self))(
-            [decoded.contiguous(), action_mask.contiguous()],
-            draws,
-            [actions, logprobs, values],
-            key_low=key & 0xFFFFFFFF,
-            key_high=key >> 32,
-            block=self.block,
-            num_warps=self.num_warps,
-        )
-        return Sampled(actions=actions, logprobs=logprobs, values=values)
-
-    @classmethod
-    def kernel(cls) -> Kernel:
-        """Return the kernel every launch runs: this module's, jitted with :attr:`helpers`."""
-        return _sample_kernel(**cls.helpers)
 
 
 def philox_uniforms(seed: int, subsequence: int, count: int) -> NDArray[np.float32]:
@@ -1767,12 +1650,6 @@ def _philox(
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _StepKernels:
-    ingest: triton.JITFunction[..., object]
-    emit: triton.JITFunction[..., object]
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class _StepOps:
     ingest: Callable[..., None]
     emit: Callable[..., None]
@@ -1786,14 +1663,14 @@ def _step_ops(library: str) -> _StepOps:
     schema = "(Tensor[] inputs, Tensor(a!)[] outputs, *, int agents_total) -> ()"
     ingest = torch.library.custom_op(
         f"{library}::step_ingest",
-        _launch_ingest,
+        launch_ingest,
         mutates_args=("outputs",),
         schema=schema,
     )
     ingest.register_kernel("cpu", _ingest_torch)
     emit = torch.library.custom_op(
         f"{library}::step_emit",
-        _launch_emit,
+        launch_emit,
         mutates_args=("outputs",),
         schema=schema,
     )
@@ -1825,48 +1702,6 @@ def _ingest_torch(
     torch.where(step[:, None, None] == 0, state, initial_states, out=initial_states)
 
 
-def _launch_ingest(
-    inputs: list[Tensor],
-    outputs: list[Tensor],
-    *,
-    agents_total: int,
-) -> None:
-    """Do what :func:`_ingest_torch` does, in one launch."""
-    observations_in, mask_in, rewards_in, terminals_in, step, _ = inputs
-    state = outputs[0]
-    agents, obs_size = observations_in.shape
-    num_actions = mask_in.shape[1]
-    layers, _, width = state.shape
-    block = 1024
-    counts = [
-        -(-agents * obs_size // block),
-        -(-agents * num_actions // block),
-        -(-agents // block),
-        -(-layers * agents * width // block),
-    ]
-    _kernels().ingest[(sum(counts),)](
-        observations_in,
-        mask_in,
-        rewards_in,
-        terminals_in,
-        state,
-        step,
-        *outputs[1:],
-        agents,
-        obs_size,
-        num_actions,
-        width,
-        layers,
-        counts[0],
-        counts[1],
-        counts[2],
-        agents_total,
-        outputs[3].shape[0],
-        block=block,
-        num_warps=4,
-    )
-
-
 # ``inputs``: the sampler's actions, log-probabilities and values, then the step
 # counter; ``outputs``: the slot's three rows they are stored at.
 def _emit_torch(
@@ -1882,363 +1717,3 @@ def _emit_torch(
     actions_out.index_copy_(0, step, actions[None])
     log_probs_out.index_copy_(0, step, log_probs[None])
     values_out.index_copy_(0, step, values[None])
-
-
-def _launch_emit(
-    inputs: list[Tensor],
-    outputs: list[Tensor],
-    *,
-    agents_total: int,
-) -> None:
-    """Store the sampler's three rows at ``step`` in one launch."""
-    agents = inputs[0].shape[0]
-    block = 1024
-    _kernels().emit[(-(-agents // block),)](
-        *inputs,
-        *outputs,
-        agents,
-        agents_total,
-        outputs[0].shape[0],
-        block=block,
-        num_warps=4,
-    )
-
-
-@lru_cache(maxsize=1)
-def _kernels() -> _StepKernels:
-    """Jit the step's kernels once, on first use, so importing needs no Triton."""
-    return _StepKernels(
-        ingest=jit_kernel(_ingest_triton),
-        emit=jit_kernel(_emit_triton),
-    )
-
-
-# Torch's dispatcher, not the sampler, tells the rows apart: CUDA rows run the launch,
-# host rows the refusal. One op per sampler class, since a subclass's helpers and
-# launch options are part of its arithmetic.
-@registered_once
-def _sample_op(sampler: type[PhiloxSampler]) -> Callable[..., None]:
-    """Register ``sampler``'s launch as a torch custom op."""
-    module = re.sub(r"\W", "_", f"{sampler.__module__}.{sampler.__qualname__}")
-    op = torch.library.custom_op(
-        f"priml_craftax::{module}_sample",
-        partial(_launch_sample, sampler=sampler),
-        mutates_args=("draws", "outputs"),
-        schema=(
-            "(Tensor[] inputs, Tensor(a!) draws, Tensor(b!)[] outputs, *, "
-            "int key_low, int key_high, int block, int num_warps) -> ()"
-        ),
-    )
-    op.register_kernel("cpu", _refuse_host)
-    return op
-
-
-@lru_cache(maxsize=2)
-def _sample_kernel(**helpers: Callable[..., object]) -> triton.JITFunction[..., object]:
-    """Jit the sampler once per helper set, on first use; importing needs no Triton."""
-    device = {
-        "add_log_triton": add_log_triton,
-        "_accumulate_exp_triton": _accumulate_exp_triton,
-    } | helpers
-    return jit_kernel(
-        _sample_triton,
-        _uniform_triton=jit_kernel(
-            _uniform_triton,
-            _philox_triton=jit_kernel(_philox_triton),
-        ),
-        masked_logsumexp_triton=jit_kernel(
-            masked_logsumexp_triton,
-            add_log_triton=jit_kernel(device["add_log_triton"]),
-        ),
-        _accumulate_exp_triton=jit_kernel(device["_accumulate_exp_triton"]),
-    )
-
-
-# Programs are sectioned: the observations, the mask, the two scalar rows, then the
-# carry. No value is cast before its stores: a store rounds to its tensor's dtype, so the
-# storage decides, bf16 for exp000 and fp32 for experiments.exp010, as the torch path
-# rounds them.
-# The carry rows of ended episodes are zeroed in place, and at ``step == 0`` the
-# (zeroed) carry is also written to the initial states.
-def _ingest_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
-    obs_ptr: language.tensor,
-    mask_ptr: language.tensor,
-    rewards_ptr: language.tensor,
-    terminals_ptr: language.tensor,
-    state_ptr: language.tensor,
-    step_ptr: language.tensor,
-    obs_out_ptr: language.tensor,
-    mask_out_ptr: language.tensor,
-    row_obs_ptr: language.tensor,
-    row_mask_ptr: language.tensor,
-    row_rewards_ptr: language.tensor,
-    row_terminals_ptr: language.tensor,
-    initial_ptr: language.tensor,
-    agents: int,
-    obs_size: int,
-    num_actions: int,
-    width: int,
-    layers: int,
-    obs_programs: int,
-    mask_programs: int,
-    scalar_programs: int,
-    row_stride: int,
-    horizon: int,
-    block: language.constexpr,
-) -> None:
-    """One launch for the step's uploads: rounds, stores, resets, snapshots."""
-    pid = language.program_id(0)
-    step = language.load(step_ptr)
-    # The storage has ``horizon`` rows; a store is bounded by them whatever the
-    # counter holds.
-    in_rows = step < horizon
-    lane = language.arange(0, block)
-    if pid < obs_programs:
-        idx = pid * block + lane
-        live = idx < agents * obs_size
-        value = language.load(obs_ptr + idx, mask=live, other=0.0)
-        language.store(obs_out_ptr + idx, value, mask=live)
-        language.store(
-            row_obs_ptr + step * (row_stride * obs_size) + idx,
-            value,
-            mask=live & in_rows,
-        )
-    elif pid < obs_programs + mask_programs:
-        idx = (pid - obs_programs) * block + lane
-        live = idx < agents * num_actions
-        value = language.load(mask_ptr + idx, mask=live, other=0)
-        language.store(mask_out_ptr + idx, value, mask=live)
-        language.store(
-            row_mask_ptr + step * (row_stride * num_actions) + idx,
-            value,
-            mask=live & in_rows,
-        )
-    elif pid < obs_programs + mask_programs + scalar_programs:
-        idx = (pid - obs_programs - mask_programs) * block + lane
-        live = idx < agents
-        rewards = language.load(rewards_ptr + idx, mask=live, other=0.0)
-        terminals = language.load(terminals_ptr + idx, mask=live, other=0.0)
-        language.store(
-            row_rewards_ptr + step * row_stride + idx,
-            rewards,
-            mask=live & in_rows,
-        )
-        language.store(
-            row_terminals_ptr + step * row_stride + idx,
-            terminals,
-            mask=live & in_rows,
-        )
-    else:
-        idx = (pid - obs_programs - mask_programs - scalar_programs) * block + lane
-        per_layer = agents * width
-        live = idx < layers * per_layer
-        layer = idx // per_layer
-        within = idx % per_layer
-        agent = within // width
-        terminal = language.load(terminals_ptr + agent, mask=live, other=0.0)
-        carry = language.load(state_ptr + idx, mask=live, other=0.0)
-        carry = language.where(terminal != 0.0, 0.0, carry)
-        language.store(state_ptr + idx, carry, mask=live)
-        language.store(
-            initial_ptr + layer * (row_stride * width) + within,
-            carry,
-            mask=live & (step == 0),
-        )
-
-
-def _emit_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
-    actions_ptr: language.tensor,
-    logprobs_ptr: language.tensor,
-    values_ptr: language.tensor,
-    step_ptr: language.tensor,
-    row_actions_ptr: language.tensor,
-    row_logprobs_ptr: language.tensor,
-    row_values_ptr: language.tensor,
-    agents: int,
-    row_stride: int,
-    horizon: int,
-    block: language.constexpr,
-) -> None:
-    """Store the sampler's actions, log-probabilities and values at row ``step``."""
-    idx = language.program_id(0) * block + language.arange(0, block)
-    step = language.load(step_ptr)
-    live = (idx < agents) & (step < horizon)
-    at = step * row_stride + idx
-    language.store(
-        row_actions_ptr + at,
-        language.load(actions_ptr + idx, mask=live),
-        mask=live,
-    )
-    language.store(
-        row_logprobs_ptr + at,
-        language.load(logprobs_ptr + idx, mask=live),
-        mask=live,
-    )
-    language.store(
-        row_values_ptr + at,
-        language.load(values_ptr + idx, mask=live),
-        mask=live,
-    )
-
-
-def _sample_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
-    inputs: language.tuple,
-    outputs: language.tuple,
-    count: int,
-    key0: int,
-    key1: int,
-    num_actions: language.constexpr,
-    block: language.constexpr,
-) -> None:
-    """Sample one agent per lane: the masked inverse CDF at its next draw."""
-    decoded_ptr, mask_ptr, draws_ptr = inputs
-    actions_ptr, logprobs_ptr, values_ptr = outputs
-    idx = language.program_id(0) * block + language.arange(0, block)
-    lanes = idx < count
-    fused = idx * (num_actions + 1)
-    flat = idx * num_actions
-    language.store(
-        values_ptr + idx,
-        language.load(decoded_ptr + fused + num_actions, mask=lanes),
-        mask=lanes,
-    )
-    lse = masked_logsumexp_triton(
-        decoded_ptr + fused,
-        mask_ptr + flat,
-        lanes,
-        num_actions,
-    )
-    draw = language.load(draws_ptr + idx, mask=lanes, other=0)
-    uniform = _uniform_triton(key0, key1, idx, draw)
-    cumsum = language.zeros([block], dtype=language.float32)
-    sampled = language.full([block], num_actions - 1, dtype=language.int32)
-    chosen = language.zeros([block], dtype=language.float32)
-    found = language.zeros([block], dtype=language.int32)
-    last_legal = language.zeros([block], dtype=language.int32)
-    last_logit = language.zeros([block], dtype=language.float32)
-    for action in language.static_range(num_actions):
-        logit = language.load(decoded_ptr + fused + action, mask=lanes, other=0.0)
-        legal = language.load(mask_ptr + flat + action, mask=lanes, other=0.0)
-        logit = language.where(
-            legal.to(language.float32) == 0.0,
-            -1e4,
-            logit.to(language.float32),
-        )
-        cumsum = _accumulate_exp_triton(cumsum, logit - lse)
-        hit = (uniform < cumsum) & (found == 0)
-        sampled = language.where(hit, action, sampled)
-        chosen = language.where(hit, logit, chosen)
-        found = language.where(hit, 1, found)
-        is_legal = legal.to(language.float32) != 0.0
-        last_legal = language.where(is_legal, action, last_legal)
-        last_logit = language.where(is_legal, logit, last_logit)
-    # A fall-through lands on the last action, which may be masked; snap to
-    # the last legal one. A legitimate last pick is legal, so this is exact.
-    snap = sampled == num_actions - 1
-    sampled = language.where(snap, last_legal, sampled)
-    chosen = language.where(snap, last_logit, chosen)
-    language.store(actions_ptr + idx, sampled.to(language.float32), mask=lanes)
-    # The store rounds the log-probability to the decoder's dtype, as the value's is.
-    language.store(logprobs_ptr + idx, chosen - lse, mask=lanes)
-    language.store(draws_ptr + idx, draw + 1, mask=lanes)
-
-
-def _uniform_triton(
-    key0: int,
-    key1: int,
-    agent: language.tensor,
-    draw: language.tensor,
-) -> language.tensor:
-    """Draw ``draw`` of agent ``agent``'s stream as ``curand_uniform`` maps it."""
-    words = _philox_triton(
-        (draw // 4).to(language.uint32),
-        agent.to(language.uint32),
-        (language.zeros(agent.shape, dtype=language.int64) + key0).to(language.uint32),
-        (language.zeros(agent.shape, dtype=language.int64) + key1).to(language.uint32),
-    )
-    index = draw % 4
-    word = language.where(index == 0, words[0], words[1])
-    word = language.where(index == 2, words[2], word)
-    word = language.where(index == 3, words[3], word)
-    return language.fma(
-        word.to(language.float32),
-        2.3283064365386963e-10,
-        1.1641532182693481e-10,
-    )
-
-
-def _philox_triton(
-    counter0: language.tensor,
-    counter2: language.tensor,
-    key0: language.tensor,
-    key1: language.tensor,
-) -> tuple[language.tensor, language.tensor, language.tensor, language.tensor]:
-    """Philox4x32-10 with counter ``(counter0, 0, counter2, 0)`` and key ``(key0, key1)``."""
-    c0 = counter0
-    c1 = language.zeros(counter0.shape, dtype=language.uint32)
-    c2 = counter2
-    c3 = language.zeros(counter0.shape, dtype=language.uint32)
-    k0 = key0
-    k1 = key1
-    m0 = language.full(counter0.shape, 0xD2511F53, dtype=language.uint32)
-    m1 = language.full(counter0.shape, 0xCD9E8D57, dtype=language.uint32)
-    for round_index in language.static_range(10):
-        hi0 = language.umulhi(m0, c0)
-        lo0 = m0 * c0
-        hi1 = language.umulhi(m1, c2)
-        lo1 = m1 * c2
-        c0 = hi1 ^ c1 ^ k0
-        c1 = lo1
-        c2 = hi0 ^ c3 ^ k1
-        c3 = lo0
-        if round_index < 9:
-            k0 = k0 + 0x9E3779B9
-            k1 = k1 + 0xBB67AE85
-    return c0, c1, c2, c3
-
-
-# ``PhiloxSampler.helpers`` replaces this by name to round the CDF's terms and their
-# sum as another implementation does.
-def _accumulate_exp_triton(
-    total: language.tensor,
-    a: language.tensor,
-) -> language.tensor:
-    """Return ``total + exp(a)``, the inverse CDF's next partial sum."""
-    return total + language.exp(a)
-
-
-def _launch_sample(
-    inputs: list[Tensor],
-    draws: Tensor,
-    outputs: list[Tensor],
-    *,
-    sampler: type[PhiloxSampler],
-    key_low: int,
-    key_high: int,
-    block: int,
-    num_warps: int,
-) -> None:
-    """Launch the sampler into the actions, log-probabilities and values; advance ``draws``."""
-    decoded, action_mask = inputs
-    agents, fused = decoded.shape
-    sampler.kernel()[(triton.cdiv(agents, block),)](
-        (decoded, action_mask, draws),
-        tuple(outputs),
-        agents,
-        key_low,
-        key_high,
-        num_actions=fused - 1,
-        block=block,
-        num_warps=num_warps,
-        **sampler.launch_options,
-    )
-
-
-def _refuse_host(inputs: list[Tensor], *operands: object, **launch: object) -> NoReturn:
-    """Refuse host rows, the sampler op's kernel on the CPU: no bit-equal fallback."""
-    del operands, launch
-    msg = (
-        f"PhiloxSampler runs on a CUDA device, not {inputs[0].device}; "
-        "select TorchPhiloxSampler to sample elsewhere"
-    )
-    raise ValueError(msg)

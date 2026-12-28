@@ -1,16 +1,13 @@
-"""Causal attention and fused normalization/rotary kernels.
+"""Causal attention, with fused normalization and rotary embedding.
 
 The attention kernel itself is priml's: ``Sdpa`` in
-``priml.model.attention.kernel``.
-
-Triton parses source annotations as device code. Keep tuple annotations quoted
-and omit future annotations, which makes the formatter remove those quotes.
+``priml.model.attention.kernel``. The fused kernels are
+``qk_norm_rope_kernel``.
 """
 
 from collections.abc import Callable
 from dataclasses import field
-from functools import lru_cache
-from typing import TYPE_CHECKING, Protocol, Self, cast, override
+from typing import Protocol, Self, cast, override
 
 from configgle import Makeable, Makes
 from torch import Tensor, nn
@@ -18,27 +15,16 @@ from torch import Tensor, nn
 import torch
 
 from priml.baselines.nanochat.ngram import NgramSource, ngram_mix
+from priml.baselines.nanochat.qk_norm_rope_kernel import (
+    qk_backward_cuda,
+    qk_forward_cuda,
+)
 from priml.model.attention.rope import rotate_conjugate
 from priml.model.attention.value_gated_attention import ValueGatedAttention
 from priml.model.custom_types import LayerCache, TensorModule, propagate_attr
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Identity
-from priml.triton_jit import jit_kernel
-
-
-if TYPE_CHECKING:
-    from triton import language
-    from triton.language.extra.cuda import libdevice
-    from triton.runtime.autotuner import Autotuner
-
-    import triton
-else:
-    from wrapt import lazy_import
-
-    triton = lazy_import("triton")
-    language = lazy_import("triton.language")
-    libdevice = lazy_import("triton.language.extra.cuda.libdevice")
 
 
 class _FusedContext(Protocol):
@@ -255,7 +241,7 @@ def fused_qk_norm_rope(
     if q.shape[-1] != 2 * half or half <= 0 or half & half - 1:
         raise ValueError(f"Head width {q.shape[-1]} must be twice a power of two.")
     if q.is_cuda:
-        return _qk_forward_cuda(q, k, cos, sin)
+        return qk_forward_cuda(q, k, cos, sin)
     return (
         _qk_reference(q, cos, sin).contiguous(),
         _qk_reference(k, cos, sin).contiguous(),
@@ -284,7 +270,7 @@ def _qk_backward(
 ) -> "tuple[Tensor, Tensor]":
     cos, sin = rotation
     if q.is_cuda:
-        return _qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
+        return qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
     # CPU cat can preserve channels-last cotangents. Normalize inside the opaque
     # operator so AOT cannot elide the copy using its declared contiguous strides.
     return (
@@ -357,226 +343,6 @@ def _qk_autograd(
     q, k, cos, sin = ctx.saved_tensors
     a, b = _qk_backward(dq, dk, q, k, [cos, sin])
     return a, b, None, None
-
-
-def _qk_forward_cuda(
-    q: Tensor,
-    k: Tensor,
-    cos: Tensor,
-    sin: Tensor,
-) -> "tuple[Tensor, Tensor]":
-    """Launch fused query/key RMS normalization and rotary embeddings."""
-    (q, k) = (q.contiguous(), k.contiguous())
-    (b, t, h, d) = q.shape
-    rows = b * t * h
-
-    def grid(meta: dict[str, int]) -> tuple[int]:
-        return (triton.cdiv(rows, meta["block"]),)
-
-    (qo, ko) = (torch.empty_like(q), torch.empty_like(k))
-    _compiled_qk_forward()[grid](
-        buffers=(q, k, cos.contiguous(), sin.contiguous(), qo, ko),
-        n_rows=rows,
-        geometry=(h, t),
-        constants=(1.1920928955078125e-07, d // 2, rows % 32 == 0),
-    )
-    return (qo, ko)
-
-
-def _qk_backward_cuda(
-    dq: Tensor,
-    dk: Tensor,
-    q: Tensor,
-    k: Tensor,
-    *,
-    cos: Tensor,
-    sin: Tensor,
-) -> "tuple[Tensor, Tensor]":
-    """Launch inverse rotation and recomputed RMS normalization gradients."""
-    (q, k) = (q.contiguous(), k.contiguous())
-    (b, t, h, d) = q.shape
-    rows = b * t * h
-
-    def grid(meta: dict[str, int]) -> tuple[int]:
-        return (triton.cdiv(rows, meta["block"]),)
-
-    (qo, ko) = (torch.empty_like(q), torch.empty_like(k))
-    _compiled_qk_backward()[grid](
-        buffers=(
-            dq.contiguous(),
-            dk.contiguous(),
-            q,
-            k,
-            cos.contiguous(),
-            sin.contiguous(),
-            qo,
-            ko,
-        ),
-        n_rows=rows,
-        geometry=(h, t),
-        constants=(1.1920928955078125e-07, d // 2, rows % 32 == 0),
-    )
-    return (qo, ko)
-
-
-@lru_cache(maxsize=1)
-def _compiled_qk_forward() -> "Autotuner":
-    return triton.autotune(
-        configs=[
-            triton.Config({"block": b}, num_warps=w, num_stages=1)
-            for b in (4, 8, 16, 32)
-            for w in (2, 4, 8)
-        ],
-        key=["n_rows"],
-    )(jit_kernel(_qk_norm_rope_fwd_triton))
-
-
-def _qk_norm_rope_fwd_triton(
-    buffers: "tuple[language.tensor, ...]",
-    n_rows: int,
-    geometry: "tuple[int, int]",
-    constants: "tuple[float, language.constexpr, bool]",
-    block: "language.constexpr",
-) -> None:
-    """Normalize and rotate query/key rows, loading each rotary half once."""
-    q_ptr, k_ptr, cos_ptr, sin_ptr, qo_ptr, ko_ptr = buffers
-    n_head, seq_len = geometry
-    eps = constants[0]
-    half: language.constexpr = constants[1]
-    even: language.constexpr = constants[2]
-    pid = language.program_id(0)
-    rows = pid * block + language.arange(0, block)
-    j = language.arange(0, half)
-    base = rows[:, None] * (2 * half) + j[None, :]
-    if even:
-        q1 = language.load(q_ptr + base).to(language.float32)
-        q2 = language.load(q_ptr + base + half).to(language.float32)
-        k1 = language.load(k_ptr + base).to(language.float32)
-        k2 = language.load(k_ptr + base + half).to(language.float32)
-    else:
-        m = (rows < n_rows)[:, None]
-        q1 = language.load(q_ptr + base, mask=m, other=0.0).to(language.float32)
-        q2 = language.load(q_ptr + base + half, mask=m, other=0.0).to(language.float32)
-        k1 = language.load(k_ptr + base, mask=m, other=0.0).to(language.float32)
-        k2 = language.load(k_ptr + base + half, mask=m, other=0.0).to(language.float32)
-    inv_d = 1.0 / (2 * half)
-    rq = libdevice.rsqrt(language.sum(q1 * q1 + q2 * q2, 1) * inv_d + eps)[:, None]
-    rk = libdevice.rsqrt(language.sum(k1 * k1 + k2 * k2, 1) * inv_d + eps)[:, None]
-    pos = rows // n_head % seq_len
-    cs_off = pos[:, None] * half + j[None, :]
-    if even:
-        co = language.load(cos_ptr + cs_off).to(language.float32)
-        si = language.load(sin_ptr + cs_off).to(language.float32)
-    else:
-        m = (rows < n_rows)[:, None]
-        co = language.load(cos_ptr + cs_off, mask=m, other=0.0).to(language.float32)
-        si = language.load(sin_ptr + cs_off, mask=m, other=0.0).to(language.float32)
-    (q1n, q2n) = (q1 * rq, q2 * rq)
-    (k1n, k2n) = (k1 * rk, k2 * rk)
-    qo1 = q1n * co + q2n * si
-    qo2 = q2n * co - q1n * si
-    ko1 = k1n * co + k2n * si
-    ko2 = k2n * co - k1n * si
-    if even:
-        language.store(qo_ptr + base, qo1)
-        language.store(qo_ptr + base + half, qo2)
-        language.store(ko_ptr + base, ko1)
-        language.store(ko_ptr + base + half, ko2)
-    else:
-        m = (rows < n_rows)[:, None]
-        language.store(qo_ptr + base, qo1, mask=m)
-        language.store(qo_ptr + base + half, qo2, mask=m)
-        language.store(ko_ptr + base, ko1, mask=m)
-        language.store(ko_ptr + base + half, ko2, mask=m)
-
-
-@lru_cache(maxsize=1)
-def _compiled_qk_backward() -> "Autotuner":
-    return triton.autotune(
-        configs=[
-            triton.Config({"block": b}, num_warps=w, num_stages=1)
-            for b in (4, 8, 16, 32)
-            for w in (2, 4, 8)
-        ],
-        key=["n_rows"],
-    )(jit_kernel(_qk_norm_rope_bwd_triton))
-
-
-def _qk_norm_rope_bwd_triton(
-    buffers: "tuple[language.tensor, ...]",
-    n_rows: int,
-    geometry: "tuple[int, int]",
-    constants: "tuple[float, language.constexpr, bool]",
-    block: "language.constexpr",
-) -> None:
-    """Undo rotation and differentiate RMS normalization using saved projections."""
-    dq_ptr, dk_ptr, q_ptr, k_ptr, cos_ptr, sin_ptr, dqo_ptr, dko_ptr = buffers
-    n_head, seq_len = geometry
-    eps = constants[0]
-    half: language.constexpr = constants[1]
-    even: language.constexpr = constants[2]
-    pid = language.program_id(0)
-    rows = pid * block + language.arange(0, block)
-    j = language.arange(0, half)
-    base = rows[:, None] * (2 * half) + j[None, :]
-    if even:
-        q1 = language.load(q_ptr + base).to(language.float32)
-        q2 = language.load(q_ptr + base + half).to(language.float32)
-        k1 = language.load(k_ptr + base).to(language.float32)
-        k2 = language.load(k_ptr + base + half).to(language.float32)
-        dq1 = language.load(dq_ptr + base).to(language.float32)
-        dq2 = language.load(dq_ptr + base + half).to(language.float32)
-        dk1 = language.load(dk_ptr + base).to(language.float32)
-        dk2 = language.load(dk_ptr + base + half).to(language.float32)
-    else:
-        m = (rows < n_rows)[:, None]
-        q1 = language.load(q_ptr + base, mask=m, other=0.0).to(language.float32)
-        q2 = language.load(q_ptr + base + half, mask=m, other=0.0).to(language.float32)
-        k1 = language.load(k_ptr + base, mask=m, other=0.0).to(language.float32)
-        k2 = language.load(k_ptr + base + half, mask=m, other=0.0).to(language.float32)
-        dq1 = language.load(dq_ptr + base, mask=m, other=0.0).to(language.float32)
-        dq2 = language.load(dq_ptr + base + half, mask=m, other=0.0).to(
-            language.float32,
-        )
-        dk1 = language.load(dk_ptr + base, mask=m, other=0.0).to(language.float32)
-        dk2 = language.load(dk_ptr + base + half, mask=m, other=0.0).to(
-            language.float32,
-        )
-    pos = rows // n_head % seq_len
-    cs_off = pos[:, None] * half + j[None, :]
-    if even:
-        co = language.load(cos_ptr + cs_off).to(language.float32)
-        si = language.load(sin_ptr + cs_off).to(language.float32)
-    else:
-        m = (rows < n_rows)[:, None]
-        co = language.load(cos_ptr + cs_off, mask=m, other=0.0).to(language.float32)
-        si = language.load(sin_ptr + cs_off, mask=m, other=0.0).to(language.float32)
-    inv_d = 1.0 / (2 * half)
-    rq = libdevice.rsqrt(language.sum(q1 * q1 + q2 * q2, 1) * inv_d + eps)[:, None]
-    rk = libdevice.rsqrt(language.sum(k1 * k1 + k2 * k2, 1) * inv_d + eps)[:, None]
-    (qh1, qh2) = (q1 * rq, q2 * rq)
-    (kh1, kh2) = (k1 * rk, k2 * rk)
-    gq1 = dq1 * co - dq2 * si
-    gq2 = dq1 * si + dq2 * co
-    gk1 = dk1 * co - dk2 * si
-    gk2 = dk1 * si + dk2 * co
-    sq = language.sum(qh1 * gq1 + qh2 * gq2, 1)[:, None]
-    sk = language.sum(kh1 * gk1 + kh2 * gk2, 1)[:, None]
-    dqr1 = (gq1 - qh1 * inv_d * sq) * rq
-    dqr2 = (gq2 - qh2 * inv_d * sq) * rq
-    dkr1 = (gk1 - kh1 * inv_d * sk) * rk
-    dkr2 = (gk2 - kh2 * inv_d * sk) * rk
-    if even:
-        language.store(dqo_ptr + base, dqr1)
-        language.store(dqo_ptr + base + half, dqr2)
-        language.store(dko_ptr + base, dkr1)
-        language.store(dko_ptr + base + half, dkr2)
-    else:
-        m = (rows < n_rows)[:, None]
-        language.store(dqo_ptr + base, dqr1, mask=m)
-        language.store(dqo_ptr + base + half, dqr2, mask=m)
-        language.store(dko_ptr + base, dkr1, mask=m)
-        language.store(dko_ptr + base + half, dkr2, mask=m)
 
 
 def _optional_message[T](

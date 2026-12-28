@@ -56,7 +56,8 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.craftax.rollout import PhiloxSampler, Sampled, Sampler
+from priml.baselines.craftax.rollout import Sampled, Sampler
+from priml.baselines.craftax.sample_kernel import PhiloxSampler
 from priml.loss.policy_gradient import TorchPPO
 from priml.model.linear import Linear
 from priml.model.norm import BatchRenorm, LayerNorm

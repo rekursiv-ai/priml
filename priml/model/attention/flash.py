@@ -18,7 +18,7 @@ the first backward.
 
 ``flash-attn-4`` installs only on Linux, so it is imported at first use, and
 importing this module needs nothing. A paged decode on SM90 and SM120 runs
-``paged_decode``'s Triton kernel, faster there than FA4, torch's FA2 and
+``paged_decode_kernel``'s Triton kernel, faster there than FA4, torch's FA2 and
 flash-attn 2's own paged decode at every batch measured; flash-attn 2 would also
 have to be built against each torch.
 
@@ -41,7 +41,7 @@ from torch.utils.flop_counter import register_flop_formula
 
 import torch
 
-from priml.model.attention.paged_decode import PagedDecode
+from priml.model.attention.paged_decode_kernel import PagedDecode
 
 
 _TRAINING_CAPABILITIES: Final = frozenset({(9, 0), (10, 0)})
