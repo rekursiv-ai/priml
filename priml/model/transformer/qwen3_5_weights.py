@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from torch import Tensor, nn
+from torch import Tensor
 
 import torch
 
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.special import TiedLinear
+from priml.model.state_dict import (
+    native_layout,
+    refuse_unread,
+    take_tensor,
+    text_prefix,
+)
 from priml.model.transformer.block import TransformerBlock
 
 
@@ -43,23 +49,14 @@ def remap_hf_state_dict(
       TypeError: A custom block cannot be mapped from the HF architecture.
 
     """
-    if non_text not in ("reject", "discard"):
-        raise ValueError(f"Unsupported non_text policy: {non_text!r}.")
-    prefixes = [
-        prefix
-        for prefix in ("model.language_model.", "model.", "")
-        if f"{prefix}embed_tokens.weight" in state
-    ]
-    if len(prefixes) != 1:
-        raise ValueError("The checkpoint needs exactly one embed_tokens.weight.")
-    prefix = prefixes[0]
+    prefix = text_prefix(state, prefixes=("model.language_model.", "model.", ""))
     remaining = set(state)
-    expected, finalized = _native_layout(config)
+    expected, finalized = native_layout(config)
     assert isinstance(finalized.block, list)
     mapped: dict[str, Tensor] = {}
     for target, template in expected.items():
         pieces = [
-            _take(
+            take_tensor(
                 state,
                 remaining=remaining,
                 name=name,
@@ -77,7 +74,7 @@ def remap_hf_state_dict(
         isinstance(finalized.proj_out, TiedLinear.Config)
         and "lm_head.weight" in remaining
     ):
-        head = _take(
+        head = take_tensor(
             state,
             remaining=remaining,
             name="lm_head.weight",
@@ -90,14 +87,7 @@ def remap_hf_state_dict(
             raise ValueError("Tied lm_head.weight must match the embedding device.")
         if not torch.equal(head, embedding):
             raise ValueError("Tied lm_head.weight differs from the embedding weight.")
-    if non_text == "discard":
-        remaining = {
-            name
-            for name in remaining
-            if not name.startswith(("model.visual.", "visual.", "mtp.", "model.mtp."))
-        }
-    if remaining:
-        raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")
+    refuse_unread(remaining, non_text=non_text)
     return mapped
 
 
@@ -129,10 +119,15 @@ def export_hf_state_dict(
       TypeError: A custom block cannot be mapped to the HF architecture.
 
     """
-    expected, _ = _native_layout(config)
+    expected, _ = native_layout(config)
     remaining = set(state)
     for target, template in expected.items():
-        _take(state, remaining=remaining, name=target, shape=tuple(template.shape))
+        take_tensor(
+            state,
+            remaining=remaining,
+            name=target,
+            shape=tuple(template.shape),
+        )
     if remaining:
         raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")
     return {
@@ -165,7 +160,7 @@ def export_hf_plan(
       TypeError: A custom block cannot be mapped to the HF architecture.
 
     """
-    expected, finalized = _native_layout(config)
+    expected, finalized = native_layout(config)
     assert isinstance(finalized.block, list)
     plan: list[tuple[str, str, slice]] = []
     for target, template in expected.items():
@@ -183,35 +178,6 @@ def export_hf_plan(
             plan.append((name, target, slice(start, start + rows)))
             start += rows
     return plan
-
-
-def _native_layout(
-    config: DeepModelConfig,
-) -> tuple[dict[str, Tensor], DeepModelConfig]:
-    """Return the meta-device native state dict and the finalized config."""
-    with torch.device("meta"):
-        module = config.make()
-    if not isinstance(module, nn.Module):
-        raise TypeError("A deep model config must build an nn.Module.")
-    return module.state_dict(), config.copy_tree().finalize()
-
-
-def _take(
-    state: dict[str, Tensor],
-    *,
-    remaining: set[str],
-    name: str,
-    shape: tuple[int, ...],
-) -> Tensor:
-    if name not in remaining:
-        raise ValueError(f"Missing checkpoint weight: {name}.")
-    value = state[name]
-    if tuple(value.shape) != shape:
-        raise ValueError(f"{name} has shape {tuple(value.shape)}; expected {shape}.")
-    if not value.is_floating_point():
-        raise ValueError(f"{name} must be an unquantized floating-point tensor.")
-    remaining.remove(name)
-    return value
 
 
 def _sources(

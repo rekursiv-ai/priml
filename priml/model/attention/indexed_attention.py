@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, field
-from functools import partial
 from typing import Self, cast, override
 
 import itertools
@@ -30,7 +29,7 @@ from torch.nn import functional
 import torch
 
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, rotated_head_major
+from priml.model.attention.rope import rotated_head_major
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
@@ -46,26 +45,6 @@ from priml.model.linear import Linear
 from priml.model.norm import CenteredRMSNorm
 
 
-def _rope() -> RoPE.Config:
-    """Return Qwen4-35B-A3B's rotary: the first 64 of 256 channels, base 1e7."""
-    rope = RoPE.Config()
-    rope.channels_head = 64
-    rope.frequencies = HuggingFaceFrequencies.Config(base=1e7)
-    return rope
-
-
-def _attention() -> GatedAttention.Config:
-    """Return Qwen4-35B-A3B's gated attention: 16 query heads over 2 key heads."""
-    attention = GatedAttention.Config()
-    attention.num_heads = 16
-    attention.num_heads_kv = 2
-    attention.channels_head = 256
-    attention.init_weight = partial(nn.init.normal_, std=0.02)
-    attention.norm_qk = CenteredRMSNorm.Config()
-    attention.rope = _rope()
-    return attention
-
-
 class BlockSelector(nn.Module):
     """Pick, per query, the keys of the best blocks before it and of its own block."""
 
@@ -75,23 +54,19 @@ class BlockSelector(nn.Module):
 
         _: KW_ONLY
 
-        num_heads: int = 4
+        num_heads: int = 1
         """Query heads the block scores sum over."""
 
-        channels_head: int = 128
+        channels_head: int = 64
         """Width of each query head and of the one key head."""
 
-        budget: int = 2048
+        budget: int = 256
         """Keys kept per query from complete blocks; a multiple of ``block_size``."""
 
         block_size: int = 4
         """Consecutive keys averaged into one scored block."""
 
-        proj_qk: Makeable[DenseLinearProjection] = field(
-            default_factory=lambda: Linear.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
-        )
+        proj_qk: Makeable[DenseLinearProjection] = field(default_factory=Linear.Config)
         """``channels_in -> (num_heads + 1) * channels_head``: queries, then the key."""
 
         norm_q: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
@@ -100,7 +75,7 @@ class BlockSelector(nn.Module):
         norm_k: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
         """Normalizes each averaged block key."""
 
-        rope: Makeable[RotaryFactors] | None = field(default_factory=_rope)
+        rope: Makeable[RotaryFactors] | None = None
         """Rotates each query at its position and each block key at its first."""
 
         @override
@@ -248,11 +223,12 @@ class IndexedAttention(nn.Module):
 
         _: KW_ONLY
 
-        attn: GatedAttention.Config = field(default_factory=_attention)
-        """The attention, handed the selection as its ``attn_mask``."""
+        attn: Makeable[TensorModule] = field(default_factory=GatedAttention.Config)
+        """The attention, handed the selection as its ``attn_mask``. Packed rows reach
+        its kernel one at a time, each its own length: see ``WithoutCudnn``."""
 
-        indexer: BlockSelector.Config = field(default_factory=BlockSelector.Config)
-        """Picks each query's keys."""
+        indexer: Makeable[TensorModule] = field(default_factory=BlockSelector.Config)
+        """Picks each query's keys, as :class:`BlockSelector` returns them."""
 
         depth_index: DepthIndex = ()
         """Depth information for the attention's output projection."""
@@ -260,9 +236,19 @@ class IndexedAttention(nn.Module):
         @override
         def finalize(self) -> Self:
             infer_same_width(self)
-            self.attn.channels_in = self.channels_in
-            self.attn.channels_out = self.channels_out
-            self.indexer.channels_in = self.channels_in
+            for part in (self.attn, self.indexer):
+                propagate_attr(
+                    part,
+                    "channels_in",
+                    self.channels_in,
+                    protocol=ChannelsIn,
+                )
+            propagate_attr(
+                self.attn,
+                "channels_out",
+                self.channels_out,
+                protocol=ChannelsOut,
+            )
             propagate_attr(
                 self.attn,
                 "depth_index",
@@ -335,12 +321,4 @@ class IndexedAttention(nn.Module):
             ~selected,
             torch.finfo(x.dtype).min,
         )
-        # No cuDNN attention: it builds a graph per new row length, ~1.6 s each
-        # (H200, torch 2.16, cuDNN 9.28), and rows rarely repeat a length. Only its
-        # flag moves, so a caller's other choices (enable_determinism) stand.
-        cudnn = torch.backends.cuda.cudnn_sdp_enabled()
-        torch.backends.cuda.enable_cudnn_sdp(False)
-        try:
-            return self.attn(x, positions=positions, attn_mask=mask.unsqueeze(1))
-        finally:
-            torch.backends.cuda.enable_cudnn_sdp(cudnn)
+        return self.attn(x, positions=positions, attn_mask=mask.unsqueeze(1))

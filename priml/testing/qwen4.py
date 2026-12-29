@@ -31,8 +31,8 @@ def hf_config() -> dict[str, object]:
 
     Every width differs from the others, so a transposed axis cannot pass: four
     streams of 16, a mixer rank of 7, five experts of 12 and a shared one of 10,
-    and an indexer budget of two blocks of four, so a row longer than 11 tokens
-    leaves blocks out.
+    n-gram embeddings of 20, and an indexer budget of two blocks of four, so a row
+    longer than 11 tokens leaves blocks out.
 
     Returns:
       config: Configuration values, as a ``config.json``'s ``text_config``.
@@ -59,7 +59,7 @@ def hf_config() -> dict[str, object]:
         "hc_count": 4,
         "hc_lowrank": 7,
         "ple_layer_ids": [2],
-        "ple_embed_dim": 16,
+        "ple_embed_dim": 20,
         "ple_conv_kernel_size": 4,
         "ngram_size": 3,
         "heads_per_ngram": 2,

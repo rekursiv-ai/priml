@@ -63,6 +63,20 @@ def test_a_checkpoint_loads_back_every_native_tensor() -> None:
         assert torch.equal(mapped[name], tensor), name
 
 
+def test_the_maps_take_a_prefix_and_copy_no_whole_tensor() -> None:
+    config = Qwen4.Config.from_hf(
+        hf_config() | {"num_experts": 2, "num_experts_per_tok": 1},
+    )
+    state = config.make().state_dict()
+    exported = export_hf_state_dict(state, config, prefix="model.")
+    assert "model.embed_tokens.weight" in exported
+    assert exported["model.layers.0.mlp.experts.down_proj"].shape == (2, 16, 12)
+    mapped = remap_hf_state_dict(exported, config)
+    assert mapped["proj_out.weight"] is exported["lm_head.weight"]
+    for name, tensor in state.items():
+        assert torch.equal(mapped[name], tensor), name
+
+
 def test_vision_and_mtp_tensors_load_only_when_discarded() -> None:
     config = Qwen4.Config.from_hf(hf_config())
     state = export_hf_state_dict(config.make().state_dict(), config)
@@ -91,6 +105,14 @@ def test_malformed_checkpoints_are_refused() -> None:
     resized = state | {"lm_head.weight": torch.zeros(3, 16)}
     with pytest.raises(ValueError, match=r"lm_head.weight has shape \(3, 16\)"):
         remap_hf_state_dict(resized, config)
+    experts = f"{TEXT}layers.0.mlp.experts.down_proj"
+    quantized = state | {experts: state[experts].to(torch.int8)}
+    with pytest.raises(ValueError, match="must be an unquantized floating-point"):
+        remap_hf_state_dict(quantized, config)
+    offsets = f"{TEXT}layers.1.ple.ple_embedding.ngram_heads_offsets"
+    rounded = state | {offsets: state[offsets].float()}
+    with pytest.raises(ValueError, match="offsets must be an integer tensor"):
+        remap_hf_state_dict(rounded, config)
 
 
 def test_export_refuses_a_tensor_it_cannot_name() -> None:

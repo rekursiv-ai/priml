@@ -42,6 +42,8 @@ from priml.model.transformer.transformer import Transformer
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from priml.model.init import InitFn
+
 
 class Qwen35(Transformer):
     """Compose a text backbone and language-model head from native blocks."""
@@ -65,26 +67,26 @@ class Qwen35(Transformer):
               TypeError: A configuration field has the wrong type.
 
             """
-            config = _text_config(config)
+            config = qwen35_text_config(
+                config,
+                model_type="qwen3_5",
+                family="dense Qwen3.5",
+            )
             result = cls()
             result.channels_in = positive_field(config, name="hidden_size")
             result.channels_out = positive_field(config, name="vocab_size")
             count = positive_field(config, name="num_hidden_layers")
             norm = CenteredRMSNorm.Config()
-            # Treekle passes an integral float through as an int; one would
-            # print unlike the float a caller declares.
-            norm.eps = float(
-                from_plain(config.get("rms_norm_eps"), float, default=1e-6),
-            )
-            if not math.isfinite(norm.eps) or norm.eps <= 0:
-                raise ValueError("rms_norm_eps must be finite and positive.")
+            norm.eps = positive_float_field(config, name="rms_norm_eps", default=1e-6)
             result.norm = norm.copy_tree()
-            initializer_range = float(
-                from_plain(config.get("initializer_range"), float, default=0.02),
+            init = partial(
+                nn.init.normal_,
+                std=positive_float_field(
+                    config,
+                    name="initializer_range",
+                    default=0.02,
+                ),
             )
-            if not math.isfinite(initializer_range) or initializer_range <= 0:
-                raise ValueError("initializer_range must be finite and positive.")
-            init = partial(nn.init.normal_, std=initializer_range)
             embedding = Embedding.Config()
             embedding.channels_in = result.channels_out
             embedding.init_weight = init
@@ -98,7 +100,7 @@ class Qwen35(Transformer):
                 projection.init_weight = init
                 result.proj_out = projection
             result.block = []
-            for layer_type in _layer_types(config, count=count):
+            for layer_type in qwen35_layer_types(config, count=count):
                 block = TransformerBlock.Config()
                 block.norm1 = norm.copy_tree()
                 block.norm2 = norm.copy_tree()
@@ -113,34 +115,7 @@ class Qwen35(Transformer):
                     attention.norm_qk = norm.copy_tree()
                     block.attn = attention
                 else:
-                    delta = qwen35_delta_net(eps=norm.eps)
-                    delta.num_heads_k = positive_field(
-                        config,
-                        name="linear_num_key_heads",
-                    )
-                    delta.num_heads_v = positive_field(
-                        config,
-                        name="linear_num_value_heads",
-                    )
-                    if delta.num_heads_v % delta.num_heads_k:
-                        raise ValueError(
-                            "linear_num_value_heads must be a multiple of "
-                            "linear_num_key_heads.",
-                        )
-                    delta.channels_k_head = positive_field(
-                        config,
-                        name="linear_key_head_dim",
-                    )
-                    delta.channels_v_head = positive_field(
-                        config,
-                        name="linear_value_head_dim",
-                    )
-                    delta.conv_kernel_size = positive_field(
-                        config,
-                        name="linear_conv_kernel_dim",
-                    )
-                    delta.init_weight = init
-                    block.attn = delta
+                    block.attn = gated_delta_config(config, eps=norm.eps, init=init)
                 result.block.append(block)
             return result
 
@@ -368,6 +343,68 @@ def positive_field(config: Mapping[str, object], *, name: str) -> int:
     return value
 
 
+def positive_float_field(
+    config: Mapping[str, object],
+    *,
+    name: str,
+    default: float,
+) -> float:
+    """Return the finite positive ``config[name]``.
+
+    Args:
+      config: A Hugging Face text config.
+      name: The field.
+      default: Its value where the config leaves it out.
+
+    Returns:
+      value: Its value, a float even where the config writes an integer.
+
+    Raises:
+      ValueError: It is not finite and positive.
+
+    """
+    # Treekle passes an integral float through as an int; one would print unlike
+    # the float a caller declares.
+    value = float(from_plain(config.get(name), float, default=default))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive.")
+    return value
+
+
+def gated_delta_config(
+    config: Mapping[str, object],
+    *,
+    eps: float,
+    init: InitFn,
+) -> GatedDeltaNet.Config:
+    """Return the gated delta layer a Qwen3.5-family text config describes.
+
+    Args:
+      config: Text config with the layer's head counts, widths and kernel.
+      eps: The gated norm's epsilon.
+      init: Draws every projection.
+
+    Returns:
+      delta: The layer.
+
+    Raises:
+      ValueError: A field is invalid.
+
+    """
+    delta = qwen35_delta_net(eps=eps)
+    delta.num_heads_k = positive_field(config, name="linear_num_key_heads")
+    delta.num_heads_v = positive_field(config, name="linear_num_value_heads")
+    if delta.num_heads_v % delta.num_heads_k:
+        raise ValueError(
+            "linear_num_value_heads must be a multiple of linear_num_key_heads.",
+        )
+    delta.channels_k_head = positive_field(config, name="linear_key_head_dim")
+    delta.channels_v_head = positive_field(config, name="linear_value_head_dim")
+    delta.conv_kernel_size = positive_field(config, name="linear_conv_kernel_dim")
+    delta.init_weight = init
+    return delta
+
+
 def gated_attention_config(config: Mapping[str, object]) -> GatedAttention.Config:
     """Return the gated attention a Qwen3.5-family text config describes.
 
@@ -434,20 +471,40 @@ def gated_attention_config(config: Mapping[str, object]) -> GatedAttention.Confi
     return attention
 
 
-def _text_config(config: Mapping[str, object]) -> dict[str, object]:
-    model_type = config.get("model_type")
-    if model_type == "qwen3_5":
+def qwen35_text_config(
+    config: Mapping[str, object],
+    *,
+    model_type: str,
+    family: str,
+) -> dict[str, object]:
+    """Return a Qwen3.5-family text config, unwrapped, refusing what no parser reads.
+
+    Args:
+      config: A ``{model_type}_text`` config, or a ``model_type`` one holding it.
+      model_type: The conditional-generation model's type.
+      family: The architecture's name, for the error.
+
+    Returns:
+      text: The text config; an outer ``tie_word_embeddings`` wins over its own.
+
+    Raises:
+      ValueError: It is another model's, quantized, windowed or not SwiGLU/silu.
+
+    """
+    text_type = f"{model_type}_text"
+    given = config.get("model_type")
+    if given == model_type:
         result = from_plain(config.get("text_config"), dict[str, object])
         if "tie_word_embeddings" in config:
             result["tie_word_embeddings"] = config["tie_word_embeddings"]
-    elif model_type == "qwen3_5_text":
+    elif given == text_type:
         result = dict(config)
     else:
-        raise ValueError(f"Expected a dense Qwen3.5 text config, got {model_type!r}.")
-    if result.get("model_type", "qwen3_5_text") != "qwen3_5_text":
-        raise ValueError("The nested text config must have model_type='qwen3_5_text'.")
+        raise ValueError(f"Expected a {family} text config, got {given!r}.")
+    if result.get("model_type", text_type) != text_type:
+        raise ValueError(f"The nested text config must have model_type={text_type!r}.")
     if result.get("hidden_act", "silu") != "silu":
-        raise ValueError("Only the SwiGLU/silu Qwen3.5 architecture is supported.")
+        raise ValueError("Only the SwiGLU/silu architecture is supported.")
     if (
         result.get("quantization_config") is not None
         or config.get("quantization_config") is not None
@@ -458,7 +515,20 @@ def _text_config(config: Mapping[str, object]) -> dict[str, object]:
     return result
 
 
-def _layer_types(config: Mapping[str, object], *, count: int) -> list[str]:
+def qwen35_layer_types(config: Mapping[str, object], *, count: int) -> list[str]:
+    """Return each layer's type, listed or by ``full_attention_interval``.
+
+    Args:
+      config: A Qwen3.5-family text config.
+      count: The number of layers.
+
+    Returns:
+      layers: ``linear_attention`` or ``full_attention`` per layer.
+
+    Raises:
+      ValueError: The list or the interval is invalid.
+
+    """
     raw = config.get("layer_types")
     if raw is None:
         interval = (

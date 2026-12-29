@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, cast
 
 import re
 
-from torch import nn
+from configgle import Fig
+from torch import Tensor, nn
 
 import pytest
 import torch
 
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
+from priml.model.custom_types import DeepModelConfig
 from priml.model.state_dict import (
     checkpoint_model,
     fuse_heads,
+    native_layout,
+    refuse_unread,
     remap_state_dict,
+    take_tensor,
+    text_prefix,
     validate_state_dict,
 )
+from priml.model.transformer.transformer import Transformer
 from priml.testing.golden import tensor_bits_equal
 
 
@@ -157,6 +164,96 @@ def test_fuse_heads_names_a_layer_the_checkpoint_lacks() -> None:
             fused="qk",
             heads=2,
         )
+
+
+def test_native_layout_builds_on_meta_and_leaves_the_config_unfinalized() -> None:
+    config = Transformer.Config(8)
+    config.num_layers = 2
+    expected, finalized = native_layout(config)
+    assert {value.device.type for value in expected.values()} == {"meta"}
+    assert expected.keys() == config.make().state_dict().keys()
+    assert finalized.channels_out == 8
+    assert config.channels_out == -1
+
+
+def test_native_layout_refuses_a_config_that_builds_no_module() -> None:
+    config = cast(DeepModelConfig, _Nothing.Config())
+    with pytest.raises(
+        TypeError,
+        match=r"^A deep model config must build an nn\.Module\.$",
+    ):
+        native_layout(config)
+
+
+def test_take_tensor_reads_each_tensor_once() -> None:
+    state = {"a": torch.zeros(2, 3), "ids": torch.zeros(4, dtype=torch.long)}
+    remaining = set(state)
+    assert take_tensor(state, remaining=remaining, name="a", shape=(2, 3)) is state["a"]
+    assert remaining == {"ids"}
+    with pytest.raises(ValueError, match=r"^Missing checkpoint weight: a\.$"):
+        take_tensor(state, remaining=remaining, name="a", shape=(2, 3))
+
+
+@pytest.mark.parametrize(
+    ("name", "shape", "floating", "message"),
+    [
+        ("a", (3, 2), True, "a has shape (2, 3); expected (3, 2)."),
+        ("a", (2, 3), False, "a must be an integer tensor."),
+        ("ids", (4,), True, "ids must be an unquantized floating-point tensor."),
+    ],
+)
+def test_take_tensor_leaves_a_tensor_of_another_shape_or_kind_unread(
+    name: str,
+    shape: tuple[int, ...],
+    floating: bool,
+    message: str,
+) -> None:
+    state = {"a": torch.zeros(2, 3), "ids": torch.zeros(4, dtype=torch.long)}
+    remaining = set(state)
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        take_tensor(
+            state,
+            remaining=remaining,
+            name=name,
+            shape=shape,
+            floating=floating,
+        )
+    assert remaining == set(state)
+
+
+def test_text_prefix_is_where_the_one_embedding_is() -> None:
+    weight = torch.zeros(2)
+    state = {"model.embed_tokens.weight": weight}
+    assert text_prefix(state, prefixes=("model.text.", "model.")) == "model."
+    message = "The checkpoint needs exactly one embed_tokens.weight."
+    for ambiguous in (
+        dict[str, Tensor](),
+        state | {"model.text.embed_tokens.weight": weight},
+    ):
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            text_prefix(ambiguous, prefixes=("model.text.", "model."))
+
+
+def test_refuse_unread_excuses_vision_and_mtp_only_when_discarding() -> None:
+    refuse_unread(set(), non_text="reject")
+    outside = {"visual.a", "model.visual.a", "mtp.a", "model.mtp.a"}
+    refuse_unread(outside, non_text="discard")
+    with pytest.raises(ValueError, match=r"\['b', 'visual\.a'\]"):
+        refuse_unread({"visual.a", "b"}, non_text="reject")
+    with pytest.raises(ValueError, match=r"weights: \['b'\]"):
+        refuse_unread({"visual.a", "b"}, non_text="discard")
+    with pytest.raises(ValueError, match="Unsupported non_text policy: 'keep'"):
+        refuse_unread(set(), non_text="keep")
+
+
+class _Nothing:
+    """Not a module."""
+
+    class Config(Fig["_Nothing"]):
+        """No options."""
+
+    def __init__(self, config: Config) -> None:
+        del config
 
 
 if __name__ == "__main__":

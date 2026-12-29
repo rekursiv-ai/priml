@@ -1,0 +1,6 @@
+GroupedCenteredRMSNorm.Config(
+        channels_in=6,
+        channels_out=6,
+        eps=1e-06,
+        group_size=3
+    )

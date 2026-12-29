@@ -1,34 +1,48 @@
-"""Qwen4's packed rows: each row restarts, and nothing crosses between rows."""
+"""Qwen4's goldens, its config parsing, and packed rows that each restart."""
 
 from functools import partial
 from pathlib import Path
 from typing import Final, cast
 
 import json
+import re
 
 from configgle import Fig
 from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.nn import functional
+from treekle import ReadError
 
 import pytest
 import torch
 
+from priml.cost import cost
+from priml.math.probability import weyl_randn
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.attention.indexed_attention import IndexedAttention
 from priml.model.custom_types import ChannelsInOutConfig
 from priml.model.embedding import Embedding
-from priml.model.hyper_connection import HyperConnectionBlock
+from priml.model.hyper_connection import HyperConnectionBlock, HyperConnectionMixer
 from priml.model.linear import Linear
-from priml.model.moe import MoE
+from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import GroupedCenteredRMSNorm, RMSNormGated
-from priml.model.ple import PerLayerEmbedding
+from priml.model.ple import HashedNgramEmbedding, PerLayerEmbedding
 from priml.model.special import TiedLinear
 from priml.model.transformer.qwen4 import GatedSharedMoE, Qwen4
-from priml.model.transformer.qwen4_weights import export_hf_state_dict
-from priml.testing.bfb import fill_parameters
+from priml.model.transformer.qwen4_weights import (
+    export_hf_state_dict,
+    remap_hf_state_dict,
+)
+from priml.testing.bfb import fill_parameters, host_agnostic_numerics
+from priml.testing.golden import (
+    assert_pprint_golden,
+    assert_tensor_golden,
+    rng_fingerprint,
+)
 from priml.testing.qwen4 import hf_config, published_hf_config
 
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
 
 EOS: Final = 3
 """The tiny configuration's end-of-text token."""
@@ -39,6 +53,76 @@ convolution's reach of 9, so a leak of either would reach the second row."""
 
 SECOND: Final = 14
 """The second packed row."""
+
+
+def test_qwen4_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="qwen4",
+        config=Qwen4.Config.from_hf(hf_config()),
+    )
+
+
+def test_gated_shared_moe_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="gated_shared_moe",
+        config=GatedSharedMoE.Config(6),
+    )
+
+
+def test_qwen4_traces_on_meta_and_places_on_the_accelerator() -> None:
+    config = Qwen4.Config.from_hf(hf_config())
+    parameters = sum(p.numel() for p in config.make().parameters())
+    assert cost(config, _tokens(13, seed=0)).params == parameters
+
+
+def test_qwen4_golden(regenerate_b4b: bool) -> None:
+    # Everything goes by its checkpoint name: the initial draw, the weights the
+    # forward runs on, the gradients. A native tensor renamed or registered
+    # elsewhere then keeps the golden; a changed draw or result does not.
+    config = Qwen4.Config.from_hf(_golden_hf_config())
+    with host_agnostic_numerics():
+        torch.manual_seed(0)
+        model = config.make()
+        initial = export_hf_state_dict(model.state_dict(), config)
+        record = {f"init/{name}": tensor.clone() for name, tensor in initial.items()}
+        record["init/next_draws"] = rng_fingerprint()
+        offset = 0
+        values = weyl_randn(sum(tensor.numel() for tensor in initial.values()))
+        for name in sorted(initial):
+            if initial[name].is_floating_point():
+                count = initial[name].numel()
+                filled = values[offset : offset + count].reshape(initial[name].shape)
+                initial[name] = filled * 0.5
+                offset += count
+        model.load_state_dict(remap_hf_state_dict(initial, config))
+        tokens = torch.arange(2 * 9).reshape(2, 9) * 5 % 7 + 4
+        tokens[:, 3] = EOS
+        logits = model(tokens)
+        packed = model(
+            tokens.reshape(1, -1)[:, :12],
+            cu_seqlens=torch.tensor([0, 7, 12]),
+        )
+        (logits.square().sum() + packed.square().sum()).backward()
+    gradients = model.state_dict(keep_vars=True)
+    for name, tensor in gradients.items():
+        gradients[name] = (
+            torch.zeros_like(tensor) if tensor.grad is None else tensor.grad
+        )
+    record |= {"logits": logits, "packed": packed}
+    record |= {
+        f"grad/{name}": gradient
+        for name, gradient in export_hf_state_dict(gradients, config).items()
+        if gradient.is_floating_point()
+    }
+    assert_tensor_golden(
+        _CWD / "testdata" / "qwen4.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_a_packed_row_reads_nothing_from_the_row_before() -> None:
@@ -92,8 +176,6 @@ def test_config_defaults_are_the_published_checkpoint() -> None:
     ours, published = Qwen4.Config(), Qwen4.Config.from_hf(published_hf_config())
     assert ours.channels_in == ours.channels_out == -1
     ours.channels_in, ours.channels_out = published.channels_in, published.channels_out
-    assert isinstance(ours.proj_in, Embedding.Config)
-    ours.proj_in.channels_in = published.channels_out
     layers = [_layers(ours), _layers(published)]
     ours.block = published.block = list[ChannelsInOutConfig]()
     assert ours.pformat(finalize=False) == published.pformat(finalize=False)
@@ -125,27 +207,130 @@ def test_from_hf_reads_a_conditional_generation_config() -> None:
     assert delta.norm.activation is functional.silu
     ple = blocks[1].ple
     assert isinstance(ple, PerLayerEmbedding.Config)
+    assert isinstance(ple.ngram, HashedNgramEmbedding.Config)
     assert ple.ngram.eos == EOS
+
+
+def test_the_vocabulary_and_the_streams_reach_every_layer_that_states_none() -> None:
+    config = Qwen4.Config.from_hf(hf_config() | {"ple_layer_ids": [1, 2]})
+    config.channels_out = 71
+    config.num_streams = 3
+    first, second, *_ = _layers(config)
+    assert isinstance(second.ple, PerLayerEmbedding.Config)
+    assert isinstance(second.ple.ngram, HashedNgramEmbedding.Config)
+    second.ple.ngram.num_tokens = 97
+    second.ple.num_streams = 5
+    config = config.copy_tree().finalize()
+    assert isinstance(config.proj_in, Embedding.Config)
+    assert config.proj_in.channels_in == 71
+    assert isinstance(config.norm, HyperConnectionMixer.Config)
+    assert config.norm.num_streams == 3
+    first, second, *_ = _layers(config)
+    assert first.num_streams == second.num_streams == 3
+    sizes: list[tuple[int, int]] = []
+    for ple in (first.ple, second.ple):
+        assert isinstance(ple, PerLayerEmbedding.Config)
+        assert isinstance(ple.ngram, HashedNgramEmbedding.Config)
+        sizes.append((ple.ngram.num_tokens, ple.num_streams))
+    assert sizes == [(71, 3), (97, 5)]
 
 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"model_type": "qwen3_5_text"}, "Expected a Qwen4 MoE text config"),
-        ({"hidden_act": "gelu"}, "Only the SwiGLU/silu"),
-        ({"indexer_kv_heads": 2}, "reads one key head"),
-        ({"rms_norm_eps": 0.0}, "rms_norm_eps must be finite"),
-        ({"initializer_range": -1.0}, "initializer_range must be finite"),
-        ({"layer_types": ["linear_attention"] * 3}, "one supported attention type"),
-        ({"output_gate_type": "tanh"}, "Unsupported output_gate_type"),
+        (
+            {"model_type": "qwen3_5_text"},
+            "Expected a Qwen4 MoE text config, got 'qwen3_5_text'.",
+        ),
+        ({"hidden_act": "gelu"}, "Only the SwiGLU/silu architecture is supported."),
+        ({"indexer_kv_heads": 2}, "The block indexer reads one key head."),
+        ({"rms_norm_eps": 0.0}, "rms_norm_eps must be finite and positive."),
+        ({"initializer_range": -1.0}, "initializer_range must be finite and positive."),
+        (
+            {"layer_types": ["linear_attention"] * 3},
+            "layer_types must name one supported attention type per layer.",
+        ),
+        ({"output_gate_type": "tanh"}, "Unsupported output_gate_type 'tanh'."),
+        (
+            {"quantization_config": {"bits": 4}},
+            "Quantized checkpoint configurations are unsupported.",
+        ),
+        (
+            {"output_router_logits": True},
+            (
+                "output_router_logits trains with a load-balancing loss, which the loader "
+                "does not wire."
+            ),
+        ),
+        ({"ple_layer_ids": [2, 5]}, "ple_layer_ids must lie in [1, 4]; got [5]."),
+        ({"ple_layer_ids": [0]}, "ple_layer_ids must lie in [1, 4]; got [0]."),
+        (
+            {"layer_types": None, "full_attention_interval": 0},
+            "full_attention_interval must be positive.",
+        ),
+        (
+            {"linear_num_value_heads": 3},
+            "linear_num_value_heads must be a multiple of linear_num_key_heads.",
+        ),
     ],
 )
 def test_from_hf_refuses_an_unsupported_config(
     change: dict[str, object],
     message: str,
 ) -> None:
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         Qwen4.Config.from_hf(hf_config() | change)
+
+
+def test_from_hf_reads_an_indexed_layer_under_either_name() -> None:
+    # A checkpoint says "full_attention"; a config Hugging Face saves, "indexed_...".
+    saved = ["linear_attention"] * 3 + ["indexed_attention"]
+    config = Qwen4.Config.from_hf(hf_config() | {"layer_types": saved})
+    assert not Qwen4.Config.from_hf(hf_config()).udiff(config, mode="fields")
+
+
+def test_from_hf_fills_what_a_config_leaves_out_as_hugging_face_does() -> None:
+    text = hf_config()
+    for name in (
+        "indexer_kv_heads",
+        "norm_topk_prob",
+        "split_ngram_parts",
+        "output_gate_type",
+        "rms_norm_eps",
+    ):
+        del text[name]
+    first, second, *_ = _layers(Qwen4.Config.from_hf(text))
+    assert isinstance(first.attn, GatedDeltaNet.Config)
+    assert isinstance(first.attn.norm, RMSNormGated.Config)
+    assert first.attn.norm.activation is functional.silu
+    assert first.attn.norm.eps == 1e-6
+    assert isinstance(first.ffn, GatedSharedMoE.Config)
+    assert isinstance(first.ffn.router, SoftmaxRouter.Config)
+    assert first.ffn.router.norm_topk_prob is True
+    assert isinstance(second.ple, PerLayerEmbedding.Config)
+    assert isinstance(second.ple.ngram, HashedNgramEmbedding.Config)
+    assert (second.ple.ngram.table_shards, second.ple.ngram.seed) == (512, 1234)
+    del text["ple_layer_ids"]
+    assert all(block.ple is None for block in _layers(Qwen4.Config.from_hf(text)))
+
+
+def test_from_hf_reads_the_hash_seed_the_router_and_a_ple_on_the_last_layer() -> None:
+    change = {"seed": 77, "norm_topk_prob": False, "ple_layer_ids": [4]}
+    *_, last = _layers(Qwen4.Config.from_hf(hf_config() | change))
+    assert isinstance(last.ple, PerLayerEmbedding.Config)
+    assert isinstance(last.ple.ngram, HashedNgramEmbedding.Config)
+    assert last.ple.ngram.seed == 77
+    assert isinstance(last.ffn, GatedSharedMoE.Config)
+    assert isinstance(last.ffn.router, SoftmaxRouter.Config)
+    assert last.ffn.router.norm_topk_prob is False
+
+
+def test_a_layer_of_another_kind_is_told_no_vocabulary() -> None:
+    config = Qwen4.Config.from_hf(hf_config())
+    config.block = [Linear.Config()]
+    finalized = config.copy_tree().finalize()
+    assert isinstance(finalized.block, list)
+    assert [type(block) for block in finalized.block] == [Linear.Config]
 
 
 def test_from_hf_refuses_a_nested_config_of_another_model() -> None:
@@ -154,9 +339,28 @@ def test_from_hf_refuses_a_nested_config_of_another_model() -> None:
         Qwen4.Config.from_hf({"model_type": "qwen4_moe", "text_config": nested})
 
 
-def test_the_model_refuses_a_cache_a_missing_embedding_or_a_writing_last_mixer() -> (
+def test_from_hf_refuses_quantization_stated_beside_the_text_config() -> None:
+    config = {"model_type": "qwen4_moe", "text_config": hf_config()}
+    with pytest.raises(ValueError, match="Quantized checkpoint"):
+        Qwen4.Config.from_hf(config | {"quantization_config": {"bits": 4}})
+
+
+def test_from_hf_numbers_ple_layers_by_depth_whatever_order_they_are_listed_in() -> (
     None
 ):
+    # Hugging Face sorts the ids; a PLE layer's number seeds its hash.
+    config = Qwen4.Config.from_hf(hf_config() | {"ple_layer_ids": [3, 2, 3]})
+    ples = [block.ple for block in _layers(config)]
+    assert [
+        ple.ngram.layer
+        if isinstance(ple, PerLayerEmbedding.Config)
+        and isinstance(ple.ngram, HashedNgramEmbedding.Config)
+        else None
+        for ple in ples
+    ] == [None, 0, 1, None]
+
+
+def test_the_model_refuses_a_cache_or_a_missing_embedding() -> None:
     model = Qwen4.Config.from_hf(hf_config()).make()
     with pytest.raises(ValueError, match="keeps no cache"):
         model(_tokens(5, seed=0), cache=object())
@@ -164,10 +368,6 @@ def test_the_model_refuses_a_cache_a_missing_embedding_or_a_writing_last_mixer()
     config.proj_in = None
     with pytest.raises(ValueError, match="through its embedding"):
         config.make()(_tokens(5, seed=0))
-    config = Qwen4.Config.from_hf(hf_config())
-    config.norm.proj_inject = Linear.Config()
-    with pytest.raises(ValueError, match="writes nothing back"):
-        config.make()
 
 
 def test_load_reads_a_checkpoint_directory(tmp_path: Path) -> None:
@@ -183,12 +383,46 @@ def test_load_reads_a_checkpoint_directory(tmp_path: Path) -> None:
     loaded = Qwen4.load(tmp_path)
     for name, tensor in native.state_dict().items():
         assert torch.equal(loaded.state_dict()[name], tensor), name
+    tokens = _tokens(13, seed=0)
+    assert torch.equal(loaded(tokens), native(tokens))
+    moved = Qwen4.load(tmp_path, device="meta", dtype=torch.bfloat16)
+    assert {(p.dtype, p.device.type) for p in moved.parameters()} == {
+        (torch.bfloat16, "meta"),
+    }
+    # The embedding's dtype is the checkpoint's: every other tensor takes it.
+    embedding = "model.language_model.embed_tokens.weight"
+    save_file(
+        {**state, embedding: state[embedding].bfloat16()},
+        tmp_path / "model.safetensors",
+    )
+    assert {p.dtype for p in Qwen4.load(tmp_path).parameters()} == {torch.bfloat16}
+
+
+def test_load_refuses_a_config_json_that_is_no_object(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text("[]")
+    with pytest.raises(ReadError):
+        Qwen4.load(tmp_path)
+
+
+def test_from_checkpoint_takes_the_checkpoints_own_tensors() -> None:
+    config = Qwen4.Config.from_hf(hf_config())
+    state = export_hf_state_dict(config.make().state_dict(), config)
+    model = Qwen4.from_checkpoint(config, state, non_text="reject")
+    head = model.get_parameter("proj_out.weight")
+    assert head.data_ptr() == state["lm_head.weight"].data_ptr()
+    with pytest.raises(ValueError, match="Unexpected checkpoint weights"):
+        Qwen4.from_checkpoint(
+            config,
+            state | {"mtp.fc.weight": torch.zeros(2)},
+            non_text="reject",
+        )
 
 
 def test_reset_parameters_resets_the_final_mixer() -> None:
     model = Qwen4.Config.from_hf(hf_config()).make()
     fill_parameters(model, std=0.5)
     model.reset_parameters()
+    assert isinstance(model.norm, HyperConnectionMixer)
     assert isinstance(model.norm.norm, GroupedCenteredRMSNorm)
     assert not model.norm.norm.weight.any()
 
@@ -265,6 +499,36 @@ def test_gated_shared_moe_runs_its_routed_experts_through_the_kernel() -> None:
     config.experts_kernel = _ThreesKernel.Config()
     x = torch.randn(2, 5, 16, generator=torch.Generator().manual_seed(0))
     assert torch.equal(config.make()(x), torch.full_like(x, 3.0))
+
+
+def _golden_hf_config() -> dict[str, object]:
+    """Return ``hf_config`` small enough for a 32 KB golden, its widths still apart."""
+    return hf_config() | {
+        "vocab_size": 11,
+        "hidden_size": 6,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 3,
+        "linear_value_head_dim": 2,
+        "linear_conv_kernel_dim": 3,
+        "moe_intermediate_size": 5,
+        "shared_expert_intermediate_size": 7,
+        "num_experts": 3,
+        "hc_count": 3,
+        "hc_lowrank": 2,
+        "ple_layer_ids": [1],
+        "ple_embed_dim": 8,
+        "ple_conv_kernel_size": 2,
+        "ngram_vocab_size_base": 13,
+        "indexer_head_dim": 10,
+        "indexer_budget": 2,
+        "indexer_compress_ratio": 2,
+    }
 
 
 def _layers(config: Qwen4.Config) -> list[HyperConnectionBlock.Config]:

@@ -2,14 +2,38 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+import json
+
 from treekle import from_plain
 
 import pytest
 
+from priml.testing.golden import assert_text_golden
 from priml.testing.qwen4 import hf_config, hf_reference, published_hf_config
 
 
-pytest.importorskip("transformers")
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+@pytest.mark.parametrize(
+    ("config", "name"),
+    [(hf_config, "qwen4_tiny_config"), (published_hf_config, "qwen4_35b_a3b_config")],
+)
+def test_each_config_json_is_the_one_recorded(
+    config: Callable[[], dict[str, object]],
+    name: str,
+    regenerate_golden: bool,
+) -> None:
+    # A reader ignores a misspelt field, so nothing else holds each name and value.
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        rendered=json.dumps(config(), indent=2),
+    )
 
 
 def test_hf_config_keeps_every_width_distinct() -> None:
@@ -26,6 +50,7 @@ def test_hf_config_keeps_every_width_distinct() -> None:
             "shared_expert_intermediate_size",
             "hc_lowrank",
             "indexer_head_dim",
+            "ple_embed_dim",
         )
     ]
     assert len(set(widths)) == len(widths)
@@ -34,6 +59,7 @@ def test_hf_config_keeps_every_width_distinct() -> None:
 
 
 def test_hf_reference_runs_eager_kernels_over_filled_parameters() -> None:
+    pytest.importorskip("transformers")
     reference = hf_reference()
     assert reference.config._attn_implementation == "eager"
     assert reference.config._experts_implementation == "eager"

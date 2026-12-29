@@ -462,7 +462,13 @@ class MoE(nn.Module):
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
         shape = x.shape
         x_flat = x.reshape(-1, shape[-1])
+        y = self._route(x_flat, **kwargs)
+        for shared in self.shared_experts:
+            y = y + cast(Tensor, shared(x_flat, **kwargs))
+        return y.reshape(*shape[:-1], self.channels_out)
 
+    def _route(self, x_flat: Tensor, **kwargs: object) -> Tensor:
+        """Run each token's routed experts, and keep the load-balancing loss."""
         weights, indices, logits = self.router(x_flat, **kwargs)
         if (
             self.training
@@ -473,10 +479,7 @@ class MoE(nn.Module):
         else:
             self._aux_loss = logits.new_zeros(())
 
-        y = self._routed(x_flat, weights, indices, **kwargs)
-        for shared in self.shared_experts:
-            y = y + cast(Tensor, shared(x_flat, **kwargs))
-        return y.reshape(*shape[:-1], self.channels_out)
+        return self._routed(x_flat, weights, indices, **kwargs)
 
     def _routed(
         self,

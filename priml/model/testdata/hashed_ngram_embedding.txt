@@ -1,0 +1,23 @@
+HashedNgramEmbedding.Config(
+        channels_out=20,
+        num_tokens=67,
+        order=3,
+        heads_per_order=2,
+        num_buckets=97,
+        round_rows_to=8,
+        seed=1_234,
+        layer=0,
+        eos=3,
+        table=Embedding.Config(
+            channels_in=408,
+            channels_out=5,
+            padding_idx=None,
+            device=None,
+            dtype=None,
+            lookup_dtype=None,
+            shard=None,
+            depth_index=(),
+            init_weight=functools.partial(torch.nn.init.normal_, std=0.02)
+        ),
+        table_shards=2
+    )

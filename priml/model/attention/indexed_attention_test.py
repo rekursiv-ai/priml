@@ -11,13 +11,33 @@ import pytest
 import torch
 
 from priml.math.probability import weyl_randn
+from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.indexed_attention import BlockSelector, IndexedAttention
 from priml.model.hyper_connection import HyperConnectionBlock
 from priml.model.norm import CenteredRMSNorm
 from priml.model.transformer.qwen4 import Qwen4
 from priml.testing.bfb import fill_parameters
 from priml.testing.devices import assert_forward_placed
+from priml.testing.golden import assert_pprint_golden
 from priml.testing.qwen4 import hf_config
+
+
+def test_block_selector_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="block_selector",
+        config=BlockSelector.Config(5),
+    )
+
+
+def test_indexed_attention_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="indexed_attention",
+        config=IndexedAttention.Config(6),
+    )
 
 
 def test_selection_keeps_the_best_complete_blocks_and_the_query_own() -> None:
@@ -76,34 +96,11 @@ def test_packed_rows_attend_as_each_row_alone() -> None:
     )
 
 
-def test_attention_turns_off_only_cudnn_and_restores_it() -> None:
-    attention = _indexed().make()
-    inside: list[tuple[bool, bool, bool, bool]] = []
-    attention.attn.register_forward_pre_hook(partial(_record_backends, inside))
-    cuda = torch.backends.cuda
-    before = _backends()
-    try:
-        # A caller's choice, as enable_determinism makes it, survives the call.
-        cuda.enable_flash_sdp(False)
-        cuda.enable_mem_efficient_sdp(False)
-        attention(torch.zeros(1, 5, 16), cu_seqlens=torch.tensor([0, 2, 5]))
-        attention(torch.zeros(2, 3, 16))
-        assert inside == [(False, False, False, True)] * 3
-        assert _backends() == (True, False, False, True)
-        cuda.enable_cudnn_sdp(False)
-        attention(torch.zeros(2, 3, 16))
-        assert _backends() == (False, False, False, True)
-    finally:
-        cudnn, flash, efficient, _ = before
-        cuda.enable_cudnn_sdp(cudnn)
-        cuda.enable_flash_sdp(flash)
-        cuda.enable_mem_efficient_sdp(efficient)
-
-
 def test_attention_hands_its_attention_the_selection_and_the_positions() -> None:
     attention = _indexed().make()
     fill_parameters(attention, std=0.5)
     handed: list[dict[str, object]] = []
+    assert isinstance(attention.attn, nn.Module)
     attention.attn.register_forward_pre_hook(
         partial(_record_kwargs, handed),
         with_kwargs=True,
@@ -127,6 +124,7 @@ def test_attention_hands_its_attention_the_selection_and_the_positions() -> None
 def test_attention_makes_its_positions_and_mask_on_its_input_device() -> None:
     attention = _indexed().make()
     handed: list[dict[str, object]] = []
+    assert isinstance(attention.attn, nn.Module)
     attention.attn.register_forward_pre_hook(
         partial(_record_kwargs, handed),
         with_kwargs=True,
@@ -146,21 +144,12 @@ def test_reset_parameters_resets_attention_and_indexer() -> None:
     attention = _indexed().make()
     fill_parameters(attention, std=0.5)
     attention.reset_parameters()
+    assert isinstance(attention.indexer, BlockSelector)
     assert isinstance(attention.indexer.norm_q, CenteredRMSNorm)
+    assert isinstance(attention.attn, GatedAttention)
     assert isinstance(attention.attn.norm_q, CenteredRMSNorm)
     assert not attention.indexer.norm_q.weight.any()
     assert not attention.attn.norm_q.weight.any()
-
-
-def _backends() -> tuple[bool, bool, bool, bool]:
-    """Return which SDPA backends are on: cuDNN, flash, memory-efficient, math."""
-    cuda = torch.backends.cuda
-    return (
-        cuda.cudnn_sdp_enabled(),
-        cuda.flash_sdp_enabled(),
-        cuda.mem_efficient_sdp_enabled(),
-        cuda.math_sdp_enabled(),
-    )
 
 
 def _record_kwargs(
@@ -172,16 +161,6 @@ def _record_kwargs(
     """Keep the keywords ``module`` is called with."""
     del module, args
     seen.append(kwargs)
-
-
-def _record_backends(
-    seen: list[tuple[bool, bool, bool, bool]],
-    module: nn.Module,
-    args: tuple[object, ...],
-) -> None:
-    """Note which SDPA backends are on as ``module`` runs."""
-    del module, args
-    seen.append(_backends())
 
 
 def _selector(*, budget: int, block_size: int) -> BlockSelector:

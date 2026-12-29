@@ -343,6 +343,12 @@ class TestConfig:
             Qwen3.Config.from_hf(hf_config(**overrides))
         assert str(error.value) == message
 
+    def test_a_head_width_cannot_follow_from_no_heads(self) -> None:
+        cfg = hf_config(num_attention_heads=0)
+        del cfg["head_dim"]
+        with pytest.raises(ValueError, match="num_attention_heads must be > 0, got 0"):
+            Qwen3.Config.from_hf(cfg)
+
     def test_hf_serialized_default_config_is_accepted(self) -> None:
         """HF's own ``to_dict`` carries every field the gate inspects."""
         pytest.importorskip("transformers")
