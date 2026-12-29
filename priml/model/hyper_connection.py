@@ -1,12 +1,12 @@
 """Hyper-connections: a stack whose residual is several streams, each layer mixing them.
 
 The residual is ``num_streams`` copies of the model width, stacked on the last
-axis. Before each sublayer a :class:`HyperConnectionMixer` reads the normalized
-streams and mixes them, per channel, into the sublayer's one input; after it,
-the sublayer's output is added back into every stream, each with its own
-learned weight. A last mixer, without that write-back, turns the streams into
-the head's input in place of a final norm. Qwen4's arithmetic, in Hugging
-Face's order.
+axis. Before each sublayer a :class:`HyperConnectionInjector` reads the
+normalized streams and mixes them, per channel, into the sublayer's one input;
+after it, the sublayer's output is added back into every stream, each with its
+own learned weight. A plain :class:`HyperConnectionMixer`, without that
+write-back, turns the last streams into the head's input in place of a final
+norm. Qwen4's arithmetic, in Hugging Face's order.
 
 References:
   https://arxiv.org/abs/2409.19606
@@ -22,7 +22,7 @@ from dataclasses import KW_ONLY, field
 from functools import partial
 from typing import Protocol, Self, override, runtime_checkable
 
-from configgle import Fig, Makeable
+from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
@@ -34,7 +34,9 @@ from priml.model.custom_types import (
     ChannelsOut,
     DenseLinearProjection,
     DepthIndex,
+    GroupSize,
     HasDepthIndex,
+    HasResetParameters,
     TensorModule,
     infer_same_width,
     propagate_attr,
@@ -50,13 +52,26 @@ class NumStreams(Protocol):
     num_streams: int
 
 
+def inherit_num_streams(config: object, num_streams: int) -> None:
+    """Fill a child config's ``num_streams`` where it states none."""
+    if isinstance(config, NumStreams) and config.num_streams == -1:
+        config.num_streams = num_streams
+
+
+class StreamMixer(HasResetParameters, Protocol):
+    """Mixes the residual streams for a sublayer, and weighs its output back."""
+
+    def mix(self, x: Tensor, /) -> tuple[Tensor, Tensor]:
+        """Return the sublayer's input, and each stream's weight on its output."""
+        ...
+
+
 class HyperConnectionMixer(nn.Module):
-    """Mix stacked residual streams into one input; weigh an output back into each.
+    """Mix stacked residual streams into one.
 
     ``x`` is ``[..., num_streams * channels_in]``. Its normalized streams are
     mixed per channel by ``sigmoid(up(silu(down(n) / num_streams)))`` and
-    averaged. With ``proj_inject``, the weights a layer's output is added to the
-    streams with are ``2 * sigmoid(inject(n) / num_streams)``.
+    averaged.
     """
 
     class Config(Fig["HyperConnectionMixer"], kw_only=False):
@@ -65,11 +80,12 @@ class HyperConnectionMixer(nn.Module):
 
         _: KW_ONLY
 
-        num_streams: int = 4
-        """Stacked residual streams."""
+        num_streams: int = -1
+        """Stacked residual streams; -1 takes the parent's."""
 
-        rank: int = 256
-        """Width of the low-rank map from the streams to the mixing weights."""
+        rank: int = -1
+        """Width of the low-rank map from the streams to the mixing weights; -1 takes
+        one stream's."""
 
         norm: Makeable[TensorModule] = field(
             default_factory=GroupedCenteredRMSNorm.Config,
@@ -77,37 +93,28 @@ class HyperConnectionMixer(nn.Module):
         """Normalizes each stream; its width and group follow the streams."""
 
         proj_down: Makeable[DenseLinearProjection] = field(
-            default_factory=lambda: Linear.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
+            default_factory=Linear.Config,
         )
         """``num_streams * channels_in -> rank``."""
 
-        proj_up: Makeable[DenseLinearProjection] = field(
-            default_factory=lambda: Linear.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
-        )
+        proj_up: Makeable[DenseLinearProjection] = field(default_factory=Linear.Config)
         """``rank -> num_streams * channels_in``: one weight per stream channel."""
-
-        proj_inject: Makeable[DenseLinearProjection] | None = field(
-            default_factory=lambda: Linear.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
-        )
-        """``num_streams * channels_in -> num_streams``: each stream's weight on the
-        layer's output; None for a stack's last mixer, which writes nothing back."""
 
         @override
         def finalize(self) -> Self:
+            if self.rank == -1:
+                self.rank = self.channels_in
             width = self.num_streams * self.channels_in
             propagate_attr(self.norm, "channels_in", width, protocol=ChannelsIn)
-            if isinstance(self.norm, GroupedCenteredRMSNorm.Config):
-                self.norm.group_size = self.channels_in
+            propagate_attr(
+                self.norm,
+                "group_size",
+                self.channels_in,
+                protocol=GroupSize,
+            )
             for projection, channels_in, channels_out in (
                 (self.proj_down, width, self.rank),
                 (self.proj_up, self.rank, width),
-                (self.proj_inject, width, self.num_streams),
             ):
                 propagate_attr(
                     projection,
@@ -130,44 +137,85 @@ class HyperConnectionMixer(nn.Module):
         self.norm = config.norm.make()
         self.proj_down = config.proj_down.make()
         self.proj_up = config.proj_up.make()
-        self.proj_inject = (
-            None if config.proj_inject is None else config.proj_inject.make()
-        )
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
-        for module in (self.norm, self.proj_down, self.proj_up, self.proj_inject):
-            if module is not None:
-                module.reset_parameters()
+        for module in (self.norm, self.proj_down, self.proj_up):
+            module.reset_parameters()
 
-    def mix(self, x: Tensor) -> tuple[Tensor, Tensor | None]:
-        """Return the layer's input and the weights its output is added back with.
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        """Mix the streams into one, ``[..., channels_in]``."""
+        del kwargs
+        return self._mixed(self.norm(x))
+
+    def _mixed(self, normed: Tensor) -> Tensor:
+        """Weigh and average the normalized streams, per channel."""
+        weights = functional.silu(self.proj_down(normed) / self.num_streams)
+        streams = (self.num_streams, self.channels_in)
+        weights = torch.sigmoid(self.proj_up(weights)).unflatten(-1, streams)
+        return (weights * normed.unflatten(-1, streams)).mean(dim=-2)
+
+
+class HyperConnectionInjector(HyperConnectionMixer):
+    """A mixer that also weighs a sublayer's output back into each stream.
+
+    The weights are ``2 * sigmoid(inject(n) / num_streams)`` of the normalized
+    streams ``n`` it mixes.
+    """
+
+    class Config(
+        Makes["HyperConnectionInjector"],
+        HyperConnectionMixer.Config,
+        kw_only=False,
+    ):
+        _: KW_ONLY
+
+        proj_inject: Makeable[DenseLinearProjection] = field(
+            default_factory=Linear.Config,
+        )
+        """``num_streams * channels_in -> num_streams``: each stream's weight."""
+
+        @override
+        def finalize(self) -> Self:
+            propagate_attr(
+                self.proj_inject,
+                "channels_in",
+                self.num_streams * self.channels_in,
+                protocol=ChannelsIn,
+            )
+            propagate_attr(
+                self.proj_inject,
+                "channels_out",
+                self.num_streams,
+                protocol=ChannelsOut,
+            )
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.proj_inject = config.proj_inject.make()
+
+    @override
+    def reset_parameters(self) -> None:
+        """Initialize every parameter in place."""
+        super().reset_parameters()
+        self.proj_inject.reset_parameters()
+
+    def mix(self, x: Tensor, /) -> tuple[Tensor, Tensor]:
+        """Return the sublayer's input and the weights its output is added back with.
 
         Args:
           x: The streams, ``[..., num_streams * channels_in]``.
 
         Returns:
           mixed: ``[..., channels_in]``.
-          inject: ``[..., num_streams]``; None without ``proj_inject``.
+          inject: ``[..., num_streams]``.
 
         """
         normed = self.norm(x)
-        weights = functional.silu(self.proj_down(normed) / self.num_streams)
-        weights = torch.sigmoid(self.proj_up(weights)).unflatten(
-            -1,
-            (self.num_streams, self.channels_in),
-        )
-        streams = normed.unflatten(-1, (self.num_streams, self.channels_in))
-        mixed = (weights * streams).mean(dim=-2)
-        if self.proj_inject is None:
-            return mixed, None
+        mixed = self._mixed(normed)
         return mixed, 2 * torch.sigmoid(self.proj_inject(normed) / self.num_streams)
-
-    @override
-    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        """Mix the streams into one, ``[..., channels_in]``."""
-        del kwargs
-        return self.mix(x)[0]
 
 
 class HyperConnectionBlock(nn.Module):
@@ -187,8 +235,9 @@ class HyperConnectionBlock(nn.Module):
 
         _: KW_ONLY
 
-        num_streams: int = 4
-        """Stacked residual streams; pushed into the mixers and the PLE."""
+        num_streams: int = -1
+        """Stacked residual streams, which the mixers and the PLE inherit; -1 takes the
+        parent's."""
 
         attn: Makeable[TensorModule] = field(default_factory=Linear.Config)
         """Token mixer reading the attention mixer's output."""
@@ -199,13 +248,13 @@ class HyperConnectionBlock(nn.Module):
         ple: Makeable[TensorModule] | None = None
         """Added to the streams before the attention; None adds nothing."""
 
-        mix_attn: HyperConnectionMixer.Config = field(
-            default_factory=HyperConnectionMixer.Config,
+        mix_attn: Makeable[StreamMixer] = field(
+            default_factory=HyperConnectionInjector.Config,
         )
         """Mixes the streams for the attention, and weighs its output back."""
 
-        mix_ffn: HyperConnectionMixer.Config = field(
-            default_factory=HyperConnectionMixer.Config,
+        mix_ffn: Makeable[StreamMixer] = field(
+            default_factory=HyperConnectionInjector.Config,
         )
         """Mixes the streams for the feed-forward, and weighs its output back."""
 
@@ -218,46 +267,37 @@ class HyperConnectionBlock(nn.Module):
         @override
         def finalize(self) -> Self:
             infer_same_width(self)
-            for config in (self.attn, self.ffn, self.mix_attn, self.mix_ffn, self.ple):
+            for part in (self.mix_attn, self.mix_ffn, self.ple):
                 propagate_attr(
-                    config,
+                    part,
                     "channels_in",
                     self.channels_in,
                     protocol=ChannelsIn,
                 )
-                if config is self.attn or config is self.ffn:
+                inherit_num_streams(part, self.num_streams)
+            for layer in (self.attn, self.ffn):
+                propagate_attr(
+                    layer,
+                    "channels_in",
+                    self.channels_in,
+                    protocol=ChannelsIn,
+                )
+                propagate_attr(
+                    layer,
+                    "channels_out",
+                    self.channels_in,
+                    protocol=ChannelsOut,
+                )
+                if self.depth_index:
                     propagate_attr(
-                        config,
-                        "channels_out",
-                        self.channels_in,
-                        protocol=ChannelsOut,
+                        layer,
+                        "depth_index",
+                        self.depth_index,
+                        protocol=HasDepthIndex,
                     )
-                    if self.depth_index:
-                        propagate_attr(
-                            config,
-                            "depth_index",
-                            self.depth_index,
-                            protocol=HasDepthIndex,
-                        )
-            for mixer in (self.mix_attn, self.mix_ffn):
-                mixer.num_streams = self.num_streams
-            propagate_attr(
-                self.ple,
-                "num_streams",
-                self.num_streams,
-                protocol=NumStreams,
-            )
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
-        """Build the sublayers.
-
-        Raises:
-          ValueError: A mixer has no ``proj_inject`` to weigh its layer's output.
-
-        """
-        if config.mix_attn.proj_inject is None or config.mix_ffn.proj_inject is None:
-            raise ValueError("A block's mixers each need a proj_inject.")
         super().__init__()
         self.checkpoint = config.checkpoint
         self.depth_index = config.depth_index
@@ -298,7 +338,6 @@ class HyperConnectionBlock(nn.Module):
             x = x + self.ple(x, **kwargs)
         for mixer, layer in ((self.mix_attn, self.attn), (self.mix_ffn, self.ffn)):
             mixed, inject = mixer.mix(x)
-            assert isinstance(inject, Tensor)
             output = layer(mixed, **kwargs)
             x = x + (output.unsqueeze(-2) * inject.unsqueeze(-1)).flatten(-2)
         return x

@@ -18,33 +18,58 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, field
-from functools import partial
-from typing import Final, Self, cast, override
+from typing import Final, Protocol, Self, cast, override
 
 import itertools
 import math
 
-from configgle import Fig, Makeable
+from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
-from torch.nn import functional
 
 import torch
 
+from priml.model.conv import Conv1d, SequenceConv1d
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
     DenseLinearProjection,
+    GroupSize,
+    LookupTable,
     TensorModule,
     propagate_attr,
 )
 from priml.model.embedding import Embedding
-from priml.model.init import InitFn
 from priml.model.linear import Linear
 from priml.model.norm import GroupedCenteredRMSNorm
 
 
 MASK64: Final = (1 << 64) - 1
 """SplitMix64 works modulo 2^64."""
+
+
+class HostEmbedding(Embedding):
+    """An ``Embedding`` that stays on the device and in the dtype it is built with.
+
+    A table too large for the accelerator (Qwen4's n-grams, 41 GB in bf16) keeps to
+    host memory while the model around it moves; each lookup crosses over and back.
+    """
+
+    class Config(Makes["HostEmbedding"], Embedding.Config, kw_only=False):
+        _: KW_ONLY
+
+        device: torch.device | str | None = "cpu"
+        """Device the table is built on, and stays on."""
+
+    # ``Module.to`` and its kin reach a module's tensors through ``_apply``.
+    @override
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        del fn, recurse
+        return self
+
+    @override
+    def forward(self, input: Tensor) -> Tensor:
+        """Gather rows where the table is, and return them on ``input``'s device."""
+        return super().forward(input.to(self.weight.device)).to(input.device)
 
 
 class HashedNgramEmbedding(nn.Module):
@@ -59,24 +84,25 @@ class HashedNgramEmbedding(nn.Module):
     """
 
     class Config(Fig["HashedNgramEmbedding"], kw_only=False):
-        channels_out: int = 2048
-        """Concatenated width over every head."""
+        channels_out: int = -1
+        """Concatenated width over every head, which divide it."""
 
         _: KW_ONLY
 
-        num_tokens: int = 248_320
-        """The tokenizer's vocabulary, which bounds the hash multipliers."""
+        num_tokens: int = -1
+        """The tokenizer's vocabulary, which bounds the hash multipliers; -1 takes the
+        model's."""
 
-        order: int = 3
+        order: int = 2
         """The longest n-gram; orders ``2..order`` are embedded."""
 
-        heads_per_order: int = 8
+        heads_per_order: int = 1
         """Independently hashed heads for each order."""
 
-        num_buckets: int = 10_000_000
+        num_buckets: int = 65_536
         """Each head's prime bucket count is the next prime above this, in turn."""
 
-        round_rows_to: int = 512
+        round_rows_to: int = 1
         """The table's row count is padded to a multiple of this."""
 
         seed: int = 1234
@@ -85,73 +111,67 @@ class HashedNgramEmbedding(nn.Module):
         layer: int = 0
         """Which PLE layer this is, among a model's: shifts its seed and primes."""
 
-        eos: int = 248_044
-        """The end-of-text token, after which an n-gram restarts."""
+        eos: int = -1
+        """The end-of-text token, after which an n-gram restarts; the tokenizer's, so
+        it has no default."""
 
-        table: Embedding.Config = field(
-            default_factory=lambda: Embedding.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
-        )
-        """The table; its rows and width follow from the heads."""
+        table: Makeable[LookupTable] = field(default_factory=Embedding.Config)
+        """The table, whose rows and width follow from the heads; a
+        :class:`HostEmbedding` keeps one too large for the accelerator off it."""
 
-        table_shards: int = 128
-        """Row chunks (``torch.chunk``) a Hugging Face checkpoint stores the table
-        in; read by the weight maps alone."""
-
-        offload_table: bool = False
-        """Keep the table on the device and in the dtype ``table`` builds it with
-        when the model moves: Qwen4's, 41 GB in bf16, stays in host memory while
-        the rest runs on the GPU; each lookup crosses over."""
+        table_shards: int = 1
+        """Row chunks (``torch.chunk``) a Hugging Face checkpoint stores the table in:
+        its ``split_ngram_parts``, which the weight maps name the chunks by."""
 
         @override
         def finalize(self) -> Self:
-            heads = (self.order - 1) * self.heads_per_order
-            self.table.channels_in = _padded_rows(self, heads=heads)
-            self.table.channels_out = self.channels_out // heads
+            heads = _num_heads(self)
+            propagate_attr(
+                self.table,
+                "channels_in",
+                _padded_rows(self, heads=heads),
+                protocol=ChannelsIn,
+            )
+            propagate_attr(
+                self.table,
+                "channels_out",
+                self.channels_out // heads,
+                protocol=ChannelsOut,
+            )
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
         """Compute the multipliers and the heads' primes.
 
         Raises:
-          ValueError: The heads do not divide the width, or no end-of-text token.
+          ValueError: No heads, heads that do not divide the width, no vocabulary, or
+            no end-of-text token.
 
         """
-        heads = (config.order - 1) * config.heads_per_order
-        if config.order < 2 or heads < 1 or config.channels_out % heads:
+        heads = _num_heads(config)
+        if config.channels_out % heads:
             raise ValueError(
                 f"{heads} heads must divide channels_out={config.channels_out}.",
             )
+        if config.num_tokens < 1:
+            raise ValueError("num_tokens must be the tokenizer's vocabulary.")
         if config.eos < 0:
             raise ValueError("eos must name the end-of-text token.")
         super().__init__()
         self.order = config.order
         self.heads_per_order = config.heads_per_order
         self.eos = config.eos
-        self.offload_table = config.offload_table
         sizes = _head_sizes(config, heads=heads)
         self.layer_multipliers = nn.Buffer(_multipliers(config))
-        self.head_sizes = nn.Buffer(torch.tensor(sizes, dtype=torch.long))
+        self.head_sizes = nn.Buffer(torch.tensor(sizes))
         self.head_offsets = nn.Buffer(
-            torch.tensor([0, *itertools.accumulate(sizes)][:-1], dtype=torch.long),
+            torch.tensor([0, *itertools.accumulate(sizes)][:-1]),
         )
         self.table = config.table.make()
 
     def reset_parameters(self) -> None:
         """Initialize the table in place."""
         self.table.reset_parameters()
-
-    @override
-    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
-        if not self.offload_table:
-            return super()._apply(fn, recurse)
-        # ``Module.to`` and its kin reach every child through ``_apply``.
-        table = self._modules.pop("table")
-        try:
-            return super()._apply(fn, recurse)
-        finally:
-            self._modules["table"] = table
 
     @override
     def forward(
@@ -184,9 +204,7 @@ class HashedNgramEmbedding(nn.Module):
                 ],
                 dim=-2,
             )
-        # The table may live elsewhere (host memory, too large for the device).
-        device = self.table.weight.device
-        return self.table(ids.to(device)).to(tokens.device).flatten(-2)
+        return self.table(ids).flatten(-2)
 
     def _ids(self, tokens: Tensor) -> Tensor:
         """Return each token's bucket per head, ``[batch, sequence, heads]``."""
@@ -227,6 +245,13 @@ class HashedNgramEmbedding(nn.Module):
         return torch.where(valid, gathered, tokens.new_full((), self.eos))
 
 
+class TokenEmbeddingConfig(Makeable[TensorModule], Protocol):
+    """What ``PerLayerEmbedding`` needs of whatever embeds its token ids."""
+
+    channels_out: int
+    """Width of one token's embedding, which sizes the projections of it."""
+
+
 class PerLayerEmbedding(nn.Module):
     """Add hashed n-gram features to every residual stream, gated per stream.
 
@@ -242,25 +267,17 @@ class PerLayerEmbedding(nn.Module):
 
         _: KW_ONLY
 
-        num_streams: int = 4
-        """Residual streams written to."""
+        num_streams: int = -1
+        """Residual streams written to; -1 takes the parent's."""
 
-        ngram: HashedNgramEmbedding.Config = field(
-            default_factory=HashedNgramEmbedding.Config,
-        )
+        ngram: TokenEmbeddingConfig = field(default_factory=HashedNgramEmbedding.Config)
         """The n-gram embeddings the features are read from."""
 
-        proj_key: Makeable[DenseLinearProjection] = field(
-            default_factory=lambda: Linear.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
-        )
+        proj_key: Makeable[DenseLinearProjection] = field(default_factory=Linear.Config)
         """N-gram embedding -> one key per stream."""
 
         proj_value: Makeable[DenseLinearProjection] = field(
-            default_factory=lambda: Linear.Config(
-                init_weight=partial(nn.init.normal_, std=0.02),
-            ),
+            default_factory=Linear.Config,
         )
         """N-gram embedding -> the value every stream is written."""
 
@@ -279,14 +296,18 @@ class PerLayerEmbedding(nn.Module):
         )
         """Normalizes each stream's gated value before the convolution."""
 
-        conv_kernel_size: int = 4
-        """Taps of the depthwise causal convolution."""
-
-        conv_dilation: int = 3
-        """Spacing of its taps: an n-gram's length."""
-
-        init_conv_weight: InitFn = nn.init.zeros_
-        """The convolution's initializer; zeros start it as the identity's add."""
+        conv: Makeable[TensorModule] = field(
+            default_factory=lambda: SequenceConv1d.Config(
+                conv=Conv1d.Config(
+                    kernel_size=4,
+                    padding=3,
+                    groups=-1,
+                    init_weight=nn.init.zeros_,
+                ),
+            ),
+        )
+        """Convolves the normalized streams over the sequence, reading no later token:
+        depthwise and causal, its zero start adding nothing."""
 
         @override
         def finalize(self) -> Self:
@@ -308,27 +329,24 @@ class PerLayerEmbedding(nn.Module):
                     channels_out,
                     protocol=ChannelsOut,
                 )
+            propagate_attr(self.conv, "channels_in", width, protocol=ChannelsIn)
+            propagate_attr(self.conv, "channels_out", width, protocol=ChannelsOut)
             for norm in (self.norm_key, self.norm_query, self.norm_conv):
                 propagate_attr(norm, "channels_in", width, protocol=ChannelsIn)
-                if isinstance(norm, GroupedCenteredRMSNorm.Config):
-                    norm.group_size = self.channels_in
+                propagate_attr(norm, "group_size", self.channels_in, protocol=GroupSize)
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.num_streams = config.num_streams
         self.channels_in = config.channels_in
-        self.conv_dilation = config.conv_dilation
-        self._init_conv_weight = config.init_conv_weight
-        width = config.num_streams * config.channels_in
         self.ngram = config.ngram.make()
         self.proj_key = config.proj_key.make()
         self.proj_value = config.proj_value.make()
         self.norm_key = config.norm_key.make()
         self.norm_query = config.norm_query.make()
         self.norm_conv = config.norm_conv.make()
-        self.conv_weight = nn.Parameter(torch.empty(width, 1, config.conv_kernel_size))
-        self._init_conv_weight(self.conv_weight)
+        self.conv = config.conv.make()
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
@@ -339,10 +357,9 @@ class PerLayerEmbedding(nn.Module):
             self.norm_key,
             self.norm_query,
             self.norm_conv,
+            self.conv,
         ):
             module.reset_parameters()
-        with torch.no_grad():
-            self._init_conv_weight(self.conv_weight)
 
     @override
     def forward(
@@ -380,27 +397,25 @@ class PerLayerEmbedding(nn.Module):
         normed = self.norm_conv(gated.flatten(-2))
         gated = gated.flatten(-2)
         if cu_seqlens is None:
-            return gated + self._convolved(normed)
+            return gated + self.conv(normed)
         bounds = cast(Sequence[int], cu_seqlens.tolist())
         return gated + torch.cat(
             [
-                self._convolved(normed[:, start:end])
+                self.conv(normed[..., start:end, :])
                 for start, end in itertools.pairwise(bounds)
             ],
-            dim=1,
+            dim=-2,
         )
 
-    def _convolved(self, x: Tensor) -> Tensor:
-        """Depthwise causal convolution over the sequence, then SiLU."""
-        sequence = x.shape[-2]
-        output = functional.conv1d(
-            x.transpose(1, 2).to(self.conv_weight.dtype),
-            weight=self.conv_weight,
-            padding=(self.conv_weight.shape[-1] - 1) * self.conv_dilation,
-            groups=x.shape[-1],
-            dilation=self.conv_dilation,
-        )[:, :, :sequence]
-        return functional.silu(output).to(x.dtype).transpose(1, 2)
+
+def _num_heads(config: HashedNgramEmbedding.Config) -> int:
+    """Return the heads of every order together, which ``finalize`` divides by."""
+    if config.order < 2 or config.heads_per_order < 1:
+        raise ValueError(
+            f"order={config.order} must be at least 2 and "
+            f"heads_per_order={config.heads_per_order} at least 1.",
+        )
+    return (config.order - 1) * config.heads_per_order
 
 
 def _splitmix64(value: int) -> int:
@@ -412,7 +427,7 @@ def _splitmix64(value: int) -> int:
 
 def _multipliers(config: HashedNgramEmbedding.Config) -> Tensor:
     """Return the odd per-position hash multipliers of this PLE layer."""
-    bound = max(1, ((1 << 63) - 1) // max(config.num_tokens, 1) // 2)
+    bound = torch.iinfo(torch.long).max // config.num_tokens // 2
     seed = config.seed + 10_007 * config.layer
     return torch.tensor(
         [
@@ -421,7 +436,6 @@ def _multipliers(config: HashedNgramEmbedding.Config) -> Tensor:
             + 1
             for index in range(config.order)
         ],
-        dtype=torch.long,
     )
 
 

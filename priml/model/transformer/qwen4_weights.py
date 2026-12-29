@@ -14,21 +14,23 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 import itertools
 import math
 
-from torch import Tensor, nn
+from torch import Tensor
 
 import torch
 
 from priml.model.hyper_connection import HyperConnectionBlock
 from priml.model.moe import MoE
-from priml.model.ple import PerLayerEmbedding
+from priml.model.ple import HashedNgramEmbedding, PerLayerEmbedding
+from priml.model.state_dict import (
+    native_layout,
+    refuse_unread,
+    take_tensor,
+    text_prefix,
+)
 
 
 if TYPE_CHECKING:
     from priml.model.custom_types import DeepModelConfig
-
-
-NON_TEXT: Final = ("model.visual.", "visual.", "mtp.", "model.mtp.")
-"""Checkpoint subtrees ``non_text="discard"`` leaves unread: vision and MTP."""
 
 
 class Source(NamedTuple):
@@ -61,7 +63,7 @@ def remap_hf_state_dict(
         a sharded n-gram table) or an in-memory model's (``model.``, one table).
       config: Native configuration parsed from the checkpoint's metadata.
       non_text: ``reject`` refuses any extra tensor; ``discard`` leaves
-        :data:`NON_TEXT` subtrees unread.
+        :data:`~priml.model.state_dict.NON_TEXT` subtrees unread.
 
     Returns:
       mapped: Native tensors, preserving source dtype and device; stacked
@@ -71,41 +73,32 @@ def remap_hf_state_dict(
       ValueError: Missing, unexpected, or incorrectly shaped tensors.
 
     """
-    if non_text not in ("reject", "discard"):
-        raise ValueError(f"Unsupported non_text policy: {non_text!r}.")
-    prefixes = [
-        prefix
-        for prefix in ("model.language_model.", "model.")
-        if f"{prefix}embed_tokens.weight" in state
-    ]
-    if len(prefixes) != 1:
-        raise ValueError("The checkpoint needs exactly one embed_tokens.weight.")
-    expected, finalized = _native_layout(config)
-    plan = _plan(finalized, expected, prefix=prefixes[0])
+    prefix = text_prefix(state, prefixes=("model.language_model.", "model."))
+    expected, finalized = native_layout(config)
+    plan = _plan(finalized, expected, prefix=prefix)
     state = _sharded_tables(state, plan)
     remaining = set(state)
     # The plan lists a native tensor's row ranges in order.
     parts: dict[str, list[Tensor]] = {name: [] for name in expected}
     for source in plan:
-        if len(source.natives) == 1:
-            native = source.natives[0]
-            shape = _rows_shape(expected[native], source.rows)
-            tensor = _take(state, remaining=remaining, name=source.name, shape=shape)
-            parts[native].append(tensor)
-            continue
         template = expected[source.natives[0]]
-        shape = (len(source.natives), *template.shape)
-        tensor = _take(state, remaining=remaining, name=source.name, shape=shape)
-        for native, piece in zip(source.natives, tensor.unbind(), strict=True):
-            parts[native].append(piece)
+        stacked = len(source.natives) > 1
+        tensor = take_tensor(
+            state,
+            remaining=remaining,
+            name=source.name,
+            shape=(len(source.natives), *template.shape)
+            if stacked
+            else _rows_shape(template, source.rows),
+            floating=template.is_floating_point(),
+        )
+        for index, native in enumerate(source.natives):
+            parts[native].append(tensor[index] if stacked else tensor)
     mapped = {
         native: pieces[0] if len(pieces) == 1 else torch.cat(pieces)
         for native, pieces in parts.items()
     }
-    if non_text == "discard":
-        remaining = {name for name in remaining if not name.startswith(NON_TEXT)}
-    if remaining:
-        raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")
+    refuse_unread(remaining, non_text=non_text)
     return mapped
 
 
@@ -129,10 +122,16 @@ def export_hf_state_dict(
       ValueError: Missing, unexpected, or incorrectly shaped tensors.
 
     """
-    expected, _ = _native_layout(config)
+    expected, _ = native_layout(config)
     remaining = set(state)
     for name, template in expected.items():
-        _take(state, remaining=remaining, name=name, shape=tuple(template.shape))
+        take_tensor(
+            state,
+            remaining=remaining,
+            name=name,
+            shape=tuple(template.shape),
+            floating=template.is_floating_point(),
+        )
     if remaining:
         raise ValueError(f"Unexpected native weights: {sorted(remaining)}.")
     return {
@@ -161,18 +160,8 @@ def export_hf_plan(
       plan: One :class:`Source` per checkpoint tensor.
 
     """
-    expected, finalized = _native_layout(config)
+    expected, finalized = native_layout(config)
     return _plan(finalized, expected, prefix=prefix)
-
-
-def _native_layout(
-    config: DeepModelConfig,
-) -> tuple[dict[str, Tensor], DeepModelConfig]:
-    """Return the meta-device native state dict and the finalized config."""
-    with torch.device("meta"):
-        module = config.make()
-    assert isinstance(module, nn.Module)
-    return module.state_dict(), config.copy_tree().finalize()
 
 
 def _plan(
@@ -206,16 +195,17 @@ def _plan(
                 Source(
                     f"{base}mlp.shared_expert.gate_proj.weight",
                     (target,),
-                    slice(0, half),
+                    slice(half),
                 ),
                 Source(
                     f"{base}mlp.shared_expert.up_proj.weight",
                     (target,),
-                    slice(half, 2 * half),
+                    slice(half, None),
                 ),
             ]
         elif tail == "ple.ngram.table.weight":
             assert isinstance(block.ple, PerLayerEmbedding.Config)
+            assert isinstance(block.ple.ngram, HashedNgramEmbedding.Config)
             rows = template.shape[0]
             size = math.ceil(rows / block.ple.ngram.table_shards)
             plan += [
@@ -283,22 +273,6 @@ def _rows_shape(template: Tensor, rows: slice) -> tuple[int, ...]:
     return (count, *template.shape[1:])
 
 
-def _take(
-    state: dict[str, Tensor],
-    *,
-    remaining: set[str],
-    name: str,
-    shape: tuple[int, ...],
-) -> Tensor:
-    if name not in remaining:
-        raise ValueError(f"Missing checkpoint weight: {name}.")
-    value = state[name]
-    if tuple(value.shape) != shape:
-        raise ValueError(f"{name} has shape {tuple(value.shape)}; expected {shape}.")
-    remaining.remove(name)
-    return value
-
-
 _MODEL: Final = (
     ("proj_in.weight", "embed_tokens.weight"),
     ("norm.norm.", "hyper_connection_mixer.hc_norm."),
@@ -345,7 +319,7 @@ _LAYER: Final = (
     ("ple.ngram.layer_multipliers", "ple.ple_embedding.layer_multipliers"),
     ("ple.ngram.head_sizes", "ple.ple_embedding.ngram_heads_vocab_sizes"),
     ("ple.ngram.head_offsets", "ple.ple_embedding.ngram_heads_offsets"),
-    ("ple.conv_weight", "ple.conv1d.weight"),
+    ("ple.conv.conv.", "ple.conv1d."),
     ("ple.proj_key.", "ple.key_proj."),
     ("ple.proj_value.", "ple.value_proj."),
     ("ple.norm_key.", "ple.norm_key."),

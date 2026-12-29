@@ -247,6 +247,8 @@ class Qwen3(Transformer):
             # Qwen3 states the head width, so it need not divide the model
             # width -- the attention's inner width is decoupled from the
             # residual. Falling back to the quotient matches HF's own default.
+            if "head_dim" not in config and num_heads < 1:
+                raise ValueError(f"num_attention_heads must be > 0, got {num_heads}.")
             channels_head = from_plain(
                 config["head_dim"]
                 if "head_dim" in config

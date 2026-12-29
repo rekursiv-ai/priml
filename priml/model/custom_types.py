@@ -44,6 +44,7 @@ __all__ = [
     "DepthIndex",
     "EmbeddingConfig",
     "ForwardOutput",
+    "GroupSize",
     "HasAttention",
     "HasDepthIndex",
     "HasForward",
@@ -670,6 +671,13 @@ class ChannelsInOut(ChannelsIn, ChannelsOut, Protocol):
 @runtime_checkable
 class ChannelsInOutConfig(Makeable[_ModuleT_co], ChannelsInOut, Protocol[_ModuleT_co]):
     """A config with input/output widths that builds a tensor module."""
+
+
+@runtime_checkable
+class GroupSize(Protocol):
+    """Has a width of the channel groups it works on."""
+
+    group_size: int
 
 
 class DeepModelConfig(ChannelsInOutConfig, Protocol):

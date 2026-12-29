@@ -2,6 +2,7 @@
 
 ``SdpaPaged`` sets the launch sizes of ``Sdpa``'s decode over pages, and
 ``SdpaTorch`` is for matching the bits of a model that attends through torch.
+``WithoutCudnn`` runs any of them with torch's cuDNN backend off.
 Each takes ``[..., S, num_heads, channels_head]``, the layout every priml
 projection emits, and keys and values may carry fewer heads than the queries,
 a divisor of theirs; query head ``h`` reads key head ``h // groups``.
@@ -15,7 +16,7 @@ from typing import Literal, cast, override
 
 import math
 
-from configgle import Fig, Makes
+from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 
@@ -24,6 +25,7 @@ import torch
 from priml.model.attention import flash
 from priml.model.attention.paged_decode_kernel import PagedDecode
 from priml.model.attention.window import causal_chunk_mask, combined_mask, segment_mask
+from priml.model.custom_types import AttentionKernel
 
 
 type Backend = Literal["sdpa", "segments", "gather", "flash"]
@@ -296,6 +298,34 @@ class SdpaTorch(nn.Module):
             window=window,
             scale=scale,
         )
+
+
+class WithoutCudnn(nn.Module):
+    """Runs ``inner`` with torch's cuDNN attention off.
+
+    cuDNN builds a graph per new row length, ~1.6 s each (H200, torch 2.16, cuDNN
+    9.28), so rows that rarely repeat a length attend faster without it. Torch
+    offers no choice per call, only one for the process: each call turns it off and
+    back, and leaves the other backends' choices (``enable_determinism``) alone.
+    """
+
+    class Config(Fig["WithoutCudnn"]):
+        inner: Makeable[AttentionKernel] = field(default_factory=Sdpa.Config)
+        """The kernel run."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.inner = config.inner.make()
+
+    @override
+    def forward(self, q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
+        """Attend through ``inner``, which takes every keyword."""
+        cudnn = torch.backends.cuda.cudnn_sdp_enabled()
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        try:
+            return self.inner(q, k, v, **kwargs)
+        finally:
+            torch.backends.cuda.enable_cudnn_sdp(cudnn)
 
 
 def multiply_by_inverse_root(logits: Tensor, channels_head: int) -> Tensor:

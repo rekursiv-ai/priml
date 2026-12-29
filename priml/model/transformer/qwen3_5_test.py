@@ -31,8 +31,8 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import (
     Qwen35,
     _full_attention_mask,
-    _layer_types,
     qwen35_delta_net,
+    qwen35_layer_types,
 )
 from priml.model.transformer.qwen3_5_weights import _sources
 from priml.testing.golden import assert_pprint_golden
@@ -271,11 +271,7 @@ def test_final_norm_width_inference_respects_explicit_configuration() -> None:
             "qwen3_5_moe",
             "Expected a dense Qwen3.5 text config, got 'qwen3_5_moe'.",
         ),
-        (
-            "hidden_act",
-            "gelu",
-            "Only the SwiGLU/silu Qwen3.5 architecture is supported.",
-        ),
+        ("hidden_act", "gelu", "Only the SwiGLU/silu architecture is supported."),
         (
             "layer_types",
             ["linear_attention"],
@@ -443,7 +439,7 @@ def test_layer_types_default_to_a_full_attention_interval() -> None:
     del config["layer_types"]
     config["num_hidden_layers"] = 5
     config["full_attention_interval"] = 3
-    assert _layer_types(config, count=5) == [
+    assert qwen35_layer_types(config, count=5) == [
         "linear_attention",
         "linear_attention",
         "full_attention",
@@ -471,7 +467,7 @@ def test_layer_types_use_the_default_interval_when_unspecified() -> None:
     del config["layer_types"]
     config["num_hidden_layers"] = 5
 
-    assert _layer_types(config, count=5) == [
+    assert qwen35_layer_types(config, count=5) == [
         "linear_attention",
         "linear_attention",
         "linear_attention",
@@ -479,7 +475,7 @@ def test_layer_types_use_the_default_interval_when_unspecified() -> None:
         "linear_attention",
     ]
     every_layer = {**config, "full_attention_interval": 1}
-    assert _layer_types(every_layer, count=5) == ["full_attention"] * 5
+    assert qwen35_layer_types(every_layer, count=5) == ["full_attention"] * 5
 
     native = Qwen35.Config.from_hf(config)
 
@@ -727,7 +723,10 @@ def test_unsupported_delta_head_ratio_is_rejected() -> None:
     config["linear_num_key_heads"] = 2
     config["linear_num_value_heads"] = 3
 
-    with pytest.raises(ValueError, match="linear_num_value_heads"):
+    with pytest.raises(
+        ValueError,
+        match=r"^linear_num_value_heads must be a multiple of linear_num_key_heads\.$",
+    ):
         Qwen35.Config.from_hf(config)
 
 

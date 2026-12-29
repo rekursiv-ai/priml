@@ -1,0 +1,22 @@
+BlockSelector.Config(
+        channels_in=5,
+        num_heads=1,
+        channels_head=64,
+        budget=256,
+        block_size=4,
+        proj_qk=Linear.Config(
+            channels_in=5,
+            channels_out=128,
+            bias=False,
+            depth_index=(),
+            device=None,
+            dtype=None,
+            init_weight=priml.model.init.kaiming_uniform,
+            init_bias=torch.nn.init.zeros_,
+            linear_fn=<built-in function linear>,
+            shard=None
+        ),
+        norm_q=CenteredRMSNorm.Config(channels_in=64, channels_out=64, eps=1e-06),
+        norm_k=CenteredRMSNorm.Config(channels_in=64, channels_out=64, eps=1e-06),
+        rope=None
+    )

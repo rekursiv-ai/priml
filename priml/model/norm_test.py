@@ -645,6 +645,15 @@ def test_centered_rms_norm_config_pprint(regenerate_golden: bool) -> None:
     )
 
 
+def test_grouped_centered_rms_norm_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="grouped_centered_rms_norm",
+        config=GroupedCenteredRMSNorm.Config(6, group_size=3),
+    )
+
+
 def test_layer_norm_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
         regenerate=regenerate_golden,

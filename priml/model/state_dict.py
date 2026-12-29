@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
+
+from torch import nn
 
 import torch
 
@@ -11,7 +13,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from configgle import Makeable
-    from torch import Tensor, nn
+    from torch import Tensor
+
+    from priml.model.custom_types import DeepModelConfig
+
+
+NON_TEXT: Final = ("model.visual.", "visual.", "mtp.", "model.mtp.")
+"""Subtrees of a Qwen checkpoint outside its text model: vision and MTP."""
 
 
 def validate_state_dict(
@@ -111,6 +119,102 @@ def fuse_heads(
                 ],
             )
     return mapped
+
+
+def native_layout(config: DeepModelConfig) -> tuple[dict[str, Tensor], DeepModelConfig]:
+    """Return what a weight map fills: every native tensor, and the finalized config.
+
+    Args:
+      config: The model; unchanged.
+
+    Returns:
+      expected: The state dict of the model built on meta.
+      finalized: The config that built it.
+
+    Raises:
+      TypeError: ``config`` does not build a module.
+
+    """
+    with torch.device("meta"):
+        module = config.make()
+    if not isinstance(module, nn.Module):
+        raise TypeError("A deep model config must build an nn.Module.")
+    return module.state_dict(), config.copy_tree().finalize()
+
+
+def take_tensor(
+    state: Mapping[str, Tensor],
+    *,
+    remaining: set[str],
+    name: str,
+    shape: tuple[int, ...],
+    floating: bool = True,
+) -> Tensor:
+    """Read one tensor of a checkpoint, once, checked against what the model holds.
+
+    Args:
+      state: Checkpoint state.
+      remaining: Names not read yet; ``name`` leaves it.
+      name: The tensor.
+      shape: The shape it must have.
+      floating: Whether it must hold floats, or else integers.
+
+    Returns:
+      value: ``state[name]``.
+
+    Raises:
+      ValueError: It is missing, already read, or of another shape or kind.
+
+    """
+    if name not in remaining:
+        raise ValueError(f"Missing checkpoint weight: {name}.")
+    value = state[name]
+    if tuple(value.shape) != shape:
+        raise ValueError(f"{name} has shape {tuple(value.shape)}; expected {shape}.")
+    if value.is_floating_point() != floating:
+        kind = "unquantized floating-point" if floating else "integer"
+        raise ValueError(f"{name} must be an {kind} tensor.")
+    remaining.remove(name)
+    return value
+
+
+def text_prefix(state: Mapping[str, Tensor], *, prefixes: tuple[str, ...]) -> str:
+    """Return the prefix of a checkpoint's text tensors, by where its embedding is.
+
+    Args:
+      state: Checkpoint state.
+      prefixes: The prefixes it may have.
+
+    Returns:
+      prefix: The one it has.
+
+    Raises:
+      ValueError: None of them, or several, hold an embedding.
+
+    """
+    found = [prefix for prefix in prefixes if f"{prefix}embed_tokens.weight" in state]
+    if len(found) != 1:
+        raise ValueError("The checkpoint needs exactly one embed_tokens.weight.")
+    return found[0]
+
+
+def refuse_unread(remaining: set[str], *, non_text: str) -> None:
+    """Refuse the tensors a weight map did not read.
+
+    Args:
+      remaining: Their names.
+      non_text: ``reject`` refuses any; ``discard`` leaves :data:`NON_TEXT` unread.
+
+    Raises:
+      ValueError: ``non_text`` is neither, or a tensor it does not excuse remains.
+
+    """
+    if non_text not in ("reject", "discard"):
+        raise ValueError(f"Unsupported non_text policy: {non_text!r}.")
+    if non_text == "discard":
+        remaining = {name for name in remaining if not name.startswith(NON_TEXT)}
+    if remaining:
+        raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")
 
 
 def checkpoint_model[ModuleT: nn.Module](

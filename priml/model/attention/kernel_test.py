@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import itertools
 
+from configgle import Fig
 from torch import Tensor, nn
 from torch.nn import functional
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -23,6 +24,7 @@ from priml.model.attention.kernel import (
     SdpaNaive,
     SdpaPaged,
     SdpaTorch,
+    WithoutCudnn,
     divide_by_root,
     multiply_by_inverse_root,
 )
@@ -747,6 +749,87 @@ def _segment_max_logit(q: Tensor, k: Tensor) -> Tensor:
                 scores.masked_fill(~causal, float("-inf")).amax(),
             )
     return best
+
+
+def test_without_cudnn_turns_off_only_cudnn_and_restores_it() -> None:
+    attention = WithoutCudnn.Config(inner=_Backends.Config()).make()
+    assert isinstance(attention.inner, _Backends)
+    q = torch.zeros(2, 3, 4, 5)
+    cuda = torch.backends.cuda
+    before = _enabled_backends()
+    try:
+        cuda.enable_cudnn_sdp(True)
+        # A caller's choice, as enable_determinism makes it, survives the call.
+        cuda.enable_flash_sdp(False)
+        cuda.enable_mem_efficient_sdp(False)
+        cuda.enable_math_sdp(True)
+        assert attention(q, q, q, scale=2.0) is q
+        assert attention.inner.seen == [(False, False, False, True)]
+        assert attention.inner.keywords == [{"scale": 2.0}]
+        assert _enabled_backends() == (True, False, False, True)
+        attention.inner.fails = True
+        with pytest.raises(RuntimeError, match="asked to fail"):
+            attention(q, q, q)
+        assert _enabled_backends() == (True, False, False, True)
+        cuda.enable_cudnn_sdp(False)
+        attention.inner.fails = False
+        attention(q, q, q)
+        assert _enabled_backends() == (False, False, False, True)
+    finally:
+        for enable, enabled in zip(
+            (
+                cuda.enable_cudnn_sdp,
+                cuda.enable_flash_sdp,
+                cuda.enable_mem_efficient_sdp,
+                cuda.enable_math_sdp,
+            ),
+            before,
+            strict=True,
+        ):
+            enable(enabled)
+
+
+def test_without_cudnn_attends_as_the_kernel_it_runs() -> None:
+    q, k, v = weyl_randn(3, 2, 5, 4, 3).unbind()
+    config = WithoutCudnn.Config()
+    assert isinstance(config.inner, Sdpa.Config)
+    mask = torch.arange(5)[:, None] >= torch.arange(5)
+    expected = Sdpa()(q, k, v, attn_mask=mask)
+    assert torch.equal(config.make()(q, k, v, attn_mask=mask), expected)
+
+
+class _Backends(nn.Module):
+    """A kernel returning its queries; it notes the backends on and its keywords."""
+
+    class Config(Fig["_Backends"]):
+        """No options."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.seen: list[tuple[bool, bool, bool, bool]] = []
+        self.keywords: list[dict[str, object]] = []
+        self.fails = False
+
+    @override
+    def forward(self, q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
+        del k, v
+        if self.fails:
+            raise RuntimeError("asked to fail")
+        self.seen.append(_enabled_backends())
+        self.keywords.append(kwargs)
+        return q
+
+
+def _enabled_backends() -> tuple[bool, bool, bool, bool]:
+    """Return which SDPA backends are on: cuDNN, flash, memory-efficient, math."""
+    cuda = torch.backends.cuda
+    return (
+        cuda.cudnn_sdp_enabled(),
+        cuda.flash_sdp_enabled(),
+        cuda.mem_efficient_sdp_enabled(),
+        cuda.math_sdp_enabled(),
+    )
 
 
 if __name__ == "__main__":
