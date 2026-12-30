@@ -1,5 +1,5 @@
 # house-ignore[cli-shape] -- The documented interface is python -m.
-"""Export exp055 episodes for an outside forecaster, then score its forecasts.
+"""Export exp055 or exp057 episodes for an outside forecaster, then score its forecasts.
 
 ``export`` writes a task folder (a task card, the benchmark's training pool and
 unlabelled test histories) and a separate answer folder holding the clean
@@ -18,6 +18,7 @@ import numpy as np
 
 from priml.baselines.oscillator import experiments
 from priml.baselines.oscillator.chained import ChainedData
+from priml.baselines.oscillator.released import ReleasedData
 
 
 NAMES = (
@@ -90,9 +91,7 @@ Each reading is x1 plus Gaussian noise (one standard deviation per episode,
 in {noise}), rounded to {quantum}. A reading is a glitch with probability
 {spike_rate}, adding a random-sign offset of {spike} in magnitude. A free
 reading starts a frozen burst with probability {stuck_rate}, repeating the
-previous reading for about {stuck_length} readings. The newest {outage}
-readings are an outage, frozen at the last good value, so every forecast
-starts that many steps after the last live reading.
+previous reading for about {stuck_length} readings. {start}
 
 ## Training pool
 
@@ -115,9 +114,7 @@ position; the zero forecast scores 0.
 
 The sensor records the position of one moving part of a mechanical system.
 Nothing else about the system is disclosed. Its behaviour may change abruptly
-within a history. The sensor is noisy and imperfect, and the newest readings
-of every history are frozen at the last good value, so each forecast starts
-some steps after the last live reading.
+within a history. {start}
 
 ## Training pool
 
@@ -125,6 +122,32 @@ some steps after the last live reading.
 same source: their histories and the sensor readings (not clean positions) of
 their futures.
 """
+
+
+OUTAGE = """\
+The newest {outage}
+readings are an outage, frozen at the last good value, so every forecast
+starts that many steps after the last live reading."""
+
+BLIND_OUTAGE = """\
+The sensor is noisy and imperfect, and the newest readings
+of every history are frozen at the last good value, so each forecast starts
+some steps after the last live reading."""
+
+RELEASE = """\
+
+
+## Forecast start
+
+At the last step of every test history, the observed part is stopped, placed at
+position 0 and let go. The first forecast step is one interval later. Nothing
+else in the system is touched. The training episodes never show this: their
+futures continue undisturbed.
+
+## Final score
+
+Rows are pooled: 1 minus your total squared error over the all-zero forecast's
+total squared error. A row counts in proportion to how far the part moves."""
 
 
 def export(
@@ -141,7 +164,7 @@ def export(
     """Write the task folder and the separate answer folder.
 
     Args:
-      data: exp055's generator.
+      data: Part six's or part nine's generator.
       task: New folder for the forecaster.
       answers: New folder kept from the forecaster.
       episodes: Number of test episodes.
@@ -162,6 +185,9 @@ def export(
     _write(task / "train_history.csv", pool.media[..., 0].numpy())
     _write(task / "train_future.csv", pool.label[..., 0].numpy())
     _write(answers / "future.csv", test.states[:, cfg.seq_len :, 0].numpy())
+    start = BLIND_OUTAGE if blind else OUTAGE.format(outage=_span(data.outage))
+    if isinstance(data, ReleasedData):
+        start = ("The sensor is noisy and imperfect." if blind else "") + RELEASE
     bounds = data.domain.bounds(data.domain.config)
     sensor = cfg.observation
     (task / "TASK.md").write_text(
@@ -188,7 +214,7 @@ def export(
             spike=list(sensor.spike),
             stuck_rate=getattr(sensor, "stuck_rate", 0),
             stuck_length=getattr(sensor, "stuck_length", 0),
-            outage=_span(data.outage),
+            start=start,
             train=train,
         ),
     )
@@ -205,11 +231,23 @@ def score(*, answers: pathlib.Path, forecasts: pathlib.Path) -> np.ndarray:
       skill: One score per test episode.
 
     """
-    target = np.loadtxt(answers / "future.csv", delimiter=",", ndmin=2)
-    guess = np.loadtxt(forecasts, delimiter=",", ndmin=2)
-    if guess.shape != target.shape or not np.isfinite(guess).all():
-        raise ValueError(f"Expected {target.shape} finite values, got {guess.shape}.")
-    return 1 - ((guess - target) ** 2).mean(1) / (target**2).mean(1)
+    error, energy = _squares(answers=answers, forecasts=forecasts)
+    return 1 - error / energy
+
+
+def pooled(*, answers: pathlib.Path, forecasts: pathlib.Path) -> float:
+    """Skill of all rows together, so a nearly still episode cannot dominate.
+
+    Args:
+      answers: Folder written by ``export``.
+      forecasts: The forecaster's ``forecast.csv``.
+
+    Returns:
+      skill: One minus total squared error over the zero forecast's.
+
+    """
+    error, energy = _squares(answers=answers, forecasts=forecasts)
+    return float(1 - error.sum() / energy.sum())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -231,12 +269,13 @@ def main(argv: list[str] | None = None) -> int:
     out.add_argument("--seed", type=int, required=True)
     out.add_argument("--train", type=int, default=256)
     out.add_argument("--blind", action="store_true")
+    out.add_argument("--part", choices=("six", "nine"), default="six")
     grade = commands.add_parser("score")
     grade.add_argument("--answers", type=pathlib.Path, required=True)
     grade.add_argument("--forecasts", type=pathlib.Path, required=True)
     flags = cast(_Flags, parser.parse_args(argv))
     if flags.command == "export":
-        cfg = experiments.exp055()
+        cfg = {"six": experiments.exp055, "nine": experiments.exp057}[flags.part]()
         data = cfg.data.make()
         assert isinstance(data, ChainedData)
         export(
@@ -254,7 +293,21 @@ def main(argv: list[str] | None = None) -> int:
     for index, value in enumerate(skill):
         print(f"episode {index}: skill={value:.3f}")
     print(f"mean skill={skill.mean():.3f}")
+    total = pooled(answers=flags.answers, forecasts=flags.forecasts)
+    print(f"pooled skill={total:.3f}")
     return 0
+
+
+def _squares(
+    *,
+    answers: pathlib.Path,
+    forecasts: pathlib.Path,
+) -> tuple[np.ndarray, np.ndarray]:
+    target = np.loadtxt(answers / "future.csv", delimiter=",", ndmin=2)
+    guess = np.loadtxt(forecasts, delimiter=",", ndmin=2)
+    if guess.shape != target.shape or not np.isfinite(guess).all():
+        raise ValueError(f"Expected {target.shape} finite values, got {guess.shape}.")
+    return ((guess - target) ** 2).sum(1), (target**2).sum(1)
 
 
 def _write(path: pathlib.Path, rows: np.ndarray) -> None:
@@ -274,6 +327,7 @@ class _Flags(Protocol):
     train: int
     forecasts: pathlib.Path
     blind: bool
+    part: str
 
 
 if __name__ == "__main__":

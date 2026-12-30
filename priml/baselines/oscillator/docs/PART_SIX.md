@@ -1,5 +1,10 @@
 # Part six: a longer outage, judged inside the declared model
 
+> **Correction, 29 December 2026.** The well-posedness claim below does not hold.
+> A stronger fitter finds fits that match the history as well as the truth but
+> forecast badly in 20 of the same 24 episodes. Averaged fits still beat the
+> zero forecast. See [part nine](PART_NINE.md).
+
 Part five left every method at or below zero on its training ranges, but two
 audit families still scored above zero, and about one calibrated episode in
 eight admitted a fit that matched the history as well as the truth yet

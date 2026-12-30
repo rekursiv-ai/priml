@@ -61,6 +61,7 @@ from priml.baselines.oscillator.regimes import (
     PositionObservation,
     RegimeData,
 )
+from priml.baselines.oscillator.released import ReleasedData
 from priml.baselines.oscillator.sequence import (
     PatchSequence,
     RbfKernel,
@@ -1579,4 +1580,29 @@ def exp056() -> RegimeBenchmark.Config:
     cfg.experiment_name = "exp056"
     cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
     cfg.phase = "audit"
+    return cfg
+
+
+def exp057() -> RegimeBenchmark.Config:
+    """Forecast exp055's chain after its observed mass is stopped and let go.
+
+    Hypothesis:
+      Stopping the observed mass at zero leaves no motion to continue, and no
+      training episode shows a release, so learners fall to the zero forecast.
+      Fits of the declared equations still recover the hidden state that drives
+      the first 64 released steps.
+
+    References:
+      exp055 for the task whose outage this replaces.
+
+    Results:
+      Reference-hardware results: TBD. Local development results are separate.
+
+    """
+    cfg = exp055()
+    cfg.experiment_name = "exp057"
+    cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    cfg.data = ReleasedData.Config()
+    # A fresh stream, so exp055's published futures reveal nothing here.
+    cfg.development = [RegimeFamily.Config(seed=3307, domain=ChainedDomain.Config())]
     return cfg

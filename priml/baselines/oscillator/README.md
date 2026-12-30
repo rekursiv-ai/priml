@@ -17,6 +17,8 @@ training ranges, checks solvability inside them, and lengthens the outage to
 `scripts/agent_eval.py`; with or without the equations they beat the zero forecast.
 [Part eight](docs/PART_EIGHT.md) tries to harden part six until blind agents fail; no variant
 that keeps the future pinned down stops them.
+[Part nine](docs/PART_NINE.md) stops and releases the observed mass in `exp057`. Learners
+fall to zero but blind agents do not, and part six's solvability check proves too weak.
 
 This is a preliminary comparison for the proposed forecasting benchmark. It
 establishes ordinary forecasting controls before adding an agent that chooses

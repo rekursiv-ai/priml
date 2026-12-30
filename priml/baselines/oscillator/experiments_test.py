@@ -44,6 +44,7 @@ from priml.baselines.oscillator.regime_benchmark import (
     RegimeCampaign,
     RegimeFamily,
 )
+from priml.baselines.oscillator.released import ReleasedData
 from priml.baselines.oscillator.suite import BenchmarkSuite
 from priml.baselines.oscillator.train_step import DLinearForecast, RidgeCorrection
 from priml.model.init import unit_fan_in_uniform
@@ -60,7 +61,7 @@ def test_each_experiment_names_itself_and_pins_no_seed() -> None:
     assert ForecastStudy.Config().experiment_name == ""
     assert ForecastStudy.Config().seed is None
     names = [name for name in vars(experiments) if name.startswith("exp")]
-    assert set(names) == {f"exp{index:03d}" for index in range(57)} | {"exp_smoke"}
+    assert set(names) == {f"exp{index:03d}" for index in range(58)} | {"exp_smoke"}
     for name in names:
         cfg = resolve_config(f"{experiments.__name__}.{name}")
         if isinstance(cfg, RegimeCampaign.Config):
@@ -390,6 +391,15 @@ def test_exp055_changes_only_the_outage_and_streams() -> None:
     assert [f.seed - 100 for f in cfg.audit] == [f.seed for f in baseline.audit]
     assert [f.domain for f in cfg.audit] == [f.domain for f in baseline.audit]
     assert experiments.exp056().phase == "audit"
+
+
+def test_exp057_changes_only_the_release_and_stream() -> None:
+    cfg = experiments.exp057()
+    baseline = experiments.exp055()
+    assert cfg.working_dir == baseline.working_dir.with_name("exp057")
+    assert cfg.data == ReleasedData.Config()
+    assert cfg.recipes == baseline.recipes
+    assert cfg.development[0].seed == 3307
 
 
 if __name__ == "__main__":

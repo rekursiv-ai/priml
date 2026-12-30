@@ -1,5 +1,9 @@
 # Part seven: LLM agents on part six
 
+> **Correction, 29 December 2026.** Part six's history pins down the future less
+> tightly than this page says. See [part nine](PART_NINE.md). The agents' scores
+> are unaffected.
+
 Part six left every fixed method below zero, and the privileged fit showed the
 history pins down the future. Part seven asks whether that gap survives an
 adaptive solver: language-model agents with a shell, Python and the same

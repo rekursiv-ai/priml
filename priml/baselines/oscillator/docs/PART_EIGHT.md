@@ -1,5 +1,10 @@
 # Part eight: hardening part six against blind agents
 
+> **Correction, 29 December 2026.** The well-posedness check used here is too
+> weak, and part six itself fails it under a stronger fitter, so it does not
+> separate the rejected variants from part six. See [part nine](PART_NINE.md).
+> The agents' scores are unaffected.
+
 Part seven's blind Opus agents scored about 0.2 on part six without the
 equations. Part eight tried to harden the task until they score at or below
 zero, while the history still pins down the future by part six's check. It

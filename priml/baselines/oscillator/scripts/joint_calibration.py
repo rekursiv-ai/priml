@@ -184,7 +184,7 @@ def calibrate(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Print one line per development episode of exp051's, exp053's or exp055's generator.
+    """Print one line per development episode of the chosen part's generator.
 
     Args:
       argv: Arguments without the executable name, or None to read sys.argv.
@@ -201,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         "four": experiments.exp051,
         "five": experiments.exp053,
         "six": experiments.exp055,
+        "nine": experiments.exp057,
     }
     data = parts[flags.part]().data.make()
     assert isinstance(data, ForcedData)
@@ -228,7 +229,11 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=777)
     parser.add_argument("--near-truth", action="store_true")
     parser.add_argument("--declared", action="store_true")
-    parser.add_argument("--part", choices=("four", "five", "six"), default="five")
+    parser.add_argument(
+        "--part",
+        choices=("four", "five", "six", "nine"),
+        default="five",
+    )
 
 
 def _unit(v: Tensor, a: Tensor, b: Tensor) -> Tensor:
