@@ -77,8 +77,8 @@ def played(episode: Episode) -> Replayed:
 
 
 @pytest.fixture(autouse=True)
-def tiny() -> Generator[None]:
-    with eager(world=testing.world):
+def tiny(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    with eager(world=testing.world, monkeypatch=monkeypatch):
         yield
 
 
@@ -585,7 +585,7 @@ def test_a_long_records_stride_hashes_are_checked_up_to_its_cut(
     # 300 decisions: a hash before decision 0, one before 256 and one after the
     # last. The stand-in replay's State hash after decision ``t`` is ``t + 7``.
     monkeypatch.setattr(exact, "replay_frames", _stand_in_replay)
-    with eager(world=tiny_world):
+    with eager(world=tiny_world, monkeypatch=monkeypatch):
         states, _ = replay.reset_world(world_seed)
         initial = int(replay.fnv1a_numba(states.view(np.uint8)))
         if python_hash:
