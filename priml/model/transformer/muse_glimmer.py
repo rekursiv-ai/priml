@@ -499,6 +499,15 @@ def _plan(expected: dict[str, Tensor], *, prefix: str) -> list[tuple[str, str, s
                 (f"{base}mlp.gate_proj.weight", target, slice(half)),
                 (f"{base}mlp.up_proj.weight", target, slice(half, None)),
             ]
+        elif tail == "attn.0.proj_qkv.weight":
+            # The fused rows are q, whose width the output projection reads, then k, v.
+            q = expected[f"blocks.{layer}.attn.0.proj_out.weight"].shape[1]
+            k = q + (template.shape[0] - q) // 2
+            plan += [
+                (f"{base}self_attn.q_proj.weight", target, slice(q)),
+                (f"{base}self_attn.k_proj.weight", target, slice(q, k)),
+                (f"{base}self_attn.v_proj.weight", target, slice(k, None)),
+            ]
         elif tail in _LAYER:
             plan.append((base + _LAYER[tail], target, slice(None)))
         else:
