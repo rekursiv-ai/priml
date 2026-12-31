@@ -271,7 +271,7 @@ def _jit_library() -> None:
 # functions refuse to run outside a compiled kernel. A ``fast_`` function, such as
 # ``fast_log2f``, approximates its exact twin on the GPU; the CPU runs the twin.
 def _interpret_libdevice() -> None:
-    """Rebind each libdevice function ``triton.language.math`` has, and ``float2ll_rn``."""
+    """Rebind each libdevice function ``triton.language.math`` has, and two it lacks."""
     math = cast("dict[str, object]", vars(language_math))
     for name, module in list(sys.modules.items()):
         if name.startswith("triton.language.") and name.endswith(".libdevice"):
@@ -285,6 +285,7 @@ def _interpret_libdevice() -> None:
                 if not function.startswith("_") and callable(math.get(twin)):
                     functions[function] = _MathCall(twin)
             functions["float2ll_rn"] = _float2ll_rn
+            functions["expm1"] = _expm1
 
 
 def _float2ll_rn(value: _InterpretedFloat) -> triton.language.tensor:
@@ -293,6 +294,14 @@ def _float2ll_rn(value: _InterpretedFloat) -> triton.language.tensor:
     return triton.language.tensor(
         interpreter.TensorHandle(np.rint(value.handle.data).astype(np.int64), int64),
         value.type.with_element_ty(int64),
+    )
+
+
+def _expm1(value: _InterpretedFloat) -> triton.language.tensor:
+    """Return ``exp(x) - 1`` without cancellation, as libdevice's float32 ``expm1``."""
+    return triton.language.tensor(
+        interpreter.TensorHandle(np.expm1(value.handle.data), triton.language.float32),
+        value.type,
     )
 
 
