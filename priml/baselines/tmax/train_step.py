@@ -37,8 +37,7 @@ from priml.model.linear import Linear
 from priml.model.special import TiedLinear
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import Qwen35
-from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
+from priml.model.transformer.qwen3_5 import Qwen35, export_hf_state_dict
 from priml.train.custom_types import GradientClipProtocol
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import load_full_state

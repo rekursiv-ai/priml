@@ -18,8 +18,16 @@ if TYPE_CHECKING:
     from priml.model.custom_types import DeepModelConfig
 
 
-NON_TEXT: Final = ("model.visual.", "visual.", "mtp.", "model.mtp.")
-"""Subtrees of a Qwen checkpoint outside its text model: vision and MTP."""
+NON_TEXT: Final = (
+    "model.visual.",
+    "visual.",
+    "mtp.",
+    "model.mtp.",
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+)
+"""Subtrees of a checkpoint outside its text model: vision and MTP."""
 
 
 def validate_state_dict(

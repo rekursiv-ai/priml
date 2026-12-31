@@ -32,16 +32,22 @@ from priml.model.init import log_uniform
 from priml.model.linear import Linear
 from priml.model.norm import CenteredRMSNorm, RMSNormGated
 from priml.model.special import TiedLinear
-from priml.model.state_dict import checkpoint_model
+from priml.model.state_dict import (
+    checkpoint_model,
+    native_layout,
+    refuse_unread,
+    take_tensor,
+    text_prefix,
+)
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5_weights import remap_hf_state_dict
 from priml.model.transformer.transformer import Transformer
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
+    from priml.model.custom_types import ChannelsInOutConfig, DeepModelConfig
     from priml.model.init import InitFn
 
 
@@ -471,13 +477,13 @@ def gated_attention_config(config: Mapping[str, object]) -> GatedAttention.Confi
     return attention
 
 
-def qwen35_text_config(
+def hf_text_config(
     config: Mapping[str, object],
     *,
     model_type: str,
     family: str,
 ) -> dict[str, object]:
-    """Return a Qwen3.5-family text config, unwrapped, refusing what no parser reads.
+    """Return a conditional-generation model's text config, unwrapped and unquantized.
 
     Args:
       config: A ``{model_type}_text`` config, or a ``model_type`` one holding it.
@@ -488,7 +494,7 @@ def qwen35_text_config(
       text: The text config; an outer ``tie_word_embeddings`` wins over its own.
 
     Raises:
-      ValueError: It is another model's, quantized, windowed or not SwiGLU/silu.
+      ValueError: It is another model's, or quantized.
 
     """
     text_type = f"{model_type}_text"
@@ -503,13 +509,37 @@ def qwen35_text_config(
         raise ValueError(f"Expected a {family} text config, got {given!r}.")
     if result.get("model_type", text_type) != text_type:
         raise ValueError(f"The nested text config must have model_type={text_type!r}.")
-    if result.get("hidden_act", "silu") != "silu":
-        raise ValueError("Only the SwiGLU/silu architecture is supported.")
     if (
         result.get("quantization_config") is not None
         or config.get("quantization_config") is not None
     ):
         raise ValueError("Quantized checkpoint configurations are unsupported.")
+    return result
+
+
+def qwen35_text_config(
+    config: Mapping[str, object],
+    *,
+    model_type: str,
+    family: str,
+) -> dict[str, object]:
+    """Return a Qwen3.5-family text config, unwrapped, refusing what no parser reads.
+
+    Args:
+      config: As :func:`hf_text_config` takes it.
+      model_type: The conditional-generation model's type.
+      family: The architecture's name, for the error.
+
+    Returns:
+      text: The text config.
+
+    Raises:
+      ValueError: It is another model's, quantized, windowed or not SwiGLU/silu.
+
+    """
+    result = hf_text_config(config, model_type=model_type, family=family)
+    if result.get("hidden_act", "silu") != "silu":
+        raise ValueError("Only the SwiGLU/silu architecture is supported.")
     if result.get("sliding_window") is not None:
         raise ValueError("Sliding-window attention is unsupported.")
     return result
@@ -550,6 +580,235 @@ def qwen35_layer_types(config: Mapping[str, object], *, count: int) -> list[str]
             "layer_types must name one supported attention type per layer.",
         )
     return layers
+
+
+def remap_hf_state_dict(
+    state: dict[str, Tensor],
+    config: DeepModelConfig,
+    *,
+    non_text: str = "reject",
+) -> dict[str, Tensor]:
+    """Map all text parameters, rejecting unexpected keys and malformed shapes.
+
+    Args:
+      state: HF text or conditional-generation checkpoint tensors.
+      config: Native configuration parsed from the checkpoint's metadata.
+      non_text: Reject extra weights by default. ``discard`` permits only
+        ``model.visual.*``, ``visual.*``, ``mtp.*``, and ``model.mtp.*``.
+        Language-model head weights always belong to the text model.
+
+    Returns:
+      mapped: Native parameters, preserving source dtype and device.
+
+    Raises:
+      ValueError: Missing, unexpected, or incorrectly shaped weights.
+      TypeError: A custom block cannot be mapped from the HF architecture.
+
+    """
+    prefix = text_prefix(state, prefixes=("model.language_model.", "model.", ""))
+    remaining = set(state)
+    expected, finalized = native_layout(config)
+    assert isinstance(finalized.block, list)
+    mapped: dict[str, Tensor] = {}
+    for target, template in expected.items():
+        pieces = [
+            take_tensor(
+                state,
+                remaining=remaining,
+                name=name,
+                shape=(rows, *template.shape[1:]),
+            )
+            for name, rows in _sources(
+                target,
+                rows=template.shape[0],
+                prefix=prefix,
+                blocks=finalized.block,
+            )
+        ]
+        mapped[target] = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+    if (
+        isinstance(finalized.proj_out, TiedLinear.Config)
+        and "lm_head.weight" in remaining
+    ):
+        head = take_tensor(
+            state,
+            remaining=remaining,
+            name="lm_head.weight",
+            shape=tuple(mapped["proj_in.weight"].shape),
+        )
+        embedding = mapped["proj_in.weight"]
+        if head.dtype != embedding.dtype:
+            raise ValueError("Tied lm_head.weight must match the embedding dtype.")
+        if head.device != embedding.device:
+            raise ValueError("Tied lm_head.weight must match the embedding device.")
+        if not torch.equal(head, embedding):
+            raise ValueError("Tied lm_head.weight differs from the embedding weight.")
+    refuse_unread(remaining, non_text=non_text)
+    return mapped
+
+
+def export_hf_state_dict(
+    state: dict[str, Tensor],
+    config: DeepModelConfig,
+    *,
+    prefix: str = "model.",
+) -> dict[str, Tensor]:
+    """Map all native parameters to Hugging Face names, splitting fused projections.
+
+    The exact inverse of :func:`remap_hf_state_dict`. Both directions derive
+    their names from :func:`_sources`, so the two maps cannot drift apart. A
+    tied head emits no ``lm_head.weight``: the native module stores the shared
+    tensor once under the embedding, safetensors refuses a duplicate, and the
+    config's ``tie_word_embeddings`` carries the sharing downstream.
+
+    Args:
+      state: Native parameters, keyed as the built module's ``state_dict``.
+      config: The native configuration that built the module.
+      prefix: Text-namespace prefix for the emitted names. The flat text
+        layout (``model.``) is what ``transformers`` and vLLM serve.
+
+    Returns:
+      mapped: HF text-checkpoint tensors, preserving source dtype and device.
+
+    Raises:
+      ValueError: Missing, unexpected, or incorrectly shaped weights.
+      TypeError: A custom block cannot be mapped to the HF architecture.
+
+    """
+    expected, _ = native_layout(config)
+    remaining = set(state)
+    for target, template in expected.items():
+        take_tensor(
+            state,
+            remaining=remaining,
+            name=target,
+            shape=tuple(template.shape),
+        )
+    if remaining:
+        raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")
+    return {
+        name: state[target][rows]
+        for name, target, rows in export_hf_plan(config, prefix=prefix)
+    }
+
+
+def export_hf_plan(
+    config: DeepModelConfig,
+    *,
+    prefix: str,
+) -> list[tuple[str, str, slice]]:
+    """Return where each exported tensor comes from, in :func:`export_hf_state_dict`'s order.
+
+    A caller can then read one native weight at a time, as a weight sync that
+    builds each tensor on demand does, without holding the whole state.
+
+    Args:
+      config: The native configuration that built the module.
+      prefix: Text-namespace prefix for the emitted names.
+
+    Returns:
+      plan: ``(hf_name, native_name, rows)``: the Hugging Face tensor is
+        ``state[native_name][rows]``; only a fused projection is read as several
+        row ranges, in order.
+
+    Raises:
+      ValueError: The configuration holds a parameter Hugging Face has no name for.
+      TypeError: A custom block cannot be mapped to the HF architecture.
+
+    """
+    expected, finalized = native_layout(config)
+    assert isinstance(finalized.block, list)
+    plan: list[tuple[str, str, slice]] = []
+    for target, template in expected.items():
+        sources = _sources(
+            target,
+            rows=template.shape[0],
+            prefix=prefix,
+            blocks=finalized.block,
+        )
+        if len(sources) == 1:
+            plan.append((sources[0][0], target, slice(None)))
+            continue
+        start = 0
+        for name, rows in sources:
+            plan.append((name, target, slice(start, start + rows)))
+            start += rows
+    return plan
+
+
+def _sources(
+    target: str,
+    *,
+    rows: int,
+    prefix: str,
+    blocks: Sequence[ChannelsInOutConfig],
+) -> list[tuple[str, int]]:
+    """Return the HF tensors a native parameter's ``rows`` stack, each with its rows."""
+    if target == "proj_in.weight":
+        return [(f"{prefix}embed_tokens.weight", rows)]
+    if target == "norm.weight":
+        return [(f"{prefix}norm.weight", rows)]
+    if target == "proj_out.weight":
+        return [("lm_head.weight", rows)]
+    parts = target.split(".")
+    if len(parts) < 4 or parts[0] != "blocks":
+        raise ValueError(f"Unsupported native checkpoint parameter: {target}.")
+    layer = int(parts[1])
+    block = blocks[layer]
+    if not isinstance(block, TransformerBlock.Config):
+        raise TypeError("HF mapping requires native TransformerBlock configurations.")
+    base = f"{prefix}layers.{layer}."
+    tail = ".".join(parts[2:])
+    norms = {
+        "norm1.weight": "input_layernorm.weight",
+        "norm2.weight": "post_attention_layernorm.weight",
+    }
+    if tail in norms:
+        return [(base + norms[tail], rows)]
+    if tail == "ffn.up_proj.weight":
+        return [
+            (f"{base}mlp.{name}.weight", rows // 2) for name in ("gate_proj", "up_proj")
+        ]
+    if tail == "ffn.down_proj.weight":
+        return [(base + "mlp.down_proj.weight", rows)]
+    if tail.startswith("attn."):
+        name = tail.removeprefix("attn.")
+        module, _, leaf = name.partition(".")
+        if isinstance(block.attn, GatedDeltaNet.Config):
+            v_dim = block.attn.num_heads_v * block.attn.channels_v_head
+            projections = {
+                "proj_qkvz": [("in_proj_qkv", rows - v_dim), ("in_proj_z", v_dim)],
+                "proj_ba": [("in_proj_b", rows // 2), ("in_proj_a", rows // 2)],
+                "proj_qkv": [("in_proj_qkv", rows)],
+                "proj_z": [("in_proj_z", rows)],
+                "proj_b": [("in_proj_b", rows)],
+                "proj_a": [("in_proj_a", rows)],
+                "proj_out": [("out_proj", rows)],
+            }
+            if module in projections:
+                return [
+                    (f"{base}linear_attn.{hf}.{leaf}", part)
+                    for hf, part in projections[module]
+                ]
+            return [(base + "linear_attn." + name, rows)]
+        if isinstance(block.attn, GatedAttention.Config):
+            kv = block.attn.num_heads_kv * block.attn.channels_head
+            projections = {
+                "proj_qkv": [("q_proj", rows - 2 * kv), ("k_proj", kv), ("v_proj", kv)],
+                "proj_q": [("q_proj", rows)],
+                "proj_k": [("k_proj", rows)],
+                "proj_v": [("v_proj", rows)],
+                "proj_out": [("o_proj", rows)],
+                "norm_q": [("q_norm", rows)],
+                "norm_k": [("k_norm", rows)],
+            }
+            if module in projections:
+                return [
+                    (f"{base}self_attn.{hf}.{leaf}", part)
+                    for hf, part in projections[module]
+                ]
+            return [(base + "self_attn." + name, rows)]
+    raise ValueError(f"Unsupported native checkpoint parameter: {target}.")
 
 
 def _pop_tensor(messages: dict[str, object], *, name: str) -> Tensor | None:

@@ -9,6 +9,8 @@ IndexedAttention.Config(
             channels_head=256,
             bias=False,
             dropout=0.0,
+            window=-1,
+            scale_q=1.0,
             norm_qk=CenteredRMSNorm.Config(
                 channels_in=256,
                 channels_out=256,
@@ -22,6 +24,7 @@ IndexedAttention.Config(
             proj_q=None,
             proj_k=None,
             proj_v=None,
+            proj_gate=None,
             proj_qkv=None,
             proj_out=None,
             init_weight=priml.model.init.kaiming_uniform,
