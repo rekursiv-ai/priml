@@ -142,6 +142,83 @@ def test_resetting_draws_proj_qkv_again() -> None:
     assert torch.equal(weight, torch.ones_like(weight))
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_proj_gate_holds_the_gate_apart_and_changes_no_output(*, fused: bool) -> None:
+    config = _slotted_attention()
+    config.rope = RoPE.Config(2)
+    whole = config.make().eval()
+    config.proj_gate = Linear.Config()
+    config.proj_qkv = Linear.Config() if fused else None
+    apart = config.make().eval()
+    state = whole.state_dict()
+    # Each head's rows are its queries, then its gate.
+    q, gate = state.pop("proj_q.weight").unflatten(0, (4, 2, 3)).unbind(1)
+    state["proj_q.weight"] = q.flatten(0, 1)
+    state["proj_gate.weight"] = gate.flatten(0, 1)
+    if fused:
+        state["proj_qkv.weight"] = torch.cat(
+            [state.pop(f"proj_{name}.weight") for name in ("q", "k", "v")],
+        )
+    apart.load_state_dict(state)
+    x = torch.randn(2, 5, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(apart(x), whole(x))
+
+
+def test_resetting_draws_proj_gate_again() -> None:
+    config = _slotted_attention()
+    config.proj_gate = Linear.Config(init_weight=nn.init.ones_)
+    attention = config.make()
+    assert attention.proj_gate is not None
+    weight = attention.proj_gate.weight
+    with torch.no_grad():
+        weight.zero_()
+    attention.reset_parameters()
+    assert torch.equal(weight, torch.ones_like(weight))
+
+
+def test_scale_q_multiplies_every_attention_logit() -> None:
+    config = _slotted_attention()
+    config.rope = RoPE.Config(2)
+    plain = config.make().eval()
+    config.scale_q = 2.0
+    scaled = config.make().eval()
+    scaled.load_state_dict(plain.state_dict())
+    plain.attn_kernel = _SpyKernel(plain.attn_kernel)
+    x = torch.randn(2, 5, 8)
+    with torch.no_grad():
+        expected = plain(x, scale=2.0 / 3**0.5)
+        torch.testing.assert_close(scaled(x), expected)
+
+
+def test_the_configured_window_applies_unless_a_call_states_one() -> None:
+    config = _slotted_attention()
+    config.window = 1
+    windowed = config.make().eval()
+    config.window = -1
+    unwindowed = config.make().eval()
+    unwindowed.load_state_dict(windowed.state_dict())
+    x = torch.randn(2, 5, 8)
+    with torch.no_grad():
+        assert torch.equal(windowed(x), unwindowed(x, window=1))
+        assert torch.equal(windowed(x, window=-1), unwindowed(x))
+        assert not torch.equal(windowed(x), unwindowed(x))
+
+
+def test_a_window_holds_within_each_packed_segment() -> None:
+    config = _slotted_attention()
+    config.window = 1
+    config.attn_kernel = Sdpa.Config()
+    model = config.make().eval()
+    rows = [torch.randn(2, 5, 8), torch.randn(2, 4, 8)]
+    with torch.no_grad():
+        packed = model(
+            torch.cat(rows, dim=1),
+            cu_seqlens=torch.tensor([0, 5, 9, 14, 18], dtype=torch.int32),
+        )
+        torch.testing.assert_close(packed, torch.cat([model(row) for row in rows], 1))
+
+
 @pytest.mark.parametrize("slot", ["proj_q", "proj_k", "proj_v"])
 def test_proj_qkv_refuses_a_projection_it_takes_the_place_of(slot: str) -> None:
     """Its weight would be left out of the forward."""

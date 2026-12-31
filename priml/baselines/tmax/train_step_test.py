@@ -46,8 +46,7 @@ from priml.model.norm import RMSNorm
 from priml.model.special import TiedLinear
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import Qwen35
-from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
+from priml.model.transformer.qwen3_5 import Qwen35, export_hf_state_dict
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.qwen3_5 import hf_config, native_qwen35_config
 from priml.train import hf_export, parallelism

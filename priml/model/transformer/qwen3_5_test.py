@@ -31,10 +31,10 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import (
     Qwen35,
     _full_attention_mask,
+    _sources,
     qwen35_delta_net,
     qwen35_layer_types,
 )
-from priml.model.transformer.qwen3_5_weights import _sources
 from priml.testing.golden import assert_pprint_golden
 from priml.testing.qwen3_5 import hf_config
 

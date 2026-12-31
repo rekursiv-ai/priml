@@ -15,7 +15,6 @@ import torch
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import rotate_activation_dtype
-from priml.model.attention.window import causal_chunk_mask, window_mask
 from priml.model.custom_types import (
     AttentionKernel,
     ChannelsIn,
@@ -68,6 +67,12 @@ class GatedAttention(nn.Module):
         dropout: float = 0.0
         """Attention dropout during training."""
 
+        window: int = -1
+        """Previous keys each query reaches, plus itself; -1 for all."""
+
+        scale_q: float = 1.0
+        """Multiplies the normalized queries, so logits of unit-length heads can grow."""
+
         norm_qk: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
         """Independent per-head query and key normalization."""
 
@@ -91,6 +96,10 @@ class GatedAttention(nn.Module):
         proj_v: Makeable[DenseLinearProjection] | None = None
         """Optional value projection; its config owns initialization."""
 
+        proj_gate: Makeable[DenseLinearProjection] | None = None
+        """Optional gate projection; None takes the gate from the queries' projection,
+        interleaved with them head by head."""
+
         proj_qkv: Makeable[DenseLinearProjection] | None = None
         """Optional projection to all of ``proj_q``, ``proj_k`` and ``proj_v``, in their
         place, so a forward multiplies once; its config owns initialization."""
@@ -112,11 +121,13 @@ class GatedAttention(nn.Module):
             # The heads fix every projection's widths; an injected one takes them.
             inner = self.num_heads * self.channels_head
             kv = self.num_heads_kv * self.channels_head
+            q = inner if self.proj_gate else 2 * inner
             for projection, channels_in, channels_out in (
-                (self.proj_q, self.channels_in, 2 * inner),
+                (self.proj_q, self.channels_in, q),
+                (self.proj_gate, self.channels_in, inner),
                 (self.proj_k, self.channels_in, kv),
                 (self.proj_v, self.channels_in, kv),
-                (self.proj_qkv, self.channels_in, 2 * (inner + kv)),
+                (self.proj_qkv, self.channels_in, q + 2 * kv),
                 (self.proj_out, inner, self.channels_out),
             ):
                 propagate_attr(
@@ -150,6 +161,8 @@ class GatedAttention(nn.Module):
         self.channels_head = config.channels_head
         self.depth_index = config.depth_index
         self.dropout = config.dropout
+        self.window = config.window
+        self.scale_q = config.scale_q
         inner = config.num_heads * config.channels_head
         kv = config.num_heads_kv * config.channels_head
         if config.proj_qkv and (config.proj_q or config.proj_k or config.proj_v):
@@ -159,7 +172,8 @@ class GatedAttention(nn.Module):
         )
         if self.proj_qkv is None:
             self.proj_q: DenseLinearProjection = (
-                config.proj_q or _projection(2 * inner, config=config)
+                config.proj_q
+                or _projection(inner if config.proj_gate else 2 * inner, config=config)
             ).make()
             self.proj_k: DenseLinearProjection = (
                 config.proj_k or _projection(kv, config=config)
@@ -167,6 +181,9 @@ class GatedAttention(nn.Module):
             self.proj_v: DenseLinearProjection = (
                 config.proj_v or _projection(kv, config=config)
             ).make()
+        self.proj_gate: DenseLinearProjection | None = (
+            config.proj_gate.make() if config.proj_gate else None
+        )
         proj_out = Linear.Config()
         proj_out.channels_in = config.num_heads * config.channels_head
         proj_out.channels_out = config.channels_out
@@ -190,7 +207,7 @@ class GatedAttention(nn.Module):
         self._prepare: Callable[
             [
                 GatedAttention,
-                tuple[Tensor, Tensor, Tensor],
+                tuple[Tensor, Tensor, Tensor, Tensor | None],
                 Tensor | None,
                 KeyValueStore | None,
             ],
@@ -207,7 +224,8 @@ class GatedAttention(nn.Module):
             if self.proj_qkv is None
             else (self.proj_qkv,)
         )
-        for module in (*inputs, self.proj_out, self.norm_q, self.norm_k):
+        gates = () if self.proj_gate is None else (self.proj_gate,)
+        for module in (*inputs, *gates, self.proj_out, self.norm_q, self.norm_k):
             module.reset_parameters()
         if isinstance(self.rope, HasResetParameters):
             self.rope.reset_parameters()
@@ -250,7 +268,7 @@ class GatedAttention(nn.Module):
         cache: LayerCache | None = None,
         positions: Tensor | None = None,
         attn_mask: Tensor | None = None,
-        window: int = -1,
+        window: int | None = None,
         **kwargs: object,
     ) -> Tensor:
         """Attend causally, gating each value channel before projecting out.
@@ -262,13 +280,15 @@ class GatedAttention(nn.Module):
             ``[batch..., sequence, 1]``. The axis-last form must match x's
             batch and sequence axes; multiple position axes are unsupported.
           attn_mask: Optional additive mask broadcastable to [batch, heads, Q, K].
-          window: Previous keys each query reaches, plus itself; -1 for all.
+          window: Previous keys each query reaches, plus itself, -1 for all; None
+            uses the configured window.
           **kwargs: Messages for the injected attention kernel.
 
         Returns:
           output: Gated attention outputs with the input's batch and sequence axes.
 
         """
+        window = self.window if window is None else window
         state = None if cache is None else cache[self.depth_index]
         if state is not None:
             assert isinstance(state, KeyValueStore)
@@ -314,40 +334,34 @@ class GatedAttention(nn.Module):
         # Grouped heads go to the kernel as they are; it groups them head-major, as
         # Hugging Face's ``repeat_kv`` does. A copy here, sequence-major, made a CPU
         # matmul's query gradient differ from the reference's in the last bit.
-        if attn_mask is None:
-            is_causal = k.shape[-3] == q.shape[-3]
-            # A window reaching the whole context returns None. In a rectangular
-            # cached chunk, preserve the chunk's causal mask in that case; the
-            # square fast path still keeps both masks absent.
-            mask = window_mask(q, k, window=window)
-            if mask is None:
-                mask = causal_chunk_mask(q, k)
-        else:
+        if attn_mask is not None:
             # Mixing -inf into Qwen's finite mask changes fully masked rows,
             # breaking exact Hugging Face parity. Apply its finite causal bias here.
-            is_causal = False
-            mask = _causal_bias(q, k, dtype=x.dtype, window=window) + attn_mask
+            attn_mask = _causal_bias(q, k, dtype=x.dtype, window=window) + attn_mask
         output = self.attn_kernel(
             q,
             k,
             v,
-            is_causal=is_causal,
-            attn_mask=mask,
+            # Without a mask the kernel applies causality and the window itself, within
+            # each segment too, where a mask over the whole row would refuse segments.
+            is_causal=attn_mask is None,
+            attn_mask=attn_mask,
             dropout_p=self.dropout if self.training else 0.0,
             window=window,
             **kwargs,
         )
         return self.proj_out(self._gate(output.contiguous(), gate))
 
-    def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Project x to its queries with their gate, its keys and its values."""
+    def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+        """Project x to its queries, keys, values and gate; None where q holds the gate."""
         if self.proj_qkv is None:
-            return self.proj_q(x), self.proj_k(x), self.proj_v(x)
+            q, k, v = self.proj_q(x), self.proj_k(x), self.proj_v(x)
+            return q, k, v, None if self.proj_gate is None else self.proj_gate(x)
         qkv = self.proj_qkv(x)
         kv = self.num_heads_kv * self.channels_head
         width = qkv.shape[-1]
-        q_gate, k, v = qkv.tensor_split([width - 2 * kv, width - kv], dim=-1)
-        return q_gate, k, v
+        q, k, v = qkv.tensor_split([width - 2 * kv, width - kv], dim=-1)
+        return q, k, v, None if self.proj_gate is None else self.proj_gate(x)
 
 
 def _projection(channels_out: int, *, config: GatedAttention.Config) -> Linear.Config:
@@ -362,15 +376,20 @@ def _projection(channels_out: int, *, config: GatedAttention.Config) -> Linear.C
 
 def _prepare(
     attn: GatedAttention,
-    heads: tuple[Tensor, Tensor, Tensor],
+    heads: tuple[Tensor, Tensor, Tensor, Tensor | None],
     positions: Tensor | None,
     state: KeyValueStore | None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Split off the gate, normalize and rotate q and k, and store k and v."""
-    q_gate, k, v = heads
+    q, k, v, gate = heads
     width = attn.channels_head
-    q, gate = q_gate.reshape(*q_gate.shape[:-1], -1, 2 * width).chunk(2, dim=-1)
+    if gate is None:
+        q, gate = q.reshape(*q.shape[:-1], -1, 2 * width).chunk(2, dim=-1)
+    else:
+        q, gate = (t.reshape(*t.shape[:-1], -1, width) for t in (q, gate))
     q = attn.norm_q(q)
+    if attn.scale_q != 1:
+        q = q * attn.scale_q
     k = attn.norm_k(k.reshape(*k.shape[:-1], -1, width))
     v = v.reshape(*v.shape[:-1], -1, width)
     if attn.rope is not None:

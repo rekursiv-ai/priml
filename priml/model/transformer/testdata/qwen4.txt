@@ -765,6 +765,8 @@ Qwen4.Config(
         │       │       channels_head=8,
         │       │       bias=False,
         │       │       dropout=0.0,
+        │       │       window=-1,
+        │       │       scale_q=1.0,
         │       │       norm_qk=CenteredRMSNorm.Config(
         │       │           channels_in=8,
         │       │           channels_out=8,
@@ -783,6 +785,7 @@ Qwen4.Config(
         │       │       proj_q=None,
         │       │       proj_k=None,
         │       │       proj_v=None,
+        │       │       proj_gate=None,
         │       │       proj_qkv=None,
         │       │       proj_out=None,
         │       │       init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
