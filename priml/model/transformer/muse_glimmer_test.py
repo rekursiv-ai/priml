@@ -318,6 +318,22 @@ def test_a_checkpoint_loads_back_every_native_tensor(prefix: str) -> None:
     assert mapped["proj_in.weight"] is checkpoint[f"{prefix}embed_tokens.weight"]
 
 
+def test_fused_attention_inputs_load_from_the_same_checkpoint() -> None:
+    config, state, checkpoint = _native_checkpoint()
+    for attention in _attentions(config):
+        attention.proj_qkv = Linear.Config()
+    mapped = remap_hf_state_dict(checkpoint, config)
+    for layer in range(4):
+        base = f"blocks.{layer}.attn.0.proj_"
+        expected = torch.cat([state[f"{base}{name}.weight"] for name in "qkv"])
+        assert torch.equal(mapped[f"{base}qkv.weight"], expected)
+    fused, apart = config.make(), _native_checkpoint()[0].make()
+    fused.load_state_dict(mapped)
+    apart.load_state_dict(state)
+    tokens = torch.arange(26).reshape(2, 13)
+    torch.testing.assert_close(fused(tokens), apart(tokens))
+
+
 def test_vision_tensors_load_only_when_discarded() -> None:
     config, state, checkpoint = _native_checkpoint()
     for subtree in ("vision_tower.ln_pre", "vision_adapter.fc1", "vision_projection"):
