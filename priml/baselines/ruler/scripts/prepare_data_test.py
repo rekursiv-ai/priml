@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 from pathlib import Path
 from typing import cast
 
@@ -37,6 +38,8 @@ def archive(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
+# Made once: a gzip and a zip each hold the second they were made in.
+@cache
 def bodies() -> dict[str, tuple[str, bytes]]:
     """Every pinned file of a small table: destination to (URL, body)."""
     words = {
