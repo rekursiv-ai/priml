@@ -289,6 +289,14 @@ def test_float2ll_rn_rounds_to_the_nearest_int64_ties_to_even() -> None:
     assert rounded.tolist() == [0, 2, 2, 0, -2, 4, -3, 2**40]
 
 
+def test_expm1_keeps_a_small_argument() -> None:
+    values = torch.tensor([1e-8, -0.5, 0.0, 2.0])
+    grown = torch.empty(4)
+    with triton_interpreter():
+        triton.jit(_expm1_kernel)[(1,)](values, grown, block=4)
+    torch.testing.assert_close(grown, values.expm1(), rtol=1.3e-6, atol=0)
+
+
 def test_a_warmup_launches_nothing() -> None:
     values = torch.arange(6, dtype=torch.float32)
     total = torch.zeros(1)
@@ -360,7 +368,7 @@ def test_a_libdevice_function_without_a_math_twin_is_left_as_it_was() -> None:
     replaced = {name for name in before if inside[name] is not before[name]}
     exact = {name for name in replaced if not name.startswith("fast_")}
     assert "erf" in exact
-    assert exact - math_names == {"float2ll_rn"}
+    assert exact - math_names == {"expm1", "float2ll_rn"}
 
 
 def _accumulating_dot_kernel(
@@ -421,6 +429,16 @@ def _fast_log2_kernel(
         logs_ptr + index,
         libdevice.fast_log2f(language.load(values_ptr + index)),
     )
+
+
+def _expm1_kernel(
+    values_ptr: language.tensor,
+    grown_ptr: language.tensor,
+    block: language.constexpr,
+) -> None:
+    offsets = language.arange(0, block)
+    values = language.load(values_ptr + offsets)
+    language.store(grown_ptr + offsets, libdevice.expm1(values))
 
 
 def _float2ll_kernel(
