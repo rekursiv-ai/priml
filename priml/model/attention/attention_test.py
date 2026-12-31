@@ -1852,6 +1852,20 @@ class _CountCopies(TorchDispatchMode):
         return cast(object, func(*args, **(kwargs or {})))
 
 
+def test_attentions_projection_carries_the_widths_of_q_k_and_v() -> None:
+    config = Attention.Config(num_heads=4, num_heads_kv=2, channels_head=6)
+    config.channels_in = 5
+    for injected in (
+        None,
+        Linear.Config(),
+        EnsembleLinear.Config(5, 6, num_ensemble=8),
+    ):
+        config.proj_qkv = injected
+        projection = config.make().proj_qkv
+        assert isinstance(projection, Linear | EnsembleLinear)
+        assert projection.output_sizes == [24, 12, 12]
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

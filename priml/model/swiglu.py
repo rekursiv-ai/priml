@@ -345,6 +345,8 @@ class SwiGLU(nn.Module):
                 init_weight=config.init_weight,
             )
         ).make()
+        if config.gate and isinstance(self.up_proj, Linear):
+            self.up_proj.output_sizes = [c_h, c_h]
         self.middle: TensorModule | None = (
             config.middle.make() if config.middle is not None else None
         )
@@ -422,6 +424,11 @@ class SwiGLU(nn.Module):
 
     def _split_gate_projection(self, x: Tensor) -> tuple[Tensor, Tensor]:
         """Project gate/up separately while reusing the fused parameter layout."""
+        # Only a plain linear layer is its weight: an injected projection may compute
+        # more, as LoRA's does, and reading the weight here would leave that out.
+        if not isinstance(self.up_proj, nn.Linear):
+            gate, up = self.up_proj(x).chunk(2, dim=-1)
+            return gate, up
         c = self.channels_hidden
         w = self.up_proj.weight.to(x.dtype)
         bias = self.up_proj.bias

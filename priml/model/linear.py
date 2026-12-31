@@ -76,6 +76,9 @@ class Linear(nn.Linear):
         )
         self.linear_fn = config.linear_fn
         self.shard: ShardStyle | None = config.shard
+        # What splits the output states these where the weight holds several matrices,
+        # q, k and v's say: vLLM's ``MergedColumnParallelLinear.output_sizes``.
+        self.output_sizes = [config.channels_out]
         super().__init__(
             in_features=config.channels_in,
             out_features=config.channels_out,
@@ -158,6 +161,8 @@ class EnsembleLinear(nn.Module):
             )
         else:
             self.bias = None
+        # As ``Linear.output_sizes``, over the heads' channels laid end to end.
+        self.output_sizes = [config.num_ensemble * config.channels_out]
         self.depth_index = config.depth_index
         self._init_weight = config.init_weight
         self.reset_parameters()

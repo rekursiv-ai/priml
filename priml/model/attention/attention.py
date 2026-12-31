@@ -197,6 +197,9 @@ class AttentionProjections(nn.Module):
                 shard="colwise",
             ).make()
         )
+        if isinstance(self.proj_qkv, Linear | EnsembleLinear):
+            kv = config.num_heads_kv * config.channels_head
+            self.proj_qkv.output_sizes = [inner, kv, kv]
         self.proj_out: LinearProjection = (
             config.proj_out.make()
             if config.proj_out is not None
