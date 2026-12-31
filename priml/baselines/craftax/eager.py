@@ -54,7 +54,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from functools import cache, lru_cache, partial
 from itertools import pairwise
-from types import FunctionType
+from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Final, Protocol, SupportsFloat, SupportsIndex, cast
 from unittest import mock
 
@@ -169,7 +169,8 @@ def eager(
     first, so a kernel the test replaced inside the block is restored to the
     Python kernel and then compiled again. Restored at the block's end, as
     without ``monkeypatch``, that kernel would be put back as the Python one
-    once the test's patch was undone.
+    once the test's patch was undone, for every later test of the process: so
+    without it, a block that ends with a kernel still replaced raises.
 
     A block opened inside another stands in for the kernels themselves, with
     its own ``world`` and ``named``, and the outer block's are back when it ends.
@@ -185,6 +186,10 @@ def eager(
     Yields:
       None: The block runs eagerly; on exit every kernel is compiled again,
         or with ``monkeypatch`` when it undoes its patches.
+
+    Raises:
+      RuntimeError: Without ``monkeypatch``, a kernel replaced inside the block
+        is still replaced at its end.
 
     """
     stand_ins = dict(_stand_ins())
@@ -219,7 +224,7 @@ def eager(
                 else:
                     stack.callback(_INSTALLED.__setitem__, key, outer)
                 if monkeypatch is None:
-                    stack.enter_context(mock.patch.object(module, attribute, stand_in))
+                    stack.enter_context(_patched(module, attribute, stand_in))
                 else:
                     monkeypatch.setattr(module, attribute, stand_in)
         stack.callback(_SEEN.clear)
@@ -335,6 +340,22 @@ def scripted(
         hashes=torch.from_numpy(np.array(hashes, np.uint64).view(np.int64)),
         truncated=truncated,
     )
+
+
+@contextmanager
+def _patched(
+    module: ModuleType,
+    attribute: str,
+    stand_in: Callable[..., object],
+) -> Generator[None]:
+    """Patch one kernel while the block runs; refuse to end on another's replacement."""
+    with mock.patch.object(module, attribute, stand_in):
+        yield
+        if vars(module)[attribute] is not stand_in:
+            raise RuntimeError(
+                f"{module.__name__}.{attribute} was replaced inside eager() and not "
+                "put back: pass eager the monkeypatch that replaced it.",
+            )
 
 
 class _Daylight:

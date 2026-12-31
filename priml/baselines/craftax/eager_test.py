@@ -168,6 +168,19 @@ def test_a_kernel_a_test_replaced_comes_back_compiled(
     assert _uncompiled is kernel
 
 
+def test_a_block_refuses_to_end_on_a_kernel_a_test_replaced() -> None:
+    """Undone after the block, the replacement would leave the Python kernel for good."""
+    kernel = _uncompiled
+    # Never undone: its undo is the leak.
+    patch = pytest.MonkeyPatch()
+    with (
+        pytest.raises(RuntimeError, match=r"eager_test\._uncompiled .*monkeypatch"),
+        eager(),
+    ):
+        patch.setattr(sys.modules[__name__], "_uncompiled", _stand_in_target)
+    assert _uncompiled is kernel
+
+
 def test_a_kernel_reads_plain_arrays_as_records_and_writes_through() -> None:
     pair = _Counted(new_states(2), np.zeros(1, dtype=np.int64))
     with eager():
