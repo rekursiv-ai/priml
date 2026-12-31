@@ -288,6 +288,11 @@ def test_ensemble_linear_with_bias():
     assert m(x).shape == (2, 8, 4, 16)
 
 
+def test_a_layers_output_is_one_width_until_its_owner_splits_it() -> None:
+    assert Linear.Config(3, 4).make().output_sizes == [4]
+    assert EnsembleLinear.Config(3, 4, num_ensemble=5).make().output_sizes == [20]
+
+
 def test_ensemble_linear_reset():
     m = EnsembleLinear.Config(channels_in=64, channels_out=16, num_ensemble=4).make()
     m.reset_parameters()

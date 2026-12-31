@@ -1136,6 +1136,22 @@ class _SpyKernel(nn.Module):
         return self.inner(q, k, v, **kwargs)
 
 
+@pytest.mark.parametrize(("gate", "q"), [(False, 48), (True, 24)])
+def test_a_fused_gated_projection_carries_the_widths_of_q_k_and_v(
+    *,
+    gate: bool,
+    q: int,
+) -> None:
+    config = GatedAttention.Config(num_heads=4, num_heads_kv=2, channels_head=6)
+    config.channels_in = 5
+    config.proj_gate = Linear.Config() if gate else None
+    config.proj_qkv = Linear.Config()
+    # The queries' rows hold the gate's too, until it has a projection of its own.
+    projection = config.make().proj_qkv
+    assert isinstance(projection, Linear)
+    assert projection.output_sizes == [q, 12, 12]
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

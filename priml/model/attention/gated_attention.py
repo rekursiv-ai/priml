@@ -170,6 +170,10 @@ class GatedAttention(nn.Module):
         self.proj_qkv: DenseLinearProjection | None = (
             config.proj_qkv.make() if config.proj_qkv else None
         )
+        if isinstance(self.proj_qkv, Linear):
+            # The queries' rows hold the gate's too, unless ``proj_gate`` does.
+            q = inner if config.proj_gate else 2 * inner
+            self.proj_qkv.output_sizes = [q, kv, kv]
         if self.proj_qkv is None:
             self.proj_q: DenseLinearProjection = (
                 config.proj_q

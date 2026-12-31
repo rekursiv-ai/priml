@@ -24,6 +24,7 @@ from priml.cost import cost
 from priml.math.linear import cast_parameters_to_input
 from priml.math.probability import weyl_randn
 from priml.model.conv import Conv1d, SequenceConv1d
+from priml.model.custom_types import DenseLinearProjection
 from priml.model.init import kaiming_uniform, unit_fan_in_uniform
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
@@ -946,6 +947,37 @@ class _EmptyResettableNorm(nn.Sequential):
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
         return super().forward(input)
+
+
+@pytest.mark.parametrize(("gate", "sizes"), [(True, [6, 6]), (False, [6])])
+def test_swiglus_projection_carries_the_widths_of_its_gate_and_up(
+    *,
+    gate: bool,
+    sizes: list[int],
+) -> None:
+    ffn = SwiGLU.Config(4, channels_hidden=6, gate=gate).make()
+    assert isinstance(ffn.up_proj, Linear)
+    assert ffn.up_proj.output_sizes == sizes
+
+
+def test_a_split_projection_that_is_no_plain_linear_layer_runs_whole() -> None:
+    class Doubled(nn.Module):
+        def __init__(self, inner: nn.Linear) -> None:
+            super().__init__()
+            self.weight = inner.weight
+            self.bias = inner.bias
+
+        @override
+        def forward(self, x: Tensor) -> Tensor:
+            return 2 * nn.functional.linear(x, self.weight, self.bias)
+
+    ffn = SwiGLU.Config(4, channels_hidden=6, split_gate_projection=True).make()
+    assert isinstance(ffn.up_proj, nn.Linear)
+    x = torch.randn(2, 3, 4)
+    gate, up = ffn.up_proj(x).chunk(2, dim=-1)
+    ffn.up_proj = cast(DenseLinearProjection, Doubled(ffn.up_proj))
+    doubled = ffn._split_gate_projection(x)
+    torch.testing.assert_close(doubled, (2 * gate, 2 * up))
 
 
 if __name__ == "__main__":

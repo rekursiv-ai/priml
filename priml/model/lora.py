@@ -29,6 +29,7 @@ from dataclasses import KW_ONLY, field
 from typing import TYPE_CHECKING, Self, override
 
 import math
+import re
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -38,6 +39,7 @@ import torch
 
 from priml.model.custom_types import DepthIndex, ShardStyle
 from priml.model.init import InitFn, call_init, kaiming_uniform
+from priml.model.linear import EnsembleLinear, Linear
 
 
 if TYPE_CHECKING:
@@ -361,6 +363,112 @@ class LoraLinear(nn.Module):
         for delta in deltas:
             merged = merged + delta.view_as(self.weight)
         return merged.to(dtype or self.weight.dtype)
+
+
+class Lora:
+    """Puts an adapter on each linear layer of a built model whose name matches.
+
+    PEFT's design: the model is built and loaded without knowing of adapters, then each
+    layer named by ``match`` is replaced by a :class:`LoraLinear` holding its weight, so
+    the names a checkpoint loads by do not change. A layer whose weight holds several
+    matrices (``Linear.output_sizes``) gets an adapter for each, as PEFT adapts the
+    separate layers Hugging Face holds.
+    """
+
+    class Config(Fig["Lora"]):
+        match: list[str] = field(default_factory=list[str])
+        """Regular expressions; a layer whose whole dotted name fits one is adapted,
+        such as ``blocks\\.\\d+\\.attn\\.proj_\\w+``."""
+
+        rank: int = 8
+        """Inner width ``r`` of every adapter."""
+
+        alpha: float = 8.0
+        """Update scale numerator: each update is multiplied by ``alpha / rank``."""
+
+        dropout: float = 0.0
+        """Dropout on each adapter's input."""
+
+        dtype: torch.dtype | None = None
+        """What an adapted layer's own weight is cast to; None keeps it. The adapters
+        stay in the default dtype."""
+
+        dtype_autocast: torch.dtype | None = None
+        """Dtype each update is computed in; None is the factors' own."""
+
+    def __init__(self, config: Config) -> None:
+        """Hold the settings.
+
+        Raises:
+          ValueError: ``rank`` is not positive.
+
+        """
+        if config.rank < 1:
+            raise ValueError(f"rank must be positive; got {config.rank}.")
+        self.config = config
+
+    def __call__(self, model: nn.Module) -> list[str]:
+        """Adapt ``model``'s matching layers in place.
+
+        Args:
+          model: Any module; its layers' weights are kept, not redrawn.
+
+        Returns:
+          names: The adapted layers, in the model's order.
+
+        Raises:
+          ValueError: An expression matches no linear layer, or a matching layer has a
+            bias, which :class:`LoraLinear` does not.
+
+        """
+        linears = {
+            name: module
+            for name, module in model.named_modules()
+            if isinstance(module, nn.Linear | EnsembleLinear)
+        }
+        matched = {
+            pattern: [name for name in linears if re.fullmatch(pattern, name)]
+            for pattern in self.config.match
+        }
+        idle = [pattern for pattern, names in matched.items() if not names]
+        if idle:
+            raise ValueError(f"LoRA expressions that match no linear layer: {idle}.")
+        chosen = {name for names in matched.values() for name in names}
+        adapted = [name for name in linears if name in chosen]
+        for name in adapted:
+            path, _, leaf = name.rpartition(".")
+            owner = model.get_submodule(path)
+            # Popped, so its float32 weight is freed before the next is cast: Muse
+            # Glimmer 30B's together, beside their bfloat16 copies, overfill an H200.
+            linear = linears.pop(name)
+            if linear.bias is not None:
+                raise ValueError(f"{name} has a bias, which LoraLinear lacks.")
+            owner.register_module(leaf, self._adapted(linear))
+            del linear
+        return adapted
+
+    def _adapted(self, linear: nn.Linear | EnsembleLinear) -> LoraLinear:
+        """Return a :class:`LoraLinear` holding ``linear``'s weight."""
+        weight = linear.weight
+        config = LoraLinear.Config(weight.shape[-1], math.prod(weight.shape[:-1]))
+        if isinstance(linear, Linear | EnsembleLinear):
+            config.segments = linear.output_sizes
+        config.rank = self.config.rank
+        config.alpha = self.config.alpha
+        config.dropout = self.config.dropout
+        config.dtype_autocast = self.config.dtype_autocast
+        # On meta the layer's own weight is neither allocated nor drawn.
+        with torch.device("meta"):
+            adapted = config.make()
+        # It keeps its shape too: an ensemble's leading axis, which the output takes.
+        adapted.weight = nn.Parameter(
+            weight.data.to(self.config.dtype or weight.dtype),
+            requires_grad=weight.requires_grad,
+        )
+        adapted.adapters.to_empty(device=weight.device)
+        for adapter in adapted.adapters:
+            adapter.reset_parameters()
+        return adapted
 
 
 def cast_base[ModuleT: nn.Module](

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+import weakref
+
+from torch import nn
 from torch.nn import functional
 
 import pytest
@@ -11,8 +14,10 @@ import torch
 
 from priml.model.attention.attention import Attention
 from priml.model.linear import EnsembleLinear
-from priml.model.lora import FrozenLora, LoraLinear, cast_base
+from priml.model.lora import FrozenLora, Lora, LoraLinear, cast_base
 from priml.model.swiglu import SwiGLU
+from priml.model.transformer.block import TransformerBlock
+from priml.model.transformer.transformer import Transformer
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -501,6 +506,125 @@ def _config() -> LoraLinear.Config:
     config.rank = RANK
     config.alpha = ALPHA
     return config
+
+
+def test_lora_adapts_the_layers_whose_whole_names_match() -> None:
+    model = _two_layers()
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    lora = Lora.Config(rank=RANK, alpha=ALPHA)
+    lora.match = [r"blocks\.\d\.attn\.proj_\w+", r"blocks\.1\.ffn\.(up|down)_proj"]
+    assert lora.make()(model) == [
+        "blocks.0.attn.proj_qkv",
+        "blocks.0.attn.proj_out",
+        "blocks.1.attn.proj_qkv",
+        "blocks.1.attn.proj_out",
+        "blocks.1.ffn.up_proj",
+        "blocks.1.ffn.down_proj",
+    ]
+    layers = {n: m for n, m in model.named_modules() if isinstance(m, LoraLinear)}
+    # `q`, k and v apart, then gate and up: one adapter for each matrix a weight stacks.
+    assert layers["blocks.0.attn.proj_qkv"].segments == [24, 12, 12]
+    assert layers["blocks.1.ffn.up_proj"].segments == [10, 10]
+    assert layers["blocks.1.ffn.down_proj"].segments == [12]
+    assert {m.scaling for m in layers.values()} == {ALPHA / RANK}
+    # A checkpoint's names and shapes, and the weights, stay as they were.
+    after = {n: p for n, p in model.named_parameters() if ".adapters." not in n}
+    assert after.keys() == before.keys()
+    assert layers["blocks.0.attn.proj_qkv"](torch.ones(2, 12)).shape == (2, 8, 6)
+    for name, value in after.items():
+        assert torch.equal(value, before[name]), name
+
+
+def test_an_adapted_model_computes_what_it_did_until_its_adapters_train() -> None:
+    model = _two_layers()
+    x = torch.randn(2, 3, 12)
+    expected = model(x)
+    lora = Lora.Config(rank=RANK, match=[r"blocks\.\d\.(attn|ffn)\.\w+"])
+    names = lora.make()(model)
+    torch.testing.assert_close(model(x), expected)
+    model(x).square().sum().backward()
+    for name in names:
+        layer = model.get_submodule(name)
+        assert isinstance(layer, LoraLinear)
+        for adapter in layer.adapters:
+            # A zero B passes A no gradient yet.
+            assert adapter.lora_A.any()
+            assert adapter.lora_B.grad is not None
+            assert adapter.lora_B.grad.any(), name
+
+
+def test_lora_casts_an_adapted_weight_and_keeps_its_adapters_precise() -> None:
+    model = _two_layers()
+    lora = Lora.Config(rank=RANK, dropout=0.25, dtype=torch.bfloat16)
+    lora.dtype_autocast = torch.float16
+    lora.match = [r"blocks\.0\.ffn\.down_proj"]
+    weight = model.get_parameter("blocks.0.ffn.down_proj.weight")
+    weight.requires_grad_(False)
+    lora.make()(model)
+    layer = model.get_submodule("blocks.0.ffn.down_proj")
+    assert isinstance(layer, LoraLinear)
+    assert torch.equal(layer.weight, weight.bfloat16())
+    assert not layer.weight.requires_grad
+    (adapter,) = layer.adapters
+    assert (adapter.dropout, adapter.dtype_autocast) == (0.25, torch.float16)
+    assert all(p.dtype == torch.float32 for p in adapter.parameters())
+    assert all(p.requires_grad for p in adapter.parameters())
+
+
+def test_lora_frees_each_weight_before_it_casts_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _two_layers()
+    weights = [
+        weakref.ref(module.weight)
+        for module in model.modules()
+        if isinstance(module, (nn.Linear, EnsembleLinear))
+    ]
+    alive: list[int] = []
+    adapt = Lora._adapted
+
+    def counted(self: Lora, linear: nn.Linear | EnsembleLinear) -> LoraLinear:
+        alive.append(sum(weight() is not None for weight in weights))
+        return adapt(self, linear)
+
+    monkeypatch.setattr(Lora, "_adapted", counted)
+    lora = Lora.Config(rank=RANK, dtype=torch.bfloat16)
+    lora.match = [r"blocks\.\d\.(attn|ffn)\.\w+"]
+    lora.make()(model)
+    assert alive == [8, 7, 6, 5, 4, 3, 2, 1]
+
+
+def test_lora_adapts_a_layer_of_torchs_own_as_one_matrix() -> None:
+    model = nn.Sequential(nn.Linear(3, 4, bias=False))
+    assert Lora.Config(match=[r"\d"]).make()(model) == ["0"]
+    (layer,) = model
+    assert isinstance(layer, LoraLinear)
+    assert layer.segments == [4]
+
+
+def test_lora_refuses_what_it_would_silently_leave_out() -> None:
+    lora = Lora.Config(match=[r"blocks\.\d\.attn\.proj_\w+", r"attn\.proj_out"])
+    # The second names no whole path: a typo would otherwise train less.
+    with pytest.raises(ValueError, match=r"match no linear layer: \['attn"):
+        lora.make()(_two_layers())
+    biased = nn.Sequential(nn.Linear(3, 4))
+    with pytest.raises(ValueError, match=r"^0 has a bias, which LoraLinear lacks\.$"):
+        Lora.Config(match=[r"\d"]).make()(biased)
+    with pytest.raises(ValueError, match=r"rank must be positive; got 0\."):
+        Lora.Config(rank=0).make()
+    Lora.Config(rank=1).make()
+
+
+def _two_layers() -> Transformer:
+    """Return a stack of two blocks of attention and a split SwiGLU, 12 wide."""
+    config = Transformer.Config()
+    config.channels_in, config.num_layers = 12, 2
+    block = TransformerBlock.Config()
+    block.attn = Attention.Config(num_heads=4, num_heads_kv=2, channels_head=6)
+    ffn = block.ffn = SwiGLU.Config(channels_hidden=10, split_gate_projection=True)
+    ffn.init_weight_out = nn.init.normal_
+    config.block = block
+    return config.make()
 
 
 def _layer() -> LoraLinear:
