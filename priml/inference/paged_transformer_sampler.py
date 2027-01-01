@@ -187,7 +187,11 @@ class PagedTransformerSampler:
         compiler: Compiler | None = None
         """Compiles the blocks' whole forward, one function for prefills and decodes,
         which the graphs then capture; None runs the model as it is. Not for a model
-        whose parts compile themselves."""
+        whose parts compile themselves.
+
+        On an H200, Muse Glimmer 1.5 30B decoded 4% faster whole than in its layers'
+        pieces and started 46 s later, 114 s on a machine's first run; Qwen3-0.6B and
+        Qwen3-30B-A3B decoded slower. It pays where sampling is what a run waits for."""
 
         temperature: float = 1.0
         """Softmax temperature; 0 picks the likeliest token."""
