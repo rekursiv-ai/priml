@@ -9,9 +9,10 @@ import pytest
 import torch
 
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
+from priml.model.state_dict import remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import Qwen35, remap_hf_state_dict
+from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.qwen3_5_cache import (
     Qwen35CacheState,
     cache_from_state_dict,

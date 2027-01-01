@@ -19,8 +19,9 @@ from configgle import Makes
 
 from priml import hub
 from priml.model.custom_types import DeepModelConfig
+from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.mmdit_graft import MMDiTGraft
-from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
+from priml.model.transformer.qwen3 import Qwen3
 
 
 if TYPE_CHECKING:

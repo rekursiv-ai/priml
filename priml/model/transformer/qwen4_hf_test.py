@@ -7,7 +7,8 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.model.transformer.qwen4 import Qwen4, remap_hf_state_dict
+from priml.model.state_dict import remap_hf_state_dict
+from priml.model.transformer.qwen4 import Qwen4
 from priml.testing.qwen3_5 import hf_logits
 from priml.testing.qwen4 import hf_config, hf_reference
 

@@ -29,9 +29,10 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE, rotate_activation_dtype
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
+from priml.model.state_dict import remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
+from priml.model.transformer.qwen3 import Qwen3
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden_part, mismatches

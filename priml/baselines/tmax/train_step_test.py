@@ -44,9 +44,10 @@ from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import TiedLinear
+from priml.model.state_dict import export_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import Qwen35, export_hf_state_dict
+from priml.model.transformer.qwen3_5 import Qwen35
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.qwen3_5 import hf_config, native_qwen35_config
 from priml.train import hf_export, parallelism
@@ -477,7 +478,7 @@ def _staged_tiny_checkpoint(
     hub.save_hf_checkpoint(
         root,
         metadata,
-        export_hf_state_dict(model.state_dict(), architecture),
+        export_hf_state_dict(model.state_dict(), architecture, prefix="model."),
     )
     (root / "tokenizer.json").write_text("{}", encoding="utf-8")
     return root

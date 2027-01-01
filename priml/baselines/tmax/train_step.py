@@ -35,9 +35,10 @@ from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import Sdpa
 from priml.model.linear import Linear
 from priml.model.special import TiedLinear
+from priml.model.state_dict import export_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import Qwen35, export_hf_state_dict
+from priml.model.transformer.qwen3_5 import Qwen35
 from priml.train.custom_types import GradientClipProtocol
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import load_full_state
@@ -452,6 +453,8 @@ class TMaxDPPOTrainStep(TrainStep):
                 for name, value in self.model.state_dict().items()
             },
             self.config.model,
+            # The flat text layout, which ``transformers`` and vLLM serve.
+            prefix="model.",
         )
 
     @property

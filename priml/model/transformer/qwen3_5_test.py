@@ -27,11 +27,11 @@ from priml.model.custom_types import DepthIndex, LayerCache
 from priml.model.generate import generate
 from priml.model.norm import CenteredRMSNorm, RMSNormGated
 from priml.model.special import TiedLinear
+from priml.model.state_dict import export_hf_state_dict
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import (
     Qwen35,
     _full_attention_mask,
-    _sources,
     qwen35_delta_net,
     qwen35_layer_types,
 )
@@ -622,8 +622,8 @@ def test_local_load_preserves_source_dtype_and_non_text_policy(
     torch.save(state, tmp_path / "pytorch_model.bin")
 
     with pytest.raises(ValueError, match="Unexpected checkpoint weights"):
-        Qwen35.load(tmp_path)
-    loaded = Qwen35.load(tmp_path, dtype=requested_dtype, non_text="discard")
+        Qwen35.load(tmp_path, non_text="reject")
+    loaded = Qwen35.load(tmp_path, dtype=requested_dtype)
 
     assert all(parameter.dtype == expected_dtype for parameter in loaded.parameters())
     assert all(
@@ -652,7 +652,7 @@ def test_local_load_keeps_strict_state_dict_coverage(tmp_path: Path) -> None:
 
     with (
         patch(
-            "priml.model.transformer.qwen3_5.remap_hf_state_dict",
+            "priml.model.transformer.hf_transformer.remap_hf_state_dict",
             return_value=mapped,
         ),
         pytest.raises(RuntimeError, match="Missing key"),
@@ -701,20 +701,9 @@ def _local_checkpoint(
     """Build a tiny local HF-named checkpoint without the transformers package."""
     config = hf_config()
     native_config = Qwen35.Config.from_hf(config)
-    assert isinstance(native_config.block, list)
-    blocks: list[TransformerBlock.Config] = []
-    for block in native_config.block:
-        assert isinstance(block, TransformerBlock.Config)
-        blocks.append(block)
     native = native_config.make().to(dtype=source_dtype)
     native_state = native.state_dict()
-    state: dict[str, torch.Tensor] = {}
-    for target, value in native_state.items():
-        names, rows = zip(
-            *_sources(target, rows=len(value), prefix="model.", blocks=blocks),
-            strict=True,
-        )
-        state |= dict(zip(names, value.split(rows), strict=True))
+    state = export_hf_state_dict(native_state, native_config, prefix="model.")
     return config, state, native_state
 
 

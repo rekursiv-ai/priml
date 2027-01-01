@@ -19,17 +19,12 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
 from functools import partial
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Self, override
+from typing import TYPE_CHECKING, ClassVar, Self, override
 
 from configgle import Makeable, Makes, Makes2
 from torch import Tensor, nn
-from torch.nn import functional
-from treekle import from_plain, json_loads
+from treekle import from_plain
 
-import torch
-
-from priml import hub
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import (
@@ -39,31 +34,25 @@ from priml.model.custom_types import (
     propagate_attr,
 )
 from priml.model.embedding import Embedding
-from priml.model.linear import Linear
+from priml.model.linear import Linear, scaled_linear
 from priml.model.norm import CenteredRMSNorm, RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.softcap import SoftCap
-from priml.model.state_dict import (
-    checkpoint_model,
-    native_layout,
-    refuse_unread,
-    take_tensor,
-    text_prefix,
-)
+from priml.model.state_dict import HfName
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import DoubleNormBlock
+from priml.model.transformer.hf_transformer import HfTransformer
 from priml.model.transformer.qwen3_5 import (
     hf_text_config,
     positive_field,
     positive_float_field,
 )
-from priml.model.transformer.transformer import Transformer
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from priml.model.custom_types import DeepModelConfig
+    from priml.model.custom_types import LayerCache
 
 
 class NormedEmbedding(Embedding):
@@ -225,15 +214,51 @@ class MuseGlimmerBlock(DoubleNormBlock):
             return self
 
 
-class MuseGlimmer(Transformer):
+class MuseGlimmer(HfTransformer):
     """A stack of doubly normed blocks between a normed embedding and a capped head."""
 
-    class Config(Makes["MuseGlimmer"], Transformer.Config):
+    class Config(Makes2["MuseGlimmer"], HfTransformer.Config):
         """Muse Glimmer 1.5 30B's text model; widths come from ``from_hf``.
 
         ``channels_in`` is ``hidden_size`` and ``channels_out`` the vocabulary, which
         sizes the embedding's rows too.
         """
+
+        hf_types: ClassVar[tuple[str, ...]] = ("muse_glimmer", "muse_glimmer_text")
+        hf_names: ClassVar[tuple[HfName, ...]] = (
+            HfName(r"proj_in", "{}embed_tokens"),
+            HfName(r"proj_out\.0", "{}norm"),
+            HfName(r"proj_out\.1\.inner", "lm_head"),
+            HfName(r"blocks\.(\d+)\.norm1", r"{}layers.\1.input_layernorm"),
+            HfName(
+                r"blocks\.(\d+)\.norm_attn",
+                r"{}layers.\1.post_attention_layernorm",
+            ),
+            HfName(r"blocks\.(\d+)\.norm2", r"{}layers.\1.pre_feedforward_layernorm"),
+            HfName(
+                r"blocks\.(\d+)\.norm_ffn",
+                r"{}layers.\1.post_feedforward_layernorm",
+            ),
+            HfName(
+                r"blocks\.(\d+)\.attn\.proj_qkv",
+                (
+                    r"{}layers.\1.self_attn.q_proj",
+                    r"{}layers.\1.self_attn.k_proj",
+                    r"{}layers.\1.self_attn.v_proj",
+                ),
+            ),
+            HfName(r"blocks\.(\d+)\.attn\.proj_out", r"{}layers.\1.self_attn.o_proj"),
+            HfName(
+                r"blocks\.(\d+)\.attn\.proj_(q|k|v|gate)",
+                r"{}layers.\1.self_attn.\2_proj",
+            ),
+            HfName(
+                r"blocks\.(\d+)\.ffn\.up_proj",
+                (r"{}layers.\1.mlp.gate_proj", r"{}layers.\1.mlp.up_proj"),
+            ),
+            HfName(r"blocks\.(\d+)\.ffn\.down_proj", r"{}layers.\1.mlp.down_proj"),
+        )
+        hf_prefix: ClassVar[str] = "model.language_model."
 
         proj_in: Makeable[TensorModule] | None = field(
             default_factory=lambda: NormedEmbedding.Config(
@@ -270,6 +295,7 @@ class MuseGlimmer(Transformer):
         """Fifty-two layers: three windowed and rotary, then a global one without
         positions, thirteen times."""
 
+        @override
         @classmethod
         def from_hf(cls, config: Mapping[str, object]) -> Self:
             """Parse the text architecture from a Hugging Face configuration.
@@ -389,192 +415,28 @@ class MuseGlimmer(Transformer):
                 )
             return super().finalize()
 
-    @classmethod
-    def load(
-        cls,
-        path: Path | str,
+    @override
+    def forward(
+        self,
+        x: Tensor,
+        /,
         *,
-        device: torch.device | str = "cpu",
-        dtype: torch.dtype | None = None,
-    ) -> MuseGlimmer:
-        """Load a local Hugging Face checkpoint's text model; its vision is dropped.
+        cache: LayerCache | None = None,
+        **kwargs: object,
+    ) -> Tensor:
+        """Compute logits from token ids.
 
         Args:
-          path: Directory containing config.json and safetensors shards.
-          device: Target device for the native model.
-          dtype: Target dtype; defaults to the serialized embedding dtype.
+          x: Token ids ``[batch, sequence]``.
+          cache: Key-value cache for decoding.
+          **kwargs: Block messages; ``positions`` may be ``[batch, sequence]``, or
+            hold the position axis attention reads last.
 
         Returns:
-          model: Native text language model; every text tensor loaded.
+          logits: ``[batch, sequence, channels_out]``.
 
         """
-        directory = Path(path)
-        config = cls.Config.from_hf(
-            json_loads((directory / "config.json").read_text(), dict[str, object]),
-        )
-        model = cls.from_checkpoint(
-            config,
-            hub.load_local_state_dict(directory),
-            non_text="discard",
-        )
-        if dtype is None:
-            dtype = model.get_parameter("proj_in.weight").dtype
-        return model.to(device=device, dtype=dtype)
-
-    @classmethod
-    def from_checkpoint(
-        cls,
-        config: Config,
-        hf_state_dict: Mapping[str, Tensor],
-        *,
-        non_text: Literal["reject", "discard"],
-    ) -> MuseGlimmer:
-        """Build ``config`` with a Hugging Face checkpoint's tensors as its weights.
-
-        Args:
-          config: The architecture, as ``Config.from_hf`` parses it and a caller
-            edits it.
-          hf_state_dict: The checkpoint's tensors, by Hugging Face name.
-          non_text: Refuse vision tensors, or leave them unread.
-
-        Returns:
-          model: The model, its weights the checkpoint's own, on their device.
-
-        """
-        weights = remap_hf_state_dict(dict(hf_state_dict), config, non_text=non_text)
-        # RoPE's dtype marker is not in the checkpoint.
-        return checkpoint_model(config, weights, rebuilt=(RoPE,))
-
-
-def remap_hf_state_dict(
-    state: dict[str, Tensor],
-    config: DeepModelConfig,
-    *,
-    non_text: str = "reject",
-) -> dict[str, Tensor]:
-    """Map every text tensor, rejecting unexpected keys and malformed shapes.
-
-    Args:
-      state: A checkpoint's tensors, by Hugging Face name.
-      config: Native configuration parsed from the checkpoint's metadata.
-      non_text: ``reject`` refuses any extra tensor; ``discard`` leaves
-        :data:`~priml.model.state_dict.NON_TEXT` subtrees unread.
-
-    Returns:
-      mapped: Native tensors, preserving source dtype and device.
-
-    Raises:
-      ValueError: Missing, unexpected, or incorrectly shaped tensors.
-
-    """
-    prefix = text_prefix(state, prefixes=("model.language_model.", "model."))
-    remaining = set(state)
-    expected, _ = native_layout(config)
-    # The plan lists a native tensor's row ranges in order.
-    parts: dict[str, list[Tensor]] = {name: [] for name in expected}
-    for name, native, rows in _plan(expected, prefix=prefix):
-        shape = expected[native].shape
-        count = len(range(*rows.indices(shape[0])))
-        parts[native].append(
-            take_tensor(
-                state,
-                remaining=remaining,
-                name=name,
-                shape=(count, *shape[1:]),
-            ),
-        )
-    refuse_unread(remaining, non_text=non_text)
-    return {
-        native: pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-        for native, pieces in parts.items()
-    }
-
-
-def export_hf_plan(
-    config: DeepModelConfig,
-    *,
-    prefix: str = "model.language_model.",
-) -> list[tuple[str, str, slice]]:
-    """Return where each checkpoint tensor comes from, in the backbone's order.
-
-    A caller can read one native tensor at a time, as a weight sync building
-    each on demand does, without holding the whole state.
-
-    Args:
-      config: The native configuration that built the module.
-      prefix: Text-namespace prefix: the published checkpoint's by default.
-
-    Returns:
-      plan: ``(hf_name, native_name, rows)``: the Hugging Face tensor is
-        ``state[native_name][rows]``.
-
-    Raises:
-      ValueError: The model holds a parameter Hugging Face has no name for.
-
-    """
-    expected, _ = native_layout(config)
-    return _plan(expected, prefix=prefix)
-
-
-def scaled_linear(
-    input: Tensor,
-    weight: Tensor,
-    bias: Tensor | None = None,
-    *,
-    scale: float,
-) -> Tensor:
-    """Return ``linear(input, weight, bias) * scale``, a ``Linear.linear_fn``."""
-    return functional.linear(input, weight, bias) * scale
-
-
-def _plan(expected: dict[str, Tensor], *, prefix: str) -> list[tuple[str, str, slice]]:
-    plan: list[tuple[str, str, slice]] = []
-    for target, template in expected.items():
-        if target in _MODEL:
-            plan.append((_MODEL[target].format(prefix), target, slice(None)))
-            continue
-        layer, _, tail = target.removeprefix("blocks.").partition(".")
-        base = f"{prefix}layers.{layer}."
-        if tail == "ffn.up_proj.weight":
-            # The fused rows are gate, then up.
-            half = template.shape[0] // 2
-            plan += [
-                (f"{base}mlp.gate_proj.weight", target, slice(half)),
-                (f"{base}mlp.up_proj.weight", target, slice(half, None)),
-            ]
-        elif tail == "attn.proj_qkv.weight":
-            # The fused rows are q, whose width the output projection reads, then k, v.
-            q = expected[f"blocks.{layer}.attn.proj_out.weight"].shape[1]
-            k = q + (template.shape[0] - q) // 2
-            plan += [
-                (f"{base}self_attn.q_proj.weight", target, slice(q)),
-                (f"{base}self_attn.k_proj.weight", target, slice(q, k)),
-                (f"{base}self_attn.v_proj.weight", target, slice(k, None)),
-            ]
-        elif tail in _LAYER:
-            plan.append((base + _LAYER[tail], target, slice(None)))
-        else:
-            raise ValueError(f"Hugging Face's Muse Glimmer has no tensor for {target}.")
-    return plan
-
-
-_MODEL: Final = {
-    "proj_in.weight": "{}embed_tokens.weight",
-    "proj_out.0.weight": "{}norm.weight",
-    "proj_out.1.inner.weight": "lm_head.weight",
-}
-"""Model-level native names and their checkpoint names, given the text prefix."""
-
-_LAYER: Final = {
-    "norm1.weight": "input_layernorm.weight",
-    "attn.proj_q.weight": "self_attn.q_proj.weight",
-    "attn.proj_k.weight": "self_attn.k_proj.weight",
-    "attn.proj_v.weight": "self_attn.v_proj.weight",
-    "attn.proj_gate.weight": "self_attn.gate_proj.weight",
-    "attn.proj_out.weight": "self_attn.o_proj.weight",
-    "norm_attn.weight": "post_attention_layernorm.weight",
-    "norm2.weight": "pre_feedforward_layernorm.weight",
-    "ffn.down_proj.weight": "mlp.down_proj.weight",
-    "norm_ffn.weight": "post_feedforward_layernorm.weight",
-}
-"""A layer's native names and their checkpoint names below ``layers.N.``."""
+        positions = kwargs.get("positions")
+        if isinstance(positions, Tensor) and positions.ndim == 2:
+            kwargs["positions"] = positions.unsqueeze(-1)
+        return super().forward(x, cache=cache, **kwargs)

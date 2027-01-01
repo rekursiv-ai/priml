@@ -23,10 +23,10 @@ from priml.model.attention.rope import RoPE, rotate_activation_dtype
 from priml.model.custom_types import AttentionKernel, stream
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
-from priml.model.state_dict import checkpoint_model
+from priml.model.state_dict import checkpoint_model, remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
+from priml.model.transformer.qwen3 import Qwen3
 
 
 if TYPE_CHECKING:

@@ -1,6 +1,6 @@
 """Qwen3 LM, dense or MoE: configgle-native Config + HF weight loader.
 
-Subclasses :class:`Transformer` per the library idiom
+Subclasses :class:`HfTransformer` per the library idiom
 (``Makes[X]`` re-parents ``.make()``). ``Qwen3.Config`` carries the
 HF-shaped arch fields; ``finalize()`` wires them into the inherited
 ``block``/``channels_in``/``num_layers``/``proj_out`` slots. The head is
@@ -33,12 +33,12 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
 from functools import partial
-from typing import TYPE_CHECKING, Self, override
+from typing import TYPE_CHECKING, ClassVar, Literal, Self, override
 
 import math
 
-from configgle import Makeable, Makes
-from torch import Tensor, nn
+from configgle import Makeable, Makes2
+from torch import nn
 from treekle import from_plain
 
 import torch
@@ -59,10 +59,10 @@ from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
-from priml.model.state_dict import checkpoint_model
+from priml.model.state_dict import HfName
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.transformer import Transformer, head_is_tied
+from priml.model.transformer.hf_transformer import HfTransformer
 
 
 if TYPE_CHECKING:
@@ -70,41 +70,47 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-# Read off the BLOCK rather than a parent mirror of it: the geometry lives where the
-# layer is built, so a per-layer list and a broadcast template both answer here without
-# this function knowing which it was given.
-def _layer_block(config: Qwen3.Config, layer: int) -> TransformerBlock.Config:
-    """Return one layer's block config."""
-    blocks = config.block if isinstance(config.block, list) else [config.block]
-    # ``len == 1`` is the pre-finalize broadcast template, which answers for
-    # every layer. Any other short list is a genuine index error, and falling
-    # back to layer 0 there remapped excess layers against the wrong geometry.
-    block = blocks[0] if len(blocks) == 1 else blocks[layer]
-    if not isinstance(block, TransformerBlock.Config):
-        raise TypeError(f"layer {layer} is {type(block).__name__}, not a transformer.")
-    return block
-
-
-def _layer_attention(config: Qwen3.Config, layer: int) -> Attention.Config:
-    """Return one layer's attention config."""
-    attn = _layer_block(config, layer).attn
-    if not isinstance(attn, Attention.Config):
-        raise TypeError(
-            f"layer {layer} attention is {type(attn).__name__}, not self-attention.",
-        )
-    return attn
-
-
-class Qwen3(Transformer):
+class Qwen3(HfTransformer):
     """Qwen3 dense causal LM -- ``Transformer`` pre-wired for the Qwen3 arch."""
 
-    class Config(Makes["Qwen3"], Transformer.Config, kw_only=False):
+    class Config(Makes2["Qwen3"], HfTransformer.Config, kw_only=False):
         """Widths come from ``from_hf``.
 
         ``channels_in`` is ``hidden_size`` and ``channels_out`` the vocabulary, which
         sizes the embedding's rows too. A stack read for its hidden states has no
         ``proj_out``; its embedding states the vocabulary, as ``channels_in``.
         """
+
+        hf_types: ClassVar[tuple[str, ...]] = ("qwen3", "qwen3_moe")
+        hf_names: ClassVar[tuple[HfName, ...]] = (
+            HfName(r"proj_in", "{}embed_tokens"),
+            HfName(r"proj_out\.0", "{}norm"),
+            HfName(r"proj_out\.1", "lm_head"),
+            HfName(r"blocks\.(\d+)\.norm1", r"{}layers.\1.input_layernorm"),
+            HfName(r"blocks\.(\d+)\.norm2", r"{}layers.\1.post_attention_layernorm"),
+            HfName(
+                r"blocks\.(\d+)\.attn\.proj_qkv",
+                (
+                    r"{}layers.\1.self_attn.q_proj",
+                    r"{}layers.\1.self_attn.k_proj",
+                    r"{}layers.\1.self_attn.v_proj",
+                ),
+            ),
+            HfName(r"blocks\.(\d+)\.attn\.proj_out", r"{}layers.\1.self_attn.o_proj"),
+            HfName(
+                r"blocks\.(\d+)\.attn\.norm_([qk])",
+                r"{}layers.\1.self_attn.\2_norm",
+            ),
+            HfName(r"blocks\.(\d+)\.ffn\.router\.gate", r"{}layers.\1.mlp.gate"),
+            HfName(
+                r"blocks\.(\d+)\.ffn(\.experts\.\d+)?\.up_proj",
+                (r"{}layers.\1.mlp\2.gate_proj", r"{}layers.\1.mlp\2.up_proj"),
+            ),
+            HfName(
+                r"blocks\.(\d+)\.ffn(\.experts\.\d+)?\.down_proj",
+                r"{}layers.\1.mlp\2.down_proj",
+            ),
+        )
 
         _: KW_ONLY
 
@@ -173,6 +179,7 @@ class Qwen3(Transformer):
         ``rotary_emb`` is; each attention keeps its own for a call without
         ``positions``."""
 
+        @override
         @classmethod
         def from_hf(cls, config: Mapping[str, object]) -> Self:
             """Parse an HF ``config.json`` dict. Validates model_type.
@@ -367,31 +374,7 @@ class Qwen3(Transformer):
             if isinstance(block.ffn, SwiGLU.Config | MoE.Config):
                 block.ffn.channels_in = self.channels_in
 
-    @classmethod
-    def from_checkpoint(
-        cls,
-        config: Config,
-        hf_state_dict: Mapping[str, Tensor],
-    ) -> Qwen3:
-        """Build ``config`` with an HF checkpoint's tensors as its weights.
-
-        Args:
-          config: The architecture, as ``Config.from_hf`` parses it and a caller
-            edits it (a kernel, a compiler).
-          hf_state_dict: The checkpoint's tensors, by HF name.
-
-        Returns:
-          model: The model, its weights the checkpoint's own, on their device.
-
-        """
-        config = config.copy_tree().finalize()
-        # RoPE's dtype marker is not in the checkpoint.
-        return checkpoint_model(
-            config,
-            remap_hf_state_dict(hf_state_dict, config),
-            rebuilt=(RoPE,),
-        )
-
+    @override
     @classmethod
     def load(
         cls,
@@ -399,7 +382,8 @@ class Qwen3(Transformer):
         *,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
-    ) -> Qwen3:
+        non_text: Literal["reject", "discard"] = "discard",
+    ) -> Self:
         """Build a Qwen3 with HF weights loaded.
 
         Args:
@@ -409,6 +393,7 @@ class Qwen3(Transformer):
           device: Target device (default: CPU).
           dtype: Override the dtype recorded in ``config.json``; bfloat16 when
               it records none.
+          non_text: Refuse vision and MTP tensors, or leave them unread.
 
         Returns:
           model: Qwen3 instance with loaded weights on target device.
@@ -424,7 +409,7 @@ class Qwen3(Transformer):
             assert isinstance(head.elements, list)
             head.elements = head.elements[:1]
             head.channels_out = config.channels_in
-        model = cls.from_checkpoint(config, hf_sd)
+        model = cls.from_checkpoint(config, hf_sd, non_text=non_text)
         model = model.to(dtype=dtype or hub.hf_config_dtype(hf_config))
         if device is not None:
             model = model.to(device=device)
@@ -465,98 +450,3 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
             "output_router_logits trains with a load-balancing loss, which the "
             "loader does not wire.",
         )
-
-
-def remap_hf_state_dict(
-    hf_sd: Mapping[str, Tensor],
-    config: Qwen3.Config,
-) -> dict[str, Tensor]:
-    """Convert an HF Qwen3 ``state_dict`` to loop-native parameter names.
-
-    Pure transform -- no device moves, no dtype changes.
-
-    Args:
-      hf_sd: HuggingFace state_dict from HF Qwen3 checkpoint.
-      config: Loop Qwen3 config with channel/layer dimensions.
-
-    Returns:
-      out: State dict with loop parameter names.
-
-    """
-    pieces = dict[str, list[Tensor]]()
-    for name, piece in native_hf_pieces(hf_sd, config):
-        pieces.setdefault(name, []).append(piece)
-    return {
-        name: parts[0] if len(parts) == 1 else torch.cat(parts)
-        for name, parts in pieces.items()
-    }
-
-
-def native_hf_pieces(
-    hf_sd: Mapping[str, Tensor],
-    config: Qwen3.Config,
-) -> list[tuple[str, Tensor]]:
-    """Name an HF Qwen3 ``state_dict``'s tensors as the loop-native model does.
-
-    The checkpoint stores queries, keys and values apart, and the feed-forward's gate
-    and up projections, where the model stacks each along its first axis: such a
-    parameter comes as its pieces, in order, each a view of the checkpoint's tensor.
-
-    Args:
-      hf_sd: HuggingFace state_dict from HF Qwen3 checkpoint.
-      config: Loop Qwen3 config with channel/layer dimensions.
-
-    Returns:
-      pieces: ``(native_name, tensor)`` pairs, one per checkpoint tensor.
-
-    """
-    h = config.channels_in
-    # Every layer's geometry is resolved before any weight is read, so a config
-    # the remap cannot serve fails as a config error, not as a missing key.
-    attns = [_layer_attention(config, i) for i in range(config.num_layers)]
-    # A causal LM nests its body under ``model.``; a bare ``Qwen3Model`` does not.
-    body = "model." if "model.embed_tokens.weight" in hf_sd else ""
-    out: list[tuple[str, Tensor]] = [
-        ("proj_in.weight", hf_sd[f"{body}embed_tokens.weight"]),
-    ]
-    if config.proj_out is not None:
-        out.append(("proj_out.0.weight", hf_sd[f"{body}norm.weight"]))
-        if body and not head_is_tied(config):
-            out.append(("proj_out.1.weight", hf_sd["lm_head.weight"]))
-    for i, attn in enumerate(attns):
-        n_q = attn.num_heads
-        n_kv = attn.num_heads_kv
-        d = attn.channels_head
-        p, b = f"{body}layers.{i}", f"blocks.{i}"
-        out.append((f"{b}.norm1.weight", hf_sd[f"{p}.input_layernorm.weight"]))
-        out.append((f"{b}.norm2.weight", hf_sd[f"{p}.post_attention_layernorm.weight"]))
-        # QKV: HF [q_heads*d, h], [kv*d, h], [kv*d, h] → loop
-        # EnsembleLinear [q+2kv, d, h], its pieces in row order.
-        q = hf_sd[f"{p}.self_attn.q_proj.weight"].view(n_q, d, h)
-        k = hf_sd[f"{p}.self_attn.k_proj.weight"].view(n_kv, d, h)
-        v = hf_sd[f"{p}.self_attn.v_proj.weight"].view(n_kv, d, h)
-        out += [(f"{b}.attn.proj_qkv.weight", piece) for piece in (q, k, v)]
-        out.append((f"{b}.attn.proj_out.weight", hf_sd[f"{p}.self_attn.o_proj.weight"]))
-        out.append((f"{b}.attn.norm_q.weight", hf_sd[f"{p}.self_attn.q_norm.weight"]))
-        out.append((f"{b}.attn.norm_k.weight", hf_sd[f"{p}.self_attn.k_norm.weight"]))
-        ffn = _layer_block(config, i).ffn
-        experts = (
-            {
-                f"{p}.mlp.experts.{e}": f"{b}.ffn.experts.{e}"
-                for e in range(ffn.router.num_experts)
-            }
-            if isinstance(ffn, MoE.Config)
-            else {f"{p}.mlp": f"{b}.ffn"}
-        )
-        if isinstance(ffn, MoE.Config):
-            out.append((f"{b}.ffn.router.gate.weight", hf_sd[f"{p}.mlp.gate.weight"]))
-        for theirs, ours in experts.items():
-            # SwiGLU: HF split (gate, up) → loop fused up_proj [2*inter, h].
-            # ``x.chunk(2, dim=-1)`` inside loop.SwiGLU yields (gate, x).
-            gate = hf_sd[f"{theirs}.gate_proj.weight"]
-            up = hf_sd[f"{theirs}.up_proj.weight"]
-            out += [(f"{ours}.up_proj.weight", piece) for piece in (gate, up)]
-            out.append(
-                (f"{ours}.down_proj.weight", hf_sd[f"{theirs}.down_proj.weight"]),
-            )
-    return out

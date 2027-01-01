@@ -9,7 +9,8 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.model.transformer.muse_glimmer import MuseGlimmer, remap_hf_state_dict
+from priml.model.state_dict import remap_hf_state_dict
+from priml.model.transformer.muse_glimmer import MuseGlimmer
 from priml.testing.muse_glimmer import HF_CONFIG, hf_reference
 from priml.testing.qwen3_5 import HfReference, hf_logits
 

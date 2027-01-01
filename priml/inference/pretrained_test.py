@@ -1,7 +1,7 @@
 """Tests for loading a Hugging Face checkpoint ready for the paged sampler.
 
-Priml's own loaders are stood in for: ``Qwen3.load`` and ``Qwen35.load`` are
-tested where they are defined, so each stand-in returns a tiny model built from
+Priml's own loaders are stood in for: each model's ``load`` is
+tested where it is defined, so each stand-in returns a tiny model built from
 its config, on the host, with every attention on the unpaged ``SdpaNaive``.
 """
 
@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Final, Self
 from unittest.mock import Mock
 
 from treekle import ReadError, json_dumps
@@ -25,9 +25,12 @@ from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
+from priml.model.transformer.muse_glimmer import MuseGlimmer
 from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.transformer import Transformer
+from priml.testing import qwen4
+from priml.testing.muse_glimmer import CONDITIONAL_HF_CONFIG
 from priml.testing.qwen3_5 import hf_config
 
 
@@ -37,12 +40,26 @@ if TYPE_CHECKING:
     from priml.model.custom_types import ChannelsInOutConfig
 
 
+QWEN3: Final[dict[str, object]] = {
+    "model_type": "qwen3",
+    "hidden_size": 16,
+    "num_attention_heads": 6,
+    "num_key_value_heads": 2,
+    "head_dim": 4,
+    "intermediate_size": 24,
+    "vocab_size": 37,
+    "num_hidden_layers": 2,
+}
+"""A tiny Qwen3's ``config.json``."""
+
+
 @pytest.mark.parametrize(
-    ("model_type", "loader", "options"),
+    ("model_type", "loader"),
     [
-        ("qwen3", "Qwen3", {}),
-        ("qwen3_5", "Qwen35", {"non_text": "discard"}),
-        ("qwen3_5_text", "Qwen35", {"non_text": "discard"}),
+        ("qwen3", "Qwen3"),
+        ("qwen3_5", "Qwen35"),
+        ("qwen3_5_text", "Qwen35"),
+        ("muse_glimmer", "MuseGlimmer"),
     ],
 )
 def test_each_ported_architecture_loads_on_the_host_through_its_loader(
@@ -51,7 +68,6 @@ def test_each_ported_architecture_loads_on_the_host_through_its_loader(
     *,
     model_type: str,
     loader: str,
-    options: dict[str, object],
 ) -> None:
     """Loaded on the host, then placed: a model split across GPUs fits on none."""
     _checkpoint(tmp_path, model_type=model_type)
@@ -63,7 +79,7 @@ def test_each_ported_architecture_loads_on_the_host_through_its_loader(
     )
     assert model is loaders.model
     assert loaders.calls == [
-        (loader, tmp_path, {"device": "cpu", "dtype": torch.float16, **options}),
+        (loader, tmp_path, {"device": "cpu", "dtype": torch.float16}),
     ]
 
 
@@ -88,12 +104,14 @@ def test_every_attention_reads_the_samplers_pages_and_the_model_evaluates(
     assert all(isinstance(kernel, Sdpa) for kernel in kernels)
 
 
-def test_an_architecture_priml_lacks_loads_nothing(
+@pytest.mark.parametrize("model_type", ["llama", "qwen3_moe", "qwen4_moe_text"])
+def test_an_architecture_priml_lacks_or_a_mixture_loads_nothing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    model_type: str,
 ) -> None:
     """Its caller runs it some other way, as sagent does in transformers."""
-    _checkpoint(tmp_path, model_type="llama")
+    _checkpoint(tmp_path, model_type=model_type)
     loaders = _Loaders().patched(monkeypatch)
     assert load_sampled_transformer(tmp_path, devices=[torch.device("cpu")]) is None
     assert loaders.calls == []
@@ -167,7 +185,21 @@ def test_one_device_holds_the_whole_model(
 
 def _checkpoint(directory: Path, *, model_type: str) -> None:
     """Write the ``config.json`` a checkpoint of ``model_type`` holds."""
-    (directory / "config.json").write_text(json_dumps({"model_type": model_type}))
+    configs: dict[str, dict[str, object]] = {
+        "qwen3": QWEN3,
+        "qwen3_moe": {
+            **QWEN3,
+            "moe_intermediate_size": 6,
+            "num_experts": 3,
+            "num_experts_per_tok": 2,
+        },
+        "qwen3_5": {"text_config": hf_config()},
+        "qwen3_5_text": hf_config(),
+        "qwen4_moe_text": qwen4.hf_config(),
+        "muse_glimmer": CONDITIONAL_HF_CONFIG,
+    }
+    config = {**configs.get(model_type, {}), "model_type": model_type}
+    (directory / "config.json").write_text(json_dumps(config))
 
 
 def _kernels(model: Transformer) -> list[object]:
@@ -185,18 +217,7 @@ def _device(module: object) -> str:
 
 def _qwen3(*, ffn_widths: Sequence[int] = (24, 24)) -> Qwen3:
     """Return a Qwen3 of 37 tokens, a block per FFN width, its kernels unpaged."""
-    config = Qwen3.Config.from_hf(
-        {
-            "model_type": "qwen3",
-            "hidden_size": 16,
-            "num_attention_heads": 6,
-            "num_key_value_heads": 2,
-            "head_dim": 4,
-            "intermediate_size": 24,
-            "vocab_size": 37,
-            "num_hidden_layers": len(ffn_widths),
-        },
-    )
+    config = Qwen3.Config.from_hf(QWEN3 | {"num_hidden_layers": len(ffn_widths)})
     template = config.block
     assert isinstance(template, TransformerBlock.Config)
     assert isinstance(template.attn, Attention.Config)
@@ -229,6 +250,7 @@ class _Loaders:
         """Put this in place of both loaders; return it."""
         monkeypatch.setattr(Qwen3, "load", partial(self._load, "Qwen3"))
         monkeypatch.setattr(Qwen35, "load", partial(self._load, "Qwen35"))
+        monkeypatch.setattr(MuseGlimmer, "load", partial(self._load, "MuseGlimmer"))
         return self
 
     def _load(self, loader: str, path: Path | str, **options: object) -> Transformer:
