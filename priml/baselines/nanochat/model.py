@@ -549,9 +549,7 @@ class ScaledSoftCap(SoftCap):
     # recipe's choice.
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        out = self.inner(x, **kwargs)
-        if self.dtype is not None:
-            out = out.to(self.dtype)
+        out = self.projected(x, **kwargs)
         return (self.output_cap * torch.tanh(out / self.cap)).float()
 
 

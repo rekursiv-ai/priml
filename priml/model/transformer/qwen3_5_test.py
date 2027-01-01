@@ -27,7 +27,6 @@ from priml.model.custom_types import DepthIndex, LayerCache
 from priml.model.generate import generate
 from priml.model.norm import CenteredRMSNorm, RMSNormGated
 from priml.model.special import TiedLinear
-from priml.model.state_dict import export_hf_state_dict
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import (
     Qwen35,
@@ -651,10 +650,7 @@ def test_local_load_keeps_strict_state_dict_coverage(tmp_path: Path) -> None:
     del mapped["proj_out.weight"]
 
     with (
-        patch(
-            "priml.model.transformer.hf_transformer.remap_hf_state_dict",
-            return_value=mapped,
-        ),
+        patch("priml.model.hf_checkpoint.HfCheckpoint.remap", return_value=mapped),
         pytest.raises(RuntimeError, match="Missing key"),
     ):
         Qwen35.load(tmp_path)
@@ -703,7 +699,8 @@ def _local_checkpoint(
     native_config = Qwen35.Config.from_hf(config)
     native = native_config.make().to(dtype=source_dtype)
     native_state = native.state_dict()
-    state = export_hf_state_dict(native_state, native_config, prefix="model.")
+    native_config.hf.prefix = "model."
+    state = native_config.hf.make().export(native_state, native_config)
     return config, state, native_state
 
 

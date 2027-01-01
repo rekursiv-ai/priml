@@ -1,19 +1,20 @@
-"""A transformer whose weights a Hugging Face checkpoint holds, under other names.
+"""A transformer that loads from a Hugging Face checkpoint.
 
-A model subclasses :class:`HfTransformer` and states, on its config, what differs
-between checkpoints: the ``model_type``s it reads, how it reads their ``config.json``,
-and a table of its weights' names. Loading, exporting and syncing are here, once.
+A model subclasses :class:`HfTransformer`, states its weights' names in its config's
+``hf`` and reads a ``config.json`` in ``from_hf``. Loading is here, once.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar, Literal, Self
+from dataclasses import field
+from typing import TYPE_CHECKING, Literal, Self
 
 from configgle import Makes
 
 from priml import hub
 from priml.model.attention.rope import RoPE
-from priml.model.state_dict import HfName, checkpoint_model, remap_hf_state_dict
+from priml.model.hf_checkpoint import HfCheckpoint
+from priml.model.state_dict import checkpoint_model
 from priml.model.transformer.transformer import Transformer
 
 
@@ -25,8 +26,6 @@ if TYPE_CHECKING:
 
     import torch
 
-    from priml.model.state_dict import HfTensor
-
 
 class HfTransformer(Transformer):
     """A :class:`Transformer` that loads from and saves as a Hugging Face checkpoint."""
@@ -34,14 +33,8 @@ class HfTransformer(Transformer):
     class Config(Makes["HfTransformer"], Transformer.Config):
         """The stack, and how its checkpoints name it."""
 
-        hf_types: ClassVar[tuple[str, ...]] = ()
-        """The ``model_type``s of the ``config.json``s ``from_hf`` reads."""
-
-        hf_names: ClassVar[tuple[HfName, ...]] = ()
-        """Every weight's Hugging Face name; the first that matches a weight names it."""
-
-        hf_prefix: ClassVar[str] = "model."
-        """What a published checkpoint's text weights start with, the head aside."""
+        hf: HfCheckpoint.Config = field(default_factory=HfCheckpoint.Config)
+        """Its checkpoints' ``model_type``s and weight names."""
 
         @classmethod
         def from_hf(cls, config: Mapping[str, object]) -> Self:
@@ -59,14 +52,6 @@ class HfTransformer(Transformer):
             """
             del config
             raise NotImplementedError(f"{cls.__qualname__} reads no config.json.")
-
-        def joined_hf_state(self, state: Mapping[str, Tensor]) -> dict[str, Tensor]:
-            """Return a checkpoint's tensors, each that it splits in files whole."""
-            return dict(state)
-
-        def split_hf_tensors(self, tensors: list[HfTensor]) -> list[HfTensor]:
-            """Return ``tensors`` as a checkpoint's files split them."""
-            return tensors
 
     @classmethod
     def load(
@@ -117,7 +102,7 @@ class HfTransformer(Transformer):
           model: The model, its weights the checkpoint's own, on their device.
 
         """
-        weights = remap_hf_state_dict(hf_state_dict, config, non_text=non_text)
+        weights = config.hf.make().remap(hf_state_dict, config, non_text=non_text)
         # RoPE's dtype marker is not in the checkpoint.
         model = checkpoint_model(config, weights, rebuilt=(RoPE,))
         assert isinstance(model, cls)

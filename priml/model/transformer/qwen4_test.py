@@ -28,11 +28,6 @@ from priml.model.moe import MoE, SigmoidRouter, SoftmaxRouter
 from priml.model.norm import GroupedCenteredRMSNorm, RMSNormGated
 from priml.model.ple import HashedNgramEmbedding, PerLayerEmbedding
 from priml.model.special import TiedLinear
-from priml.model.state_dict import (
-    export_hf_plan,
-    export_hf_state_dict,
-    remap_hf_state_dict,
-)
 from priml.model.transformer.qwen4 import GatedSharedMoE, Qwen4
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
 from priml.testing.golden import (
@@ -88,7 +83,7 @@ def test_qwen4_golden(regenerate_b4b: bool) -> None:
     with host_agnostic_numerics():
         torch.manual_seed(0)
         model = config.make()
-        initial = export_hf_state_dict(model.state_dict(), config)
+        initial = config.hf.make().export(model.state_dict(), config)
         record = {f"init/{name}": tensor.clone() for name, tensor in initial.items()}
         record["init/next_draws"] = rng_fingerprint()
         offset = 0
@@ -99,7 +94,7 @@ def test_qwen4_golden(regenerate_b4b: bool) -> None:
                 filled = values[offset : offset + count].reshape(initial[name].shape)
                 initial[name] = filled * 0.5
                 offset += count
-        model.load_state_dict(remap_hf_state_dict(initial, config))
+        model.load_state_dict(config.hf.make().remap(initial, config))
         tokens = torch.arange(2 * 9).reshape(2, 9) * 5 % 7 + 4
         tokens[:, 3] = EOS
         logits = model(tokens)
@@ -116,7 +111,7 @@ def test_qwen4_golden(regenerate_b4b: bool) -> None:
     record |= {"logits": logits, "packed": packed}
     record |= {
         f"grad/{name}": gradient
-        for name, gradient in export_hf_state_dict(gradients, config).items()
+        for name, gradient in config.hf.make().export(gradients, config).items()
         if gradient.is_floating_point()
     }
     assert_tensor_golden(
@@ -375,7 +370,7 @@ def test_load_reads_a_checkpoint_directory(tmp_path: Path) -> None:
     config = Qwen4.Config.from_hf(hf_config())
     native = config.make()
     fill_parameters(native, std=0.5)
-    state = export_hf_state_dict(native.state_dict(), config)
+    state = config.hf.make().export(native.state_dict(), config)
     save_file(
         {**state, "mtp.fc.weight": torch.zeros(2)},
         tmp_path / "model.safetensors",
@@ -407,7 +402,7 @@ def test_load_refuses_a_config_json_that_is_no_object(tmp_path: Path) -> None:
 
 def test_from_checkpoint_takes_the_checkpoints_own_tensors() -> None:
     config = Qwen4.Config.from_hf(hf_config())
-    state = export_hf_state_dict(config.make().state_dict(), config)
+    state = config.hf.make().export(config.make().state_dict(), config)
     model = Qwen4.from_checkpoint(config, state, non_text="reject")
     head = model.get_parameter("proj_out.weight")
     assert head.data_ptr() == state["lm_head.weight"].data_ptr()
@@ -578,8 +573,8 @@ def test_export_writes_the_published_checkpoint_layout() -> None:
     reference = hf_reference()
     config = Qwen4.Config.from_hf(hf_config())
     native = config.make()
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
-    exported = export_hf_state_dict(native.state_dict(), config)
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
+    exported = config.hf.make().export(native.state_dict(), config)
     expected: dict[str, Tensor] = {}
     for name, tensor in reference.state_dict().items():
         renamed = name.replace("model.", TEXT, 1)
@@ -589,7 +584,7 @@ def test_export_writes_the_published_checkpoint_layout() -> None:
                 expected[f"{stem}.shard_{index}.weight"] = chunk
         else:
             expected[renamed] = tensor
-    assert list(exported) == [source.name for source in export_hf_plan(config)]
+    assert list(exported) == [source.name for source in config.hf.make().plan(config)]
     assert exported.keys() == expected.keys()
     for name, tensor in expected.items():
         assert torch.equal(exported[name], tensor), name
@@ -600,7 +595,7 @@ def test_a_checkpoint_loads_back_every_native_tensor() -> None:
     native = config.make()
     fill_parameters(native, std=0.5)
     state = native.state_dict()
-    mapped = remap_hf_state_dict(export_hf_state_dict(state, config), config)
+    mapped = config.hf.make().remap(config.hf.make().export(state, config), config)
     assert mapped.keys() == state.keys()
     for name, tensor in state.items():
         assert torch.equal(mapped[name], tensor), name
@@ -612,14 +607,14 @@ def test_each_layers_whole_table_loads_into_its_own() -> None:
     native = config.make()
     fill_parameters(native, std=0.5)
     state = native.state_dict()
-    chunked = export_hf_state_dict(state, config)
+    chunked = config.hf.make().export(state, config)
     whole = {name: x for name, x in chunked.items() if ".shard_" not in name}
     for layer in (0, 1):
         table = f"{TEXT}layers.{layer}.ple.ple_embedding.ngram_embedding"
         whole[f"{table}.weight"] = torch.cat(
             [chunked[f"{table}.shard_{index}.weight"] for index in range(SHARDS)],
         )
-    mapped = remap_hf_state_dict(whole, config)
+    mapped = config.hf.make().remap(whole, config)
     for name, tensor in state.items():
         assert torch.equal(mapped[name], tensor), name
 
@@ -629,10 +624,11 @@ def test_the_maps_take_a_prefix_and_copy_no_whole_tensor() -> None:
         hf_config() | {"num_experts": 2, "num_experts_per_tok": 1},
     )
     state = config.make().state_dict()
-    exported = export_hf_state_dict(state, config, prefix="model.")
+    config.hf.prefix = "model."
+    exported = config.hf.make().export(state, config)
     assert "model.embed_tokens.weight" in exported
     assert exported["model.layers.0.mlp.experts.down_proj"].shape == (2, 16, 12)
-    mapped = remap_hf_state_dict(exported, config)
+    mapped = config.hf.make().remap(exported, config)
     assert mapped["proj_out.weight"] is exported["lm_head.weight"]
     for name, tensor in state.items():
         assert torch.equal(mapped[name], tensor), name
@@ -640,47 +636,47 @@ def test_the_maps_take_a_prefix_and_copy_no_whole_tensor() -> None:
 
 def test_vision_and_mtp_tensors_load_only_when_discarded() -> None:
     config = Qwen4.Config.from_hf(hf_config())
-    state = export_hf_state_dict(config.make().state_dict(), config)
+    state = config.hf.make().export(config.make().state_dict(), config)
     state |= {
         "mtp.fc.weight": torch.zeros(2),
         "model.visual.patch.weight": torch.zeros(3),
     }
     with pytest.raises(ValueError, match="Unexpected checkpoint weights"):
-        remap_hf_state_dict(state, config)
-    assert remap_hf_state_dict(state, config, non_text="discard").keys() == (
+        config.hf.make().remap(state, config)
+    assert config.hf.make().remap(state, config, non_text="discard").keys() == (
         config.make().state_dict().keys()
     )
 
 
 def test_malformed_checkpoints_are_refused() -> None:
     config = Qwen4.Config.from_hf(hf_config())
-    state = export_hf_state_dict(config.make().state_dict(), config)
+    state = config.hf.make().export(config.make().state_dict(), config)
     with pytest.raises(ValueError, match="Unsupported non_text policy"):
-        remap_hf_state_dict(state, config, non_text="keep")
+        config.hf.make().remap(state, config, non_text="keep")
     with pytest.raises(ValueError, match="exactly one embed_tokens"):
-        remap_hf_state_dict({}, config)
+        config.hf.make().remap({}, config)
     missing = dict(state)
     del missing[f"{TEXT}layers.0.mlp.gate.weight"]
     with pytest.raises(ValueError, match="Missing checkpoint weight"):
-        remap_hf_state_dict(missing, config)
+        config.hf.make().remap(missing, config)
     resized = state | {"lm_head.weight": torch.zeros(3, 16)}
     with pytest.raises(ValueError, match=r"lm_head.weight has shape \(3, 16\)"):
-        remap_hf_state_dict(resized, config)
+        config.hf.make().remap(resized, config)
     experts = f"{TEXT}layers.0.mlp.experts.down_proj"
     quantized = state | {experts: state[experts].to(torch.int8)}
     with pytest.raises(ValueError, match="must be an unquantized floating-point"):
-        remap_hf_state_dict(quantized, config)
+        config.hf.make().remap(quantized, config)
     offsets = f"{TEXT}layers.1.ple.ple_embedding.ngram_heads_offsets"
     rounded = state | {offsets: state[offsets].float()}
     with pytest.raises(ValueError, match="offsets must be an integer tensor"):
-        remap_hf_state_dict(rounded, config)
+        config.hf.make().remap(rounded, config)
 
 
 def test_export_refuses_a_tensor_it_cannot_name() -> None:
     config = Qwen4.Config.from_hf(hf_config())
     native = config.make().state_dict()
     with pytest.raises(ValueError, match="Unexpected native weights"):
-        export_hf_state_dict(native | {"extra": torch.zeros(2)}, config)
+        config.hf.make().export(native | {"extra": torch.zeros(2)}, config)
     # A sigmoid router's correction bias has no Hugging Face Qwen4 name.
     assert isinstance(config.block, list)
     block = config.block[0]
@@ -695,7 +691,7 @@ def test_export_refuses_a_tensor_it_cannot_name() -> None:
         ValueError,
         match=r"Qwen4 has no blocks\.0\.ffn\.router\.e_score",
     ):
-        export_hf_plan(config)
+        config.hf.make().plan(config)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,25 @@ def test_softcap_bounds_output() -> None:
     assert out.abs().max() <= 5.0
 
 
+def test_softcap_scales_before_the_cast_and_the_cap() -> None:
+    config = SoftCap.Config(3, 5, cap=2.0, scale=0.3)
+    config.inner = Linear.Config(dtype=torch.bfloat16)
+    head = config.make()
+    x = torch.randn(7, 3).bfloat16()
+    scaled = head.inner(x) * 0.3
+    assert torch.equal(head.projected(x), scaled.float())
+    assert torch.equal(head(x), torch.tanh(scaled.float() / 2) * 2)
+
+
+def test_softcap_rejects_a_non_positive_or_infinite_scale() -> None:
+    for bad in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(
+            ValueError,
+            match=r"^scale must be finite and positive; got",
+        ):
+            SoftCap.Config(3, 5, scale=bad).make()
+
+
 def test_softcap_rejects_non_positive_or_infinite_cap() -> None:
     for bad in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="finite and positive"):

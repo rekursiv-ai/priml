@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Literal, Self, override
+from typing import TYPE_CHECKING, Literal, Self, override
 
 import math
 
@@ -54,12 +54,12 @@ from priml.model.custom_types import (
     propagate_attr,
 )
 from priml.model.embedding import Embedding
+from priml.model.hf_checkpoint import HfCheckpoint
 from priml.model.linear import Linear
 from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
-from priml.model.state_dict import HfName
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.hf_transformer import HfTransformer
@@ -68,6 +68,33 @@ from priml.model.transformer.hf_transformer import HfTransformer
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+
+
+def _hf_checkpoint() -> HfCheckpoint.Config:
+    """Return what Hugging Face calls Qwen3's and Qwen3-MoE's weights."""
+    return HfCheckpoint.Config(
+        model_types=["qwen3", "qwen3_moe"],
+        weight_names={
+            "proj_in": "embed_tokens",
+            r"proj_out\.0": "norm",
+            r"proj_out\.1": "lm_head",
+            r"blocks\.(\d+)\.norm1": r"layers.\1.input_layernorm",
+            r"blocks\.(\d+)\.norm2": r"layers.\1.post_attention_layernorm",
+            r"blocks\.(\d+)\.attn\.proj_qkv": [
+                r"layers.\1.self_attn.q_proj",
+                r"layers.\1.self_attn.k_proj",
+                r"layers.\1.self_attn.v_proj",
+            ],
+            r"blocks\.(\d+)\.attn\.proj_out": r"layers.\1.self_attn.o_proj",
+            r"blocks\.(\d+)\.attn\.norm_([qk])": r"layers.\1.self_attn.\2_norm",
+            r"blocks\.(\d+)\.ffn\.router\.gate": r"layers.\1.mlp.gate",
+            r"blocks\.(\d+)\.ffn(\.experts\.\d+)?\.up_proj": [
+                r"layers.\1.mlp\2.gate_proj",
+                r"layers.\1.mlp\2.up_proj",
+            ],
+            r"blocks\.(\d+)\.ffn(\.experts\.\d+)?\.down_proj": r"layers.\1.mlp\2.down_proj",
+        },
+    )
 
 
 class Qwen3(HfTransformer):
@@ -81,38 +108,10 @@ class Qwen3(HfTransformer):
         ``proj_out``; its embedding states the vocabulary, as ``channels_in``.
         """
 
-        hf_types: ClassVar[tuple[str, ...]] = ("qwen3", "qwen3_moe")
-        hf_names: ClassVar[tuple[HfName, ...]] = (
-            HfName(r"proj_in", "{}embed_tokens"),
-            HfName(r"proj_out\.0", "{}norm"),
-            HfName(r"proj_out\.1", "lm_head"),
-            HfName(r"blocks\.(\d+)\.norm1", r"{}layers.\1.input_layernorm"),
-            HfName(r"blocks\.(\d+)\.norm2", r"{}layers.\1.post_attention_layernorm"),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_qkv",
-                (
-                    r"{}layers.\1.self_attn.q_proj",
-                    r"{}layers.\1.self_attn.k_proj",
-                    r"{}layers.\1.self_attn.v_proj",
-                ),
-            ),
-            HfName(r"blocks\.(\d+)\.attn\.proj_out", r"{}layers.\1.self_attn.o_proj"),
-            HfName(
-                r"blocks\.(\d+)\.attn\.norm_([qk])",
-                r"{}layers.\1.self_attn.\2_norm",
-            ),
-            HfName(r"blocks\.(\d+)\.ffn\.router\.gate", r"{}layers.\1.mlp.gate"),
-            HfName(
-                r"blocks\.(\d+)\.ffn(\.experts\.\d+)?\.up_proj",
-                (r"{}layers.\1.mlp\2.gate_proj", r"{}layers.\1.mlp\2.up_proj"),
-            ),
-            HfName(
-                r"blocks\.(\d+)\.ffn(\.experts\.\d+)?\.down_proj",
-                r"{}layers.\1.mlp\2.down_proj",
-            ),
-        )
-
         _: KW_ONLY
+
+        hf: HfCheckpoint.Config = field(default_factory=_hf_checkpoint)
+        """Its checkpoints' ``model_type``s and weight names."""
 
         num_layers: int = 28
         """Blocks in the stack. Qwen3-0.6B's."""

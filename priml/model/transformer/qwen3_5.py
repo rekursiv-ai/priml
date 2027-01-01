@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Self, override
+from typing import TYPE_CHECKING, Self, override
 
 import math
 
@@ -26,11 +26,11 @@ from priml.model.custom_types import (
     stream,
 )
 from priml.model.embedding import Embedding
+from priml.model.hf_checkpoint import HfCheckpoint
 from priml.model.init import log_uniform
 from priml.model.linear import Linear
 from priml.model.norm import CenteredRMSNorm, RMSNormGated
 from priml.model.special import TiedLinear
-from priml.model.state_dict import HfName
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.hf_transformer import HfTransformer
@@ -42,79 +42,51 @@ if TYPE_CHECKING:
     from priml.model.init import InitFn
 
 
+def _hf_checkpoint() -> HfCheckpoint.Config:
+    """Return what Hugging Face calls Qwen3.5's weights."""
+    return HfCheckpoint.Config(
+        model_types=["qwen3_5", "qwen3_5_text"],
+        weight_names={
+            "proj_in": "embed_tokens",
+            "norm": "norm",
+            "proj_out": "lm_head",
+            r"blocks\.(\d+)\.norm1": r"layers.\1.input_layernorm",
+            r"blocks\.(\d+)\.norm2": r"layers.\1.post_attention_layernorm",
+            r"blocks\.(\d+)\.ffn\.up_proj": [
+                r"layers.\1.mlp.gate_proj",
+                r"layers.\1.mlp.up_proj",
+            ],
+            r"blocks\.(\d+)\.ffn\.down_proj": r"layers.\1.mlp.down_proj",
+            r"blocks\.(\d+)\.GatedDeltaNet\.proj_qkvz": [
+                r"layers.\1.linear_attn.in_proj_qkv",
+                r"layers.\1.linear_attn.in_proj_z",
+            ],
+            r"blocks\.(\d+)\.GatedDeltaNet\.proj_ba": [
+                r"layers.\1.linear_attn.in_proj_b",
+                r"layers.\1.linear_attn.in_proj_a",
+            ],
+            r"blocks\.(\d+)\.GatedDeltaNet\.proj_(qkv|z|b|a)": r"layers.\1.linear_attn.in_proj_\2",
+            r"blocks\.(\d+)\.GatedDeltaNet\.proj_out": r"layers.\1.linear_attn.out_proj",
+            r"blocks\.(\d+)\.GatedDeltaNet\.(A_log|dt_bias|conv1d|norm)": r"layers.\1.linear_attn.\2",
+            r"blocks\.(\d+)\.GatedAttention\.proj_qkv": [
+                r"layers.\1.self_attn.q_proj",
+                r"layers.\1.self_attn.k_proj",
+                r"layers.\1.self_attn.v_proj",
+            ],
+            r"blocks\.(\d+)\.GatedAttention\.proj_([qkv])": r"layers.\1.self_attn.\2_proj",
+            r"blocks\.(\d+)\.GatedAttention\.proj_out": r"layers.\1.self_attn.o_proj",
+            r"blocks\.(\d+)\.GatedAttention\.norm_([qk])": r"layers.\1.self_attn.\2_norm",
+        },
+        prefix="model.language_model.",
+    )
+
+
 class Qwen35(HfTransformer):
     """Compose a text backbone and language-model head from native blocks."""
 
     class Config(Makes2["Qwen35"], HfTransformer.Config):
-        hf_types: ClassVar[tuple[str, ...]] = ("qwen3_5", "qwen3_5_text")
-        hf_names: ClassVar[tuple[HfName, ...]] = (
-            HfName(r"proj_in", "{}embed_tokens"),
-            HfName(r"norm", "{}norm"),
-            HfName(r"proj_out", "lm_head"),
-            HfName(r"blocks\.(\d+)\.norm1", r"{}layers.\1.input_layernorm"),
-            HfName(r"blocks\.(\d+)\.norm2", r"{}layers.\1.post_attention_layernorm"),
-            HfName(
-                r"blocks\.(\d+)\.ffn\.up_proj",
-                (r"{}layers.\1.mlp.gate_proj", r"{}layers.\1.mlp.up_proj"),
-            ),
-            HfName(r"blocks\.(\d+)\.ffn\.down_proj", r"{}layers.\1.mlp.down_proj"),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_qkvz",
-                (
-                    r"{}layers.\1.linear_attn.in_proj_qkv",
-                    r"{}layers.\1.linear_attn.in_proj_z",
-                ),
-                GatedDeltaNet,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_ba",
-                (
-                    r"{}layers.\1.linear_attn.in_proj_b",
-                    r"{}layers.\1.linear_attn.in_proj_a",
-                ),
-                GatedDeltaNet,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_(qkv|z|b|a)",
-                r"{}layers.\1.linear_attn.in_proj_\2",
-                GatedDeltaNet,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_out",
-                r"{}layers.\1.linear_attn.out_proj",
-                GatedDeltaNet,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.(A_log|dt_bias|conv1d|norm)",
-                r"{}layers.\1.linear_attn.\2",
-                GatedDeltaNet,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_qkv",
-                (
-                    r"{}layers.\1.self_attn.q_proj",
-                    r"{}layers.\1.self_attn.k_proj",
-                    r"{}layers.\1.self_attn.v_proj",
-                ),
-                GatedAttention,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_([qkv])",
-                r"{}layers.\1.self_attn.\2_proj",
-                GatedAttention,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_out",
-                r"{}layers.\1.self_attn.o_proj",
-                GatedAttention,
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.norm_([qk])",
-                r"{}layers.\1.self_attn.\2_norm",
-                GatedAttention,
-            ),
-        )
-        hf_prefix: ClassVar[str] = "model.language_model."
+        hf: HfCheckpoint.Config = field(default_factory=_hf_checkpoint)
+        """Its checkpoints' ``model_type``s and weight names."""
 
         norm: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
         """Final hidden-state normalization, before the language-model head."""

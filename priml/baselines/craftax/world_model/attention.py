@@ -55,7 +55,7 @@ class VarlenAttention(AttentionProjections):
     """Causal self-attention within packed segments, with built-in GQA.
 
     Parameters match priml's ``Attention`` one for one, so its weight
-    remapping (``qwen3.remap_hf_state_dict``) applies unchanged. Keys and values
+    remapping (``HfCheckpoint.remap``) applies unchanged. Keys and values
     stay at ``num_heads_kv`` heads; the kernel does the grouping.
 
     Attributes:

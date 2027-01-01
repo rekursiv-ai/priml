@@ -110,17 +110,6 @@ class Linear(nn.Linear):
                 call_init(self._init_bias, self.bias, depth_index=self.depth_index)
 
 
-def scaled_linear(
-    input: Tensor,
-    weight: Tensor,
-    bias: Tensor | None = None,
-    *,
-    scale: float,
-) -> Tensor:
-    """Return ``linear(input, weight, bias) * scale``, a ``Linear.linear_fn``."""
-    return functional.linear(input, weight, bias) * scale
-
-
 class EnsembleLinear(nn.Module):
     """Linear with ensemble dim for per-head orthogonalization.
 

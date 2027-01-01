@@ -51,6 +51,9 @@ class SoftCap(nn.Module):
         cap: float = 15.0
         """Bound the output is squashed into, in both directions."""
 
+        scale: float = 1.0
+        """Multiplies the projection's output before the cap, in its own dtype."""
+
         inner: Makeable[TensorModule] = field(default_factory=Linear.Config)
         """The projection being bounded."""
 
@@ -89,12 +92,15 @@ class SoftCap(nn.Module):
         super().__init__()
         if not math.isfinite(config.cap) or config.cap <= 0:
             raise ValueError(f"cap must be finite and positive; got {config.cap}.")
+        if not math.isfinite(config.scale) or config.scale <= 0:
+            raise ValueError(f"scale must be finite and positive; got {config.scale}.")
         # An integer cast is not differentiable, so it returns a leaf and the
         # wrapped projection stops receiving gradient while still emitting
         # plausible forward values.
         if config.dtype is not None and not config.dtype.is_floating_point:
             raise ValueError(f"dtype must be floating point; got {config.dtype}.")
         self.cap = config.cap
+        self.scale = config.scale
         self.dtype = config.dtype
         self.inner = config.inner.make()
 
@@ -104,9 +110,22 @@ class SoftCap(nn.Module):
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        # Forwarded, not dropped: the wrapper claims the ``TensorModule`` call
-        # contract, so every named message must still reach the inner module.
+        """Return the projection of ``x``, scaled and capped."""
+        return softcap(self.projected(x, **kwargs), self.cap)
+
+    def projected(self, x: Tensor, **kwargs: object) -> Tensor:
+        """Project ``x``, scaled and cast but not yet capped.
+
+        Args:
+          x: The projection's input.
+          **kwargs: Messages, each forwarded to the projection: the wrapper claims the
+            ``TensorModule`` call contract.
+
+        Returns:
+          output: What the cap bounds.
+
+        """
         out = self.inner(x, **kwargs)
-        if self.dtype is not None:
-            out = out.to(self.dtype)
-        return softcap(out, self.cap)
+        if self.scale != 1:
+            out = out * self.scale
+        return out if self.dtype is None else out.to(self.dtype)

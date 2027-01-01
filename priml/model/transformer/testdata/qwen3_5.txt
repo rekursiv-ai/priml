@@ -173,5 +173,40 @@ Qwen35.Config(
             linear_fn=<built-in function linear>,
             shard=None
         ),
+        hf=HfCheckpoint.Config(
+            model_types=['qwen3_5', 'qwen3_5_text'],
+            weight_names={   'proj_in': 'embed_tokens',
+                'norm': 'norm',
+                'proj_out': 'lm_head',
+                'blocks\\.(\\d+)\\.norm1': 'layers.\\1.input_layernorm',
+                'blocks\\.(\\d+)\\.norm2': 'layers.\\1.post_attention_layernorm',
+                'blocks\\.(\\d+)\\.ffn\\.up_proj': [
+                    'layers.\\1.mlp.gate_proj',
+                    'layers.\\1.mlp.up_proj'
+                ],
+                'blocks\\.(\\d+)\\.ffn\\.down_proj': 'layers.\\1.mlp.down_proj',
+                'blocks\\.(\\d+)\\.GatedDeltaNet\\.proj_qkvz': [
+                    'layers.\\1.linear_attn.in_proj_qkv',
+                    'layers.\\1.linear_attn.in_proj_z'
+                ],
+                'blocks\\.(\\d+)\\.GatedDeltaNet\\.proj_ba': [
+                    'layers.\\1.linear_attn.in_proj_b',
+                    'layers.\\1.linear_attn.in_proj_a'
+                ],
+                'blocks\\.(\\d+)\\.GatedDeltaNet\\.proj_(qkv|z|b|a)': 'layers.\\1.linear_attn.in_proj_\\2',
+                'blocks\\.(\\d+)\\.GatedDeltaNet\\.proj_out': 'layers.\\1.linear_attn.out_proj',
+                'blocks\\.(\\d+)\\.GatedDeltaNet\\.(A_log|dt_bias|conv1d|norm)': 'layers.\\1.linear_attn.\\2',
+                'blocks\\.(\\d+)\\.GatedAttention\\.proj_qkv': [
+                    'layers.\\1.self_attn.q_proj',
+                    'layers.\\1.self_attn.k_proj',
+                    'layers.\\1.self_attn.v_proj'
+                ],
+                'blocks\\.(\\d+)\\.GatedAttention\\.proj_([qkv])': 'layers.\\1.self_attn.\\2_proj',
+                'blocks\\.(\\d+)\\.GatedAttention\\.proj_out': 'layers.\\1.self_attn.o_proj',
+                'blocks\\.(\\d+)\\.GatedAttention\\.norm_([qk])': 'layers.\\1.self_attn.\\2_norm'},
+            stacked=[],
+            sharded=[],
+            prefix='model.language_model.'
+        ),
         norm=CenteredRMSNorm.Config(channels_in=16, channels_out=16, eps=1e-06)
     )

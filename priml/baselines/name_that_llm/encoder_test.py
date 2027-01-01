@@ -29,7 +29,6 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE, rotate_activation_dtype
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3
@@ -223,7 +222,8 @@ def test_native_qwen_replays_pooled_states_at_every_precision(
     )
     with host_agnostic_numerics():
         model = tiny_checkpoint.make()._load_model(dtype)
-    loaded = remap_hf_state_dict(_checkpoint_state(), Qwen3.Config.from_hf(metadata))
+    native_config = Qwen3.Config.from_hf(metadata)
+    loaded = native_config.hf.make().remap(_checkpoint_state(), native_config)
     expected = {name: value.to(dtype) for name, value in loaded.items()}
     assert mismatches(expected, actual=model.state_dict()) == []
     mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 1, 0], [1, 1, 0, 0, 0]])

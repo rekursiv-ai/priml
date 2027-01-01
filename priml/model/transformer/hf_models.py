@@ -31,4 +31,7 @@ def hf_model(hf_config: Mapping[str, object]) -> type[HfTransformer] | None:
 
     """
     kind = hf_config.get("model_type")
-    return next((model for model in HF_MODELS if kind in model.Config.hf_types), None)
+    return next(
+        (model for model in HF_MODELS if kind in model.Config().hf.model_types),
+        None,
+    )

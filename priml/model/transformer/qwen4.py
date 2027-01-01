@@ -17,9 +17,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Final, Self, cast, override
-
-import math
+from typing import TYPE_CHECKING, Self, cast, override
 
 from configgle import Makeable, Makes, Makes2, traverse
 from torch import Tensor, nn
@@ -43,6 +41,7 @@ from priml.model.custom_types import (
     stream,
 )
 from priml.model.embedding import Embedding
+from priml.model.hf_checkpoint import HfCheckpoint
 from priml.model.hyper_connection import (
     HyperConnectionBlock,
     HyperConnectionInjector,
@@ -55,7 +54,6 @@ from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import CenteredRMSNorm, GroupedCenteredRMSNorm, RMSNormGated
 from priml.model.ple import HashedNgramEmbedding, PerLayerEmbedding
 from priml.model.special import TiedLinear
-from priml.model.state_dict import HfName, HfTensor
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.hf_transformer import HfTransformer
 from priml.model.transformer.qwen3_5 import (
@@ -73,44 +71,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from priml.model.init import InitFn
-
-
-_LAYER: Final = (
-    *(
-        (rf"{mixer}\.{native}", f"{hf}.{name}")
-        for mixer, hf in (
-            ("mix_attn", "attn_hyper_connection"),
-            ("mix_ffn", "mlp_hyper_connection"),
-        )
-        for native, name in (
-            ("norm", "hc_norm"),
-            ("proj_down", "input_mix_weight_down"),
-            ("proj_up", "input_mix_weight_up"),
-            ("proj_inject", "block_inject_weight"),
-        )
-    ),
-    (r"attn\.attn\.proj_([qkv])", r"self_attn.\2_proj"),
-    (r"attn\.attn\.proj_out", "self_attn.o_proj"),
-    (r"attn\.attn\.norm_([qk])", r"self_attn.\2_norm"),
-    (r"attn\.indexer\.proj_qk", "self_attn.indexer.index_qk_proj"),
-    (r"attn\.indexer\.norm_([qk])", r"self_attn.indexer.\2_layernorm"),
-    (r"attn\.proj_(qkv|z|b|a)", r"linear_attn.in_proj_\2"),
-    (r"attn\.proj_out", "linear_attn.out_proj"),
-    (r"attn\.(A_log|dt_bias|conv1d|norm)", r"linear_attn.\2"),
-    (r"ffn\.router\.gate", "mlp.gate"),
-    (r"ffn\.shared_gate", "mlp.shared_expert_gate"),
-    (r"ffn\.shared_experts\.0\.down_proj", "mlp.shared_expert.down_proj"),
-    (r"ffn\.experts\.\d+\.up_proj", "mlp.experts.gate_up_proj"),
-    (r"ffn\.experts\.\d+\.down_proj", "mlp.experts.down_proj"),
-    (r"ple\.ngram\.table", "ple.ple_embedding.ngram_embedding"),
-    (r"ple\.ngram\.layer_multipliers", "ple.ple_embedding.layer_multipliers"),
-    (r"ple\.ngram\.head_sizes", "ple.ple_embedding.ngram_heads_vocab_sizes"),
-    (r"ple\.ngram\.head_offsets", "ple.ple_embedding.ngram_heads_offsets"),
-    (r"ple\.conv\.conv", "ple.conv1d"),
-    (r"ple\.proj_(key|value)", r"ple.\2_proj"),
-    (r"ple\.norm_(key|query|conv)", r"ple.norm_\2"),
-)
-"""A layer's native names below ``blocks.N.`` and Hugging Face's below ``layers.N.``."""
 
 
 class Qwen4Block(HyperConnectionBlock):
@@ -339,6 +299,52 @@ class Qwen4Block(HyperConnectionBlock):
             return self
 
 
+def _hf_checkpoint() -> HfCheckpoint.Config:
+    """Return what Hugging Face calls Qwen4's weights."""
+    return HfCheckpoint.Config(
+        model_types=["qwen4_moe", "qwen4_moe_text"],
+        weight_names={
+            "proj_in": "embed_tokens",
+            "proj_out": "lm_head",
+            r"norm\.norm": "hyper_connection_mixer.hc_norm",
+            r"norm\.proj_(down|up)": r"hyper_connection_mixer.input_mix_weight_\1",
+            r"blocks\.(\d+)\.mix_attn\.norm": r"layers.\1.attn_hyper_connection.hc_norm",
+            r"blocks\.(\d+)\.mix_attn\.proj_(down|up)": r"layers.\1.attn_hyper_connection.input_mix_weight_\2",
+            r"blocks\.(\d+)\.mix_attn\.proj_inject": r"layers.\1.attn_hyper_connection.block_inject_weight",
+            r"blocks\.(\d+)\.mix_ffn\.norm": r"layers.\1.mlp_hyper_connection.hc_norm",
+            r"blocks\.(\d+)\.mix_ffn\.proj_(down|up)": r"layers.\1.mlp_hyper_connection.input_mix_weight_\2",
+            r"blocks\.(\d+)\.mix_ffn\.proj_inject": r"layers.\1.mlp_hyper_connection.block_inject_weight",
+            r"blocks\.(\d+)\.attn\.attn\.proj_([qkv])": r"layers.\1.self_attn.\2_proj",
+            r"blocks\.(\d+)\.attn\.attn\.proj_out": r"layers.\1.self_attn.o_proj",
+            r"blocks\.(\d+)\.attn\.attn\.norm_([qk])": r"layers.\1.self_attn.\2_norm",
+            r"blocks\.(\d+)\.attn\.indexer\.proj_qk": r"layers.\1.self_attn.indexer.index_qk_proj",
+            r"blocks\.(\d+)\.attn\.indexer\.norm_([qk])": r"layers.\1.self_attn.indexer.\2_layernorm",
+            r"blocks\.(\d+)\.attn\.proj_(qkv|z|b|a)": r"layers.\1.linear_attn.in_proj_\2",
+            r"blocks\.(\d+)\.attn\.proj_out": r"layers.\1.linear_attn.out_proj",
+            r"blocks\.(\d+)\.attn\.(A_log|dt_bias|conv1d|norm)": r"layers.\1.linear_attn.\2",
+            r"blocks\.(\d+)\.ffn\.router\.gate": r"layers.\1.mlp.gate",
+            r"blocks\.(\d+)\.ffn\.shared_gate": r"layers.\1.mlp.shared_expert_gate",
+            r"blocks\.(\d+)\.ffn\.shared_experts\.0\.up_proj": [
+                r"layers.\1.mlp.shared_expert.gate_proj",
+                r"layers.\1.mlp.shared_expert.up_proj",
+            ],
+            r"blocks\.(\d+)\.ffn\.shared_experts\.0\.down_proj": r"layers.\1.mlp.shared_expert.down_proj",
+            r"blocks\.(\d+)\.ffn\.experts\.\d+\.up_proj": r"layers.\1.mlp.experts.gate_up_proj",
+            r"blocks\.(\d+)\.ffn\.experts\.\d+\.down_proj": r"layers.\1.mlp.experts.down_proj",
+            r"blocks\.(\d+)\.ple\.ngram\.table": r"layers.\1.ple.ple_embedding.ngram_embedding",
+            r"blocks\.(\d+)\.ple\.ngram\.layer_multipliers": r"layers.\1.ple.ple_embedding.layer_multipliers",
+            r"blocks\.(\d+)\.ple\.ngram\.head_sizes": r"layers.\1.ple.ple_embedding.ngram_heads_vocab_sizes",
+            r"blocks\.(\d+)\.ple\.ngram\.head_offsets": r"layers.\1.ple.ple_embedding.ngram_heads_offsets",
+            r"blocks\.(\d+)\.ple\.conv\.conv": r"layers.\1.ple.conv1d",
+            r"blocks\.(\d+)\.ple\.proj_(key|value)": r"layers.\1.ple.\2_proj",
+            r"blocks\.(\d+)\.ple\.norm_(key|query|conv)": r"layers.\1.ple.norm_\2",
+        },
+        stacked=[r"\.mlp\.experts\."],
+        sharded=[r"\.ngram_embedding$"],
+        prefix="model.language_model.",
+    )
+
+
 class Qwen4(HfTransformer):
     """A stack of hyper-connection blocks, an embedding, and a mixer before the head."""
 
@@ -349,32 +355,8 @@ class Qwen4(HfTransformer):
         sizes the embedding's rows and bounds the n-gram hashes too.
         """
 
-        hf_types: ClassVar[tuple[str, ...]] = ("qwen4_moe", "qwen4_moe_text")
-        hf_names: ClassVar[tuple[HfName, ...]] = (
-            HfName(r"proj_in", "{}embed_tokens"),
-            HfName(r"proj_out", "lm_head"),
-            HfName(r"norm\.norm", "{}hyper_connection_mixer.hc_norm"),
-            HfName(
-                r"norm\.proj_(down|up)",
-                r"{}hyper_connection_mixer.input_mix_weight_\1",
-            ),
-            *(
-                HfName(
-                    rf"blocks\.(\d+)\.{native}",
-                    rf"{{}}layers.\1.{hf}",
-                    stacked=".experts." in hf,
-                )
-                for native, hf in _LAYER
-            ),
-            HfName(
-                r"blocks\.(\d+)\.ffn\.shared_experts\.0\.up_proj",
-                (
-                    r"{}layers.\1.mlp.shared_expert.gate_proj",
-                    r"{}layers.\1.mlp.shared_expert.up_proj",
-                ),
-            ),
-        )
-        hf_prefix: ClassVar[str] = "model.language_model."
+        hf: HfCheckpoint.Config = field(default_factory=_hf_checkpoint)
+        """Its checkpoints' ``model_type``s and weight names."""
 
         proj_in: Makeable[TensorModule] | None = field(
             default_factory=lambda: Embedding.Config(
@@ -510,51 +492,6 @@ class Qwen4(HfTransformer):
                 for index, kind in enumerate(qwen35_layer_types(config, count=count))
             ]
             return result
-
-        @override
-        def joined_hf_state(self, state: Mapping[str, Tensor]) -> dict[str, Tensor]:
-            """Return the tensors, each n-gram table joined from its files' chunks."""
-            joined = dict[str, Tensor]()
-            chunks = dict[str, dict[int, Tensor]]()
-            for name, tensor in state.items():
-                table, _, index = name.removesuffix(".weight").partition(".shard_")
-                if index:
-                    chunks.setdefault(f"{table}.weight", {})[int(index)] = tensor
-                else:
-                    joined[name] = tensor
-            for name, parts in chunks.items():
-                joined[name] = torch.cat([parts[index] for index in sorted(parts)])
-            return joined
-
-        @override
-        def split_hf_tensors(self, tensors: list[HfTensor]) -> list[HfTensor]:
-            """Return the tensors, each n-gram table in the chunks its files hold."""
-            split: list[HfTensor] = []
-            for tensor in tensors:
-                if not tensor.name.endswith(".ngram_embedding.weight"):
-                    split.append(tensor)
-                    continue
-                assert isinstance(self.block, list)
-                block = self.block[int(tensor.natives[0].split(".")[1])]
-                assert isinstance(block, HyperConnectionBlock.Config)
-                assert isinstance(block.ple, PerLayerEmbedding.Config)
-                assert isinstance(block.ple.ngram, HashedNgramEmbedding.Config)
-                rows, width = tensor.shape
-                size = math.ceil(rows / block.ple.ngram.table_shards)
-                for index, start in enumerate(range(0, rows, size)):
-                    shape = (min(size, rows - start), width)
-                    split.append(
-                        tensor._replace(
-                            name=tensor.name.replace(
-                                ".weight",
-                                f".shard_{index}.weight",
-                            ),
-                            rows=slice(start, start + shape[0]),
-                            shape=shape,
-                            native_shape=shape,
-                        ),
-                    )
-            return split
 
         @override
         def finalize(self) -> Self:

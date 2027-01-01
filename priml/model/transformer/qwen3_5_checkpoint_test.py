@@ -25,11 +25,6 @@ from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.custom_types import has_weight
 from priml.model.linear import Linear
-from priml.model.state_dict import (
-    export_hf_plan,
-    export_hf_state_dict,
-    remap_hf_state_dict,
-)
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
 from priml.optimizers.composite import CompositeOptimizer
@@ -392,7 +387,7 @@ def test_reference_weights_load_strictly() -> None:
     reference = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config))
     native = Qwen35.Config.from_hf(config)
     state = reference.state_dict()
-    mapped = remap_hf_state_dict(state, native)
+    mapped = native.hf.make().remap(state, native)
     # A tensor stored whole is the checkpoint's own, uncopied.
     assert mapped["proj_in.weight"] is state["model.embed_tokens.weight"]
     model = native.make()
@@ -406,8 +401,9 @@ def test_missing_head_is_not_discarded() -> None:
     reference = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config))
     state = reference.state_dict()
     del state["lm_head.weight"]
+    native_config = Qwen35.Config.from_hf(config)
     with pytest.raises(ValueError, match="lm_head"):
-        remap_hf_state_dict(state, Qwen35.Config.from_hf(config), non_text="discard")
+        native_config.hf.make().remap(state, native_config, non_text="discard")
 
 
 @pytest.mark.parametrize(
@@ -435,8 +431,9 @@ def test_rejects_incomplete_or_malformed_text_weights(
         state[name] = state[name][1:]
     else:
         state[name] = state[name].to(torch.int32)
+    native_config = Qwen35.Config.from_hf(config)
     with pytest.raises(ValueError, match=match):
-        remap_hf_state_dict(state, Qwen35.Config.from_hf(config))
+        native_config.hf.make().remap(state, native_config)
 
 
 def test_conditional_namespace_and_explicit_nontext_policy() -> None:
@@ -452,12 +449,12 @@ def test_conditional_namespace_and_explicit_nontext_policy() -> None:
     state["model.mtp.extra.weight"] = torch.zeros(2, 3)
     native_config = Qwen35.Config.from_hf(config)
     with pytest.raises(ValueError, match="Unexpected"):
-        remap_hf_state_dict(state, native_config)
-    mapped = remap_hf_state_dict(state, native_config, non_text="discard")
+        native_config.hf.make().remap(state, native_config)
+    mapped = native_config.hf.make().remap(state, native_config, non_text="discard")
     assert torch.equal(mapped["proj_out.weight"], state["lm_head.weight"])
     state["model.language_model.extra.weight"] = torch.zeros(1)
     with pytest.raises(ValueError, match="extra"):
-        remap_hf_state_dict(state, native_config, non_text="discard")
+        native_config.hf.make().remap(state, native_config, non_text="discard")
 
 
 def test_local_text_loading_preserves_parameters_and_logits(tmp_path: Path) -> None:
@@ -467,7 +464,9 @@ def test_local_text_loading_preserves_parameters_and_logits(tmp_path: Path) -> N
     torch.save(reference.state_dict(), tmp_path / "pytorch_model.bin")
     native_config = Qwen35.Config.from_hf(config)
     expected = native_config.make()
-    expected.load_state_dict(remap_hf_state_dict(reference.state_dict(), native_config))
+    expected.load_state_dict(
+        native_config.hf.make().remap(reference.state_dict(), native_config),
+    )
     loaded = Qwen35.load(tmp_path)
     torch.testing.assert_close(
         loaded.state_dict(),
@@ -483,10 +482,11 @@ def test_local_text_loading_preserves_parameters_and_logits(tmp_path: Path) -> N
 def test_rejects_an_unknown_non_text_policy() -> None:
     config = hf_config()
     reference = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config))
+    native_config = Qwen35.Config.from_hf(config)
     with pytest.raises(ValueError, match="Unsupported non_text policy") as error:
-        remap_hf_state_dict(
+        native_config.hf.make().remap(
             reference.state_dict(),
-            Qwen35.Config.from_hf(config),
+            native_config,
             non_text="keep",
         )
     assert str(error.value) == "Unsupported non_text policy: 'keep'."
@@ -500,8 +500,9 @@ def test_rejects_zero_or_two_text_embedding_namespaces(mutation: str) -> None:
         del state["model.embed_tokens.weight"]
     else:
         state["embed_tokens.weight"] = state["model.embed_tokens.weight"]
+    native_config = Qwen35.Config.from_hf(config)
     with pytest.raises(ValueError, match=r"exactly one embed_tokens\.weight") as error:
-        remap_hf_state_dict(state, Qwen35.Config.from_hf(config))
+        native_config.hf.make().remap(state, native_config)
     assert str(error.value) == "The checkpoint needs exactly one embed_tokens.weight."
 
 
@@ -512,7 +513,7 @@ def test_rejects_an_injected_block_that_is_not_a_transformer_block() -> None:
     assert isinstance(native_config.block, list)
     native_config.block[0] = _CustomBlock.Config()
     with pytest.raises(ValueError, match=r"Qwen35 has no blocks\.0\.ffn\.weight"):
-        remap_hf_state_dict(state, native_config)
+        native_config.hf.make().remap(state, native_config)
 
 
 def test_rejects_a_top_level_parameter_without_an_hf_counterpart() -> None:
@@ -523,7 +524,7 @@ def test_rejects_a_top_level_parameter_without_an_hf_counterpart() -> None:
     assert isinstance(native_config.proj_out, Linear.Config)
     native_config.proj_out.bias = True
     with pytest.raises(ValueError, match=r"^Missing checkpoint weight: lm_head\.bias"):
-        remap_hf_state_dict(state, native_config)
+        native_config.hf.make().remap(state, native_config)
 
 
 def test_rejects_an_injected_attention_without_an_hf_counterpart() -> None:
@@ -542,7 +543,7 @@ def test_rejects_an_injected_attention_without_an_hf_counterpart() -> None:
         ValueError,
         match=r"Qwen35 has no blocks\.1\.attn\.proj_qkv\.weight",
     ):
-        remap_hf_state_dict(state, native_config)
+        native_config.hf.make().remap(state, native_config)
 
 
 def test_rejects_an_attention_parameter_hugging_face_does_not_have() -> None:
@@ -557,7 +558,7 @@ def test_rejects_an_attention_parameter_hugging_face_does_not_have() -> None:
     extra.update(block.attn)
     block.attn = extra
     with pytest.raises(ValueError, match=r"Qwen35 has no blocks\.1\.attn\.extra"):
-        remap_hf_state_dict(state, native_config)
+        native_config.hf.make().remap(state, native_config)
 
 
 class _ExtraGatedAttention(GatedAttention):
@@ -580,7 +581,7 @@ def test_tied_head_on_a_different_device_is_rejected() -> None:
         head = state["lm_head.weight"]
         state["lm_head.weight"] = head.to("meta")
         with pytest.raises(ValueError, match="device") as error:
-            remap_hf_state_dict(state, native_config)
+            native_config.hf.make().remap(state, native_config)
         assert (
             str(error.value) == "Tied lm_head.weight must match the embedding device."
         )
@@ -616,27 +617,30 @@ def test_tied_head_alias_must_match_the_embedding() -> None:
     reference = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config))
     state = reference.state_dict()
     native_config = Qwen35.Config.from_hf(config)
-    mapped = remap_hf_state_dict(state, native_config)
+    mapped = native_config.hf.make().remap(state, native_config)
     native_config.make().load_state_dict(mapped, strict=True)
     assert "proj_out.weight" not in mapped
     state["lm_head.weight"] = state["lm_head.weight"] + 1
     with pytest.raises(ValueError, match="Tied") as error:
-        remap_hf_state_dict(state, native_config)
+        native_config.hf.make().remap(state, native_config)
     assert str(error.value) == "Tied lm_head.weight differs from the embedding weight."
     state["lm_head.weight"] = state["model.embed_tokens.weight"].double()
     with pytest.raises(ValueError, match="dtype") as error:
-        remap_hf_state_dict(state, native_config)
+        native_config.hf.make().remap(state, native_config)
     assert str(error.value) == "Tied lm_head.weight must match the embedding dtype."
     del state["lm_head.weight"]
-    native_config.make().load_state_dict(remap_hf_state_dict(state, native_config))
+    native_config.make().load_state_dict(
+        native_config.hf.make().remap(state, native_config),
+    )
 
 
 def test_export_is_the_inverse_of_remap() -> None:
     """Recover every native weight after exporting and remapping it."""
     native_config = Qwen35.Config.from_hf(hf_config())
     model = native_config.make()
-    exported = export_hf_state_dict(model.state_dict(), native_config, prefix="model.")
-    remapped = remap_hf_state_dict(exported, native_config)
+    native_config.hf.prefix = "model."
+    exported = native_config.hf.make().export(model.state_dict(), native_config)
+    remapped = native_config.hf.make().remap(exported, native_config)
     expected = model.state_dict()
     assert set(remapped) == set(expected)
     for name, value in expected.items():
@@ -648,7 +652,8 @@ def test_export_splits_the_fused_gate_up_projection() -> None:
     native_config = Qwen35.Config.from_hf(hf_config())
     model = native_config.make()
     fused = model.state_dict()["blocks.0.ffn.up_proj.weight"]
-    exported = export_hf_state_dict(model.state_dict(), native_config, prefix="model.")
+    native_config.hf.prefix = "model."
+    exported = native_config.hf.make().export(model.state_dict(), native_config)
     half = fused.shape[0] // 2
     assert torch.equal(exported["model.layers.0.mlp.gate_proj.weight"], fused[:half])
     assert torch.equal(exported["model.layers.0.mlp.up_proj.weight"], fused[half:])
@@ -659,8 +664,10 @@ def test_export_plan_names_each_hf_tensor_by_its_native_rows(prefix: str) -> Non
     """Each planned tensor is its native weight's rows, in the export's order."""
     native_config = Qwen35.Config.from_hf(hf_config())
     state = native_config.make().state_dict()
-    exported = export_hf_state_dict(state, native_config, prefix=prefix)
-    plan = export_hf_plan(native_config, prefix=prefix)
+    native_config.hf.prefix = prefix
+    exported = native_config.hf.make().export(state, native_config)
+    native_config.hf.prefix = prefix
+    plan = native_config.hf.make().plan(native_config)
     assert [tensor.name for tensor in plan] == list(exported)
     for tensor in plan:
         assert torch.equal(tensor.read(state), exported[tensor.name]), tensor.name
@@ -692,14 +699,15 @@ def test_fused_projections_load_the_checkpoint_s_and_export_them() -> None:
             block.attn.proj_ba = Linear.Config()
     models = [native.make().eval() for native in (apart, fused)]
     for model, native in zip(models, (apart, fused), strict=True):
-        model.load_state_dict(remap_hf_state_dict(checkpoint, native))
+        model.load_state_dict(native.hf.make().remap(checkpoint, native))
     tokens = torch.tensor([[1, 2, 3]])
     with torch.no_grad():
         torch.testing.assert_close(models[1](tokens), models[0](tokens))
     names = set(models[1].state_dict())
     assert "blocks.0.attn.proj_qkvz.weight" in names
     assert "blocks.1.attn.proj_qkv.weight" in names
-    exported = export_hf_state_dict(models[1].state_dict(), fused, prefix="model.")
+    fused.hf.prefix = "model."
+    exported = fused.hf.make().export(models[1].state_dict(), fused)
     assert exported.keys() == checkpoint.keys()
     for name, tensor in exported.items():
         assert torch.equal(tensor, checkpoint[name]), name
@@ -711,9 +719,13 @@ def test_export_omits_the_tied_head() -> None:
     config["tie_word_embeddings"] = True
     native_config = Qwen35.Config.from_hf(config)
     model = native_config.make()
-    exported = export_hf_state_dict(model.state_dict(), native_config, prefix="model.")
+    native_config.hf.prefix = "model."
+    exported = native_config.hf.make().export(model.state_dict(), native_config)
     assert "lm_head.weight" not in exported
-    model.load_state_dict(remap_hf_state_dict(exported, native_config), strict=True)
+    model.load_state_dict(
+        native_config.hf.make().remap(exported, native_config),
+        strict=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -742,7 +754,7 @@ def test_export_rejects_incomplete_or_malformed_native_state(
     else:
         state[name] = state[name].to(torch.int32)
     with pytest.raises(ValueError, match=match):
-        export_hf_state_dict(state, native_config)
+        native_config.hf.make().export(state, native_config)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from priml.model.attention.kvcache import alloc_layer_cache
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.qwen3_5_test import _prepared_causal_mask
 from priml.testing.bfb import portable_half_precision
 from priml.testing.qwen3_5 import (
@@ -49,7 +48,7 @@ def test_matching_kernel_model_outputs_and_gradients(dtype: torch.dtype) -> None
     reference = hf_reference(raw_reference, dtype=dtype)
     config = native_qwen35_config()
     native = config.make().to(dtype=dtype)
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
     tokens = torch.arange(15).reshape(3, 5)
     with portable_half_precision():
         expected = hf_logits(reference(tokens, use_cache=False))
@@ -61,7 +60,7 @@ def test_matching_kernel_model_outputs_and_gradients(dtype: torch.dtype) -> None
     for name, parameter in reference.named_parameters():
         assert parameter.grad is not None, name
         reference_gradients[name] = parameter.grad
-    mapped = remap_hf_state_dict(reference_gradients, config)
+    mapped = config.hf.make().remap(reference_gradients, config)
     for name, parameter in native.named_parameters():
         assert parameter.grad is not None, name
         assert torch.equal(parameter.grad, mapped[name]), name
@@ -75,7 +74,7 @@ def test_padding_mask_and_positions_match_reference_prefill() -> None:
     reference = hf_reference(raw_reference)
     config = native_qwen35_config()
     native = config.make()
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
     tokens = torch.tensor([[0, 0, 1, 3, 5], [0, 1, 3, 5, 7], [1, 3, 5, 7, 9]])
     padding = torch.tensor([[0, 0, 1, 1, 1], [0, 1, 1, 1, 1], [1, 1, 1, 1, 1]])
     positions = torch.tensor([[0, 0, 0, 1, 2], [0, 0, 1, 2, 3], [0, 1, 2, 3, 4]])
@@ -99,7 +98,7 @@ def test_padding_mask_and_positions_match_reference_cached_continuation() -> Non
     reference = hf_reference(raw_reference)
     config = native_qwen35_config()
     native = config.make()
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
     reference_cache: object = DynamicCache(config=reference.config)
     native_cache = alloc_layer_cache(native, batch=3, max_seq=5)
     steps = (
@@ -143,7 +142,7 @@ def test_prepared_causal_mask_matches_reference_prefill_and_cached_continuation(
     reference = hf_reference(raw_reference)
     config = native_qwen35_config()
     native = config.make()
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
 
     tokens = torch.arange(15).reshape(3, 5)
     mask = _prepared_causal_mask(batch=3, queries=5, keys=5)
@@ -180,7 +179,7 @@ def test_boolean_prepared_masks_are_rejected_before_prefill_and_cache(
     reference = hf_reference(raw_reference)
     config = native_qwen35_config()
     native = config.make()
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config=config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
 
     boolean = _prepared_causal_mask(batch=3, queries=5, keys=5) == 0
     numeric = boolean.to(torch.float32)

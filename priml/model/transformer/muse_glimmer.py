@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Self, override
+from typing import TYPE_CHECKING, Self, override
 
 from configgle import Makeable, Makes, Makes2
 from torch import Tensor, nn
@@ -34,11 +34,11 @@ from priml.model.custom_types import (
     propagate_attr,
 )
 from priml.model.embedding import Embedding
-from priml.model.linear import Linear, scaled_linear
+from priml.model.hf_checkpoint import HfCheckpoint
+from priml.model.linear import Linear
 from priml.model.norm import CenteredRMSNorm, RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.softcap import SoftCap
-from priml.model.state_dict import HfName
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import DoubleNormBlock
 from priml.model.transformer.hf_transformer import HfTransformer
@@ -214,6 +214,35 @@ class MuseGlimmerBlock(DoubleNormBlock):
             return self
 
 
+def _hf_checkpoint() -> HfCheckpoint.Config:
+    """Return what Hugging Face calls Muse Glimmer's weights."""
+    return HfCheckpoint.Config(
+        model_types=["muse_glimmer", "muse_glimmer_text"],
+        weight_names={
+            "proj_in": "embed_tokens",
+            r"proj_out\.0": "norm",
+            r"proj_out\.1\.inner": "lm_head",
+            r"blocks\.(\d+)\.norm1": r"layers.\1.input_layernorm",
+            r"blocks\.(\d+)\.norm_attn": r"layers.\1.post_attention_layernorm",
+            r"blocks\.(\d+)\.norm2": r"layers.\1.pre_feedforward_layernorm",
+            r"blocks\.(\d+)\.norm_ffn": r"layers.\1.post_feedforward_layernorm",
+            r"blocks\.(\d+)\.attn\.proj_qkv": [
+                r"layers.\1.self_attn.q_proj",
+                r"layers.\1.self_attn.k_proj",
+                r"layers.\1.self_attn.v_proj",
+            ],
+            r"blocks\.(\d+)\.attn\.proj_out": r"layers.\1.self_attn.o_proj",
+            r"blocks\.(\d+)\.attn\.proj_(q|k|v|gate)": r"layers.\1.self_attn.\2_proj",
+            r"blocks\.(\d+)\.ffn\.up_proj": [
+                r"layers.\1.mlp.gate_proj",
+                r"layers.\1.mlp.up_proj",
+            ],
+            r"blocks\.(\d+)\.ffn\.down_proj": r"layers.\1.mlp.down_proj",
+        },
+        prefix="model.language_model.",
+    )
+
+
 class MuseGlimmer(HfTransformer):
     """A stack of doubly normed blocks between a normed embedding and a capped head."""
 
@@ -224,41 +253,8 @@ class MuseGlimmer(HfTransformer):
         sizes the embedding's rows too.
         """
 
-        hf_types: ClassVar[tuple[str, ...]] = ("muse_glimmer", "muse_glimmer_text")
-        hf_names: ClassVar[tuple[HfName, ...]] = (
-            HfName(r"proj_in", "{}embed_tokens"),
-            HfName(r"proj_out\.0", "{}norm"),
-            HfName(r"proj_out\.1\.inner", "lm_head"),
-            HfName(r"blocks\.(\d+)\.norm1", r"{}layers.\1.input_layernorm"),
-            HfName(
-                r"blocks\.(\d+)\.norm_attn",
-                r"{}layers.\1.post_attention_layernorm",
-            ),
-            HfName(r"blocks\.(\d+)\.norm2", r"{}layers.\1.pre_feedforward_layernorm"),
-            HfName(
-                r"blocks\.(\d+)\.norm_ffn",
-                r"{}layers.\1.post_feedforward_layernorm",
-            ),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_qkv",
-                (
-                    r"{}layers.\1.self_attn.q_proj",
-                    r"{}layers.\1.self_attn.k_proj",
-                    r"{}layers.\1.self_attn.v_proj",
-                ),
-            ),
-            HfName(r"blocks\.(\d+)\.attn\.proj_out", r"{}layers.\1.self_attn.o_proj"),
-            HfName(
-                r"blocks\.(\d+)\.attn\.proj_(q|k|v|gate)",
-                r"{}layers.\1.self_attn.\2_proj",
-            ),
-            HfName(
-                r"blocks\.(\d+)\.ffn\.up_proj",
-                (r"{}layers.\1.mlp.gate_proj", r"{}layers.\1.mlp.up_proj"),
-            ),
-            HfName(r"blocks\.(\d+)\.ffn\.down_proj", r"{}layers.\1.mlp.down_proj"),
-        )
-        hf_prefix: ClassVar[str] = "model.language_model."
+        hf: HfCheckpoint.Config = field(default_factory=_hf_checkpoint)
+        """Its checkpoints' ``model_type``s and weight names."""
 
         proj_in: Makeable[TensorModule] | None = field(
             default_factory=lambda: NormedEmbedding.Config(
@@ -274,9 +270,9 @@ class MuseGlimmer(HfTransformer):
                     RMSNorm.Config(eps=1e-5, elementwise_affine=True),
                     SoftCap.Config(
                         cap=20.0,
+                        scale=0.19611613513818404,
                         inner=Linear.Config(
                             init_weight=partial(nn.init.normal_, std=0.02),
-                            linear_fn=partial(scaled_linear, scale=0.19611613513818404),
                         ),
                     ),
                 ],
@@ -338,25 +334,19 @@ class MuseGlimmer(HfTransformer):
             )
             embedding = result.proj_in = NormedEmbedding.Config(init_weight=init)
             embedding.norm = RMSNorm.Config(eps=eps)
-            projection = Linear.Config(init_weight=init)
-            projection.linear_fn = partial(
-                scaled_linear,
-                scale=positive_float_field(
-                    config,
-                    name="output_multiplier",
-                    default=0.19611613513818404,
-                ),
+            head = SoftCap.Config(inner=Linear.Config(init_weight=init))
+            head.scale = positive_float_field(
+                config,
+                name="output_multiplier",
+                default=0.19611613513818404,
             )
-            cap = positive_float_field(
+            head.cap = positive_float_field(
                 config,
                 name="final_logit_softcapping",
                 default=20.0,
             )
             result.proj_out = Sequential.Config(
-                elements=[
-                    RMSNorm.Config(eps=eps, elementwise_affine=True),
-                    SoftCap.Config(cap=cap, inner=projection),
-                ],
+                elements=[RMSNorm.Config(eps=eps, elementwise_affine=True), head],
             )
             # Where the config states neither, every fourth layer back from the last is
             # global and without positions, as Hugging Face fills them.

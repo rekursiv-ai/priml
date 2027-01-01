@@ -33,7 +33,7 @@ def test_a_model_type_finds_the_model_that_reads_it(
 
 
 def test_no_two_models_claim_one_type() -> None:
-    kinds = [kind for model in HF_MODELS for kind in model.Config.hf_types]
+    kinds = [kind for model in HF_MODELS for kind in model.Config().hf.model_types]
     assert len(kinds) == len(set(kinds))
     assert hf_model({}) is None
 

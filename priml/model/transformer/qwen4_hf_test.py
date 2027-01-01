@@ -7,7 +7,6 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.qwen4 import Qwen4
 from priml.testing.qwen3_5 import hf_logits
 from priml.testing.qwen4 import hf_config, hf_reference
@@ -25,7 +24,7 @@ def test_logits_and_gradients_match_reference() -> None:
     reference = hf_reference()
     config = Qwen4.Config.from_hf(hf_config())
     native = config.make()
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
     tokens = _tokens(2, 21)
     expected = hf_logits(reference(tokens, use_cache=False))
     actual = native(tokens)
@@ -65,7 +64,7 @@ def _assert_gradients_equal(
     }
     # The n-gram table's tensors that are buffers carry no gradient; they map as they are.
     gradients |= {name: state[name] for name in state if name not in gradients}
-    mapped = remap_hf_state_dict(gradients, config)
+    mapped = config.hf.make().remap(gradients, config)
     for name, parameter in native.named_parameters():
         if ".indexer." in name:
             assert parameter.grad is None, name

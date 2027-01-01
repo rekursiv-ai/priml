@@ -13,7 +13,6 @@ from priml import hub
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.mmdit_graft_test import (
     _assert_transferred,
@@ -65,8 +64,9 @@ def test_one_layer_pretrained_qwen3_graft(tmp_path: Path) -> None:
     for module in source.modules():
         if isinstance(module, RoPE):
             module.to_empty(device="cpu")
+    native_config = config.finalized()
     source.load_state_dict(
-        remap_hf_state_dict(pretrained.state_dict(), config.finalized()),
+        native_config.hf.make().remap(pretrained.state_dict(), native_config),
         strict=True,
         assign=True,
     )

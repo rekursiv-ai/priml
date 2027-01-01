@@ -180,6 +180,7 @@ NanoChatLoop.Config(
         │   │       channels_in=32,
         │   │       channels_out=8_192,
         │   │       cap=15.0,
+        │   │       scale=1.0,
         │   │       inner=Linear.Config(
         │   │           channels_in=32,
         │   │           channels_out=8_192,

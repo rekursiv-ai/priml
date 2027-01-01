@@ -23,7 +23,6 @@ from priml.model.attention.kvcache import alloc_layer_cache
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
-from priml.model.state_dict import export_hf_plan, remap_hf_state_dict
 from priml.model.transformer.muse_glimmer import (
     MuseGlimmer,
     MuseGlimmerBlock,
@@ -74,7 +73,7 @@ def test_muse_glimmer_golden(regenerate_b4b: bool) -> None:
             "layer_rope_theta": [10_000.0, 0],
         },
     )
-    plan = export_hf_plan(config)
+    plan = config.hf.make().plan(config)
     with host_agnostic_numerics():
         torch.manual_seed(0)
         model = config.make()
@@ -88,7 +87,7 @@ def test_muse_glimmer_golden(regenerate_b4b: bool) -> None:
             zip(names, weyl_randn(sum(sizes)).mul(0.5).split(sizes), strict=True),
         )
         filled = {name: x.reshape(initial[name].shape) for name, x in filled.items()}
-        model.load_state_dict(remap_hf_state_dict(filled, config))
+        model.load_state_dict(config.hf.make().remap(filled, config))
         tokens = torch.arange(2 * 7).reshape(2, 7) * 5 % 11
         logits = model(tokens)
         logits.square().sum().backward()
@@ -270,7 +269,7 @@ def test_load_reads_a_checkpoint_directory(tmp_path: Path) -> None:
     state = native.state_dict()
     checkpoint = {
         tensor.name: tensor.read(state).contiguous()
-        for tensor in export_hf_plan(config)
+        for tensor in config.hf.make().plan(config)
     }
     checkpoint["model.vision_projection.weight"] = torch.zeros(2)
     embedding = "model.language_model.embed_tokens.weight"
@@ -297,8 +296,8 @@ def test_the_plan_names_every_text_tensor_of_the_reference() -> None:
     pytest.importorskip("transformers")
     reference = hf_reference().state_dict()
     config = MuseGlimmer.Config.from_hf(HF_CONFIG)
-    native = remap_hf_state_dict(reference, config, non_text="discard")
-    plan = export_hf_plan(config)
+    native = config.hf.make().remap(reference, config, non_text="discard")
+    plan = config.hf.make().plan(config)
     assert {tensor.name for tensor in plan} == {
         name for name in reference if not name.startswith("model.vision_")
     }
@@ -309,7 +308,7 @@ def test_the_plan_names_every_text_tensor_of_the_reference() -> None:
 @pytest.mark.parametrize("prefix", ["model.language_model.", "model."])
 def test_a_checkpoint_loads_back_every_native_tensor(prefix: str) -> None:
     config, state, checkpoint = _native_checkpoint(prefix)
-    mapped = remap_hf_state_dict(checkpoint, config)
+    mapped = config.hf.make().remap(checkpoint, config)
     assert mapped.keys() == state.keys()
     for name, tensor in state.items():
         assert torch.equal(mapped[name], tensor), name
@@ -321,7 +320,7 @@ def test_fused_attention_inputs_load_from_the_same_checkpoint() -> None:
     config, state, checkpoint = _native_checkpoint()
     for attention in _attentions(config):
         attention.proj_qkv = Linear.Config()
-    mapped = remap_hf_state_dict(checkpoint, config)
+    mapped = config.hf.make().remap(checkpoint, config)
     for layer in range(4):
         base = f"blocks.{layer}.attn.proj_"
         expected = torch.cat([state[f"{base}{name}.weight"] for name in "qkv"])
@@ -338,8 +337,8 @@ def test_vision_tensors_load_only_when_discarded() -> None:
     for subtree in ("vision_tower.ln_pre", "vision_adapter.fc1", "vision_projection"):
         extended = checkpoint | {f"model.{subtree}.weight": torch.zeros(2)}
         with pytest.raises(ValueError, match="Unexpected checkpoint weights"):
-            remap_hf_state_dict(extended, config)
-        assert remap_hf_state_dict(extended, config, non_text="discard").keys() == (
+            config.hf.make().remap(extended, config)
+        assert config.hf.make().remap(extended, config, non_text="discard").keys() == (
             state.keys()
         )
 
@@ -347,20 +346,20 @@ def test_vision_tensors_load_only_when_discarded() -> None:
 def test_malformed_checkpoints_are_refused() -> None:
     config, _, checkpoint = _native_checkpoint()
     with pytest.raises(ValueError, match="exactly one embed_tokens"):
-        remap_hf_state_dict({}, config)
+        config.hf.make().remap({}, config)
     gate = "model.language_model.layers.0.mlp.gate_proj.weight"
     with pytest.raises(ValueError, match=r"gate_proj.weight has shape \(3, 16\)"):
-        remap_hf_state_dict(checkpoint | {gate: torch.zeros(3, 16)}, config)
+        config.hf.make().remap(checkpoint | {gate: torch.zeros(3, 16)}, config)
     del checkpoint[gate]
     with pytest.raises(ValueError, match=f"Missing checkpoint weight: {gate}"):
-        remap_hf_state_dict(checkpoint, config)
+        config.hf.make().remap(checkpoint, config)
 
 
 def test_the_plan_refuses_a_parameter_hugging_face_does_not_hold() -> None:
     config = MuseGlimmer.Config.from_hf(HF_CONFIG)
     config.block = [Linear.Config()]
     with pytest.raises(ValueError, match=r"MuseGlimmer has no blocks\.0\.weight"):
-        export_hf_plan(config)
+        config.hf.make().plan(config)
 
 
 def _kinds(config: dict[str, object]) -> list[tuple[int, bool]]:
@@ -402,7 +401,8 @@ def _native_checkpoint(
     native = config.make()
     fill_parameters(native, std=0.5)
     state = native.state_dict()
-    plan = export_hf_plan(config, prefix=prefix)
+    config.hf.prefix = prefix
+    plan = config.hf.make().plan(config)
     return config, state, {tensor.name: tensor.read(state) for tensor in plan}
 
 
