@@ -133,6 +133,30 @@ MMDiTGraft.Config(
         │       ],
         │       repeat=1,
         │       depth_index=()
+        │   ),
+        │   hf=HfCheckpoint.Config(
+        │       model_types=['qwen3', 'qwen3_moe'],
+        │       weight_names={   'proj_in': 'embed_tokens',
+        │           'proj_out\\.0': 'norm',
+        │           'proj_out\\.1': 'lm_head',
+        │           'blocks\\.(\\d+)\\.norm1': 'layers.\\1.input_layernorm',
+        │           'blocks\\.(\\d+)\\.norm2': 'layers.\\1.post_attention_layernorm',
+        │           'blocks\\.(\\d+)\\.attn\\.proj_qkv': [
+        │               'layers.\\1.self_attn.q_proj',
+        │               'layers.\\1.self_attn.k_proj',
+        │               'layers.\\1.self_attn.v_proj'
+        │           ],
+        │           'blocks\\.(\\d+)\\.attn\\.proj_out': 'layers.\\1.self_attn.o_proj',
+        │           'blocks\\.(\\d+)\\.attn\\.norm_([qk])': 'layers.\\1.self_attn.\\2_norm',
+        │           'blocks\\.(\\d+)\\.ffn\\.router\\.gate': 'layers.\\1.mlp.gate',
+        │           'blocks\\.(\\d+)\\.ffn(\\.experts\\.\\d+)?\\.up_proj': [
+        │               'layers.\\1.mlp\\2.gate_proj',
+        │               'layers.\\1.mlp\\2.up_proj'
+        │           ],
+        │           'blocks\\.(\\d+)\\.ffn(\\.experts\\.\\d+)?\\.down_proj': 'layers.\\1.mlp\\2.down_proj'},
+        │       stacked=[],
+        │       sharded=[],
+        │       prefix='model.'
         │   )
         ),
         streams=[

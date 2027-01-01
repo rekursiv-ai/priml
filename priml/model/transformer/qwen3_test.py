@@ -29,14 +29,13 @@ from priml.model.attention.rope import (
     RoPE,
 )
 from priml.model.embedding import Embedding
+from priml.model.hf_checkpoint import HfCheckpoint
 from priml.model.linear import Linear
 from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
-from priml.model.transformer import hf_transformer
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.transformer import Transformer, head_is_tied
@@ -425,7 +424,7 @@ class TestConfig:
             hf_config(hidden_size=32, num_attention_heads=4, head_dim=16),
         ).finalize()
         model = cfg.make()
-        model.load_state_dict(remap_hf_state_dict(synth_hf_state_dict(cfg), cfg))
+        model.load_state_dict(cfg.hf.make().remap(synth_hf_state_dict(cfg), cfg))
         toks = torch.randint(0, cfg.channels_out, (3, 5))
         assert model(toks).shape == (3, 5, cfg.channels_out)
 
@@ -562,18 +561,14 @@ class TestLoad:
         config_dict = hf_config(num_hidden_layers=1)
         cfg = Qwen3.Config.from_hf(config_dict).finalize()
         state_dict = synth_hf_state_dict(cfg)
-        loop_state_dict = remap_hf_state_dict(state_dict, cfg)
+        loop_state_dict = cfg.hf.make().remap(state_dict, cfg)
         loop_state_dict["unexpected.weight"] = torch.empty(2, 3)
         monkeypatch.setattr(
             hub,
             "load_hf_checkpoint",
             Mock(return_value=(config_dict, state_dict)),
         )
-        monkeypatch.setattr(
-            hf_transformer,
-            "remap_hf_state_dict",
-            Mock(return_value=loop_state_dict),
-        )
+        monkeypatch.setattr(HfCheckpoint, "remap", Mock(return_value=loop_state_dict))
 
         with pytest.raises(RuntimeError, match=r"unexpected\.weight"):
             Qwen3.load("Qwen/tiny-qwen")
@@ -628,14 +623,14 @@ class TestRemap:
         cfg = Qwen3.Config.from_hf(hf_config()).finalize()
         model = cfg.make()
         model.load_state_dict(
-            remap_hf_state_dict(synth_hf_state_dict(cfg), cfg),
+            cfg.hf.make().remap(synth_hf_state_dict(cfg), cfg),
             strict=True,
         )
 
     def test_forward_after_load(self):
         cfg = Qwen3.Config.from_hf(hf_config()).finalize()
         model = cfg.make()
-        model.load_state_dict(remap_hf_state_dict(synth_hf_state_dict(cfg), cfg))
+        model.load_state_dict(cfg.hf.make().remap(synth_hf_state_dict(cfg), cfg))
         toks = torch.randint(0, cfg.channels_out, (3, 5))
         logits = model(toks)
         assert logits.shape == (3, 5, cfg.channels_out)
@@ -651,7 +646,7 @@ class TestRemap:
         q = hf_sd["model.layers.0.self_attn.q_proj.weight"].view(n_q, d, h)
         k = hf_sd["model.layers.0.self_attn.k_proj.weight"].view(n_kv, d, h)
         v = hf_sd["model.layers.0.self_attn.v_proj.weight"].view(n_kv, d, h)
-        remapped = remap_hf_state_dict(hf_sd, cfg)
+        remapped = cfg.hf.make().remap(hf_sd, cfg)
         qkv = remapped["blocks.0.attn.proj_qkv.weight"]
         assert qkv.shape == (n_q + 2 * n_kv, d, h)
         assert torch.equal(qkv[:n_q], q)
@@ -664,7 +659,7 @@ class TestRemap:
         hf_sd = synth_hf_state_dict(cfg)
         gate = hf_sd["model.layers.0.mlp.gate_proj.weight"]
         up = hf_sd["model.layers.0.mlp.up_proj.weight"]
-        remapped = remap_hf_state_dict(hf_sd, cfg)
+        remapped = cfg.hf.make().remap(hf_sd, cfg)
         fused = remapped["blocks.0.ffn.up_proj.weight"]
         assert fused.shape == (2 * ffn(cfg).channels_hidden, cfg.channels_in)
         assert torch.equal(fused[: ffn(cfg).channels_hidden], gate)
@@ -673,7 +668,7 @@ class TestRemap:
     def test_tied_embeddings(self):
         cfg = Qwen3.Config.from_hf(hf_config(tie_word_embeddings=True)).finalize()
         hf_sd = synth_hf_state_dict(cfg)
-        remapped = remap_hf_state_dict(hf_sd, cfg)
+        remapped = cfg.hf.make().remap(hf_sd, cfg)
         assert "proj_out.1.weight" not in remapped
         model = cfg.make()
         model.load_state_dict(remapped, strict=True)
@@ -707,8 +702,8 @@ class TestRemap:
             if name != "lm_head.weight"
         }
         assert not any(name.startswith("model.") for name in headless)
-        remapped = remap_hf_state_dict(headless, cfg)
-        expected = remap_hf_state_dict(hf_sd, cfg)
+        remapped = cfg.hf.make().remap(headless, cfg)
+        expected = cfg.hf.make().remap(hf_sd, cfg)
         assert remapped.keys() == expected.keys()
         assert all(torch.equal(remapped[k], v) for k, v in expected.items())
 
@@ -719,7 +714,7 @@ class TestRemap:
         hf_sd["model.layers.0.self_attn.q_norm.weight"].fill_(2.0)
         hf_sd["model.layers.0.self_attn.k_norm.weight"].fill_(3.0)
         model = cfg.make()
-        model.load_state_dict(remap_hf_state_dict(hf_sd, cfg))
+        model.load_state_dict(cfg.hf.make().remap(hf_sd, cfg))
         block = model.blocks[0]
         assert isinstance(block, TransformerBlock)
         attn = block.attn
@@ -746,7 +741,7 @@ class TestRemap:
         second.attn.num_heads_kv = 4
         model = cfg.make()
         model.load_state_dict(
-            remap_hf_state_dict(synth_hf_state_dict(cfg), cfg),
+            cfg.hf.make().remap(synth_hf_state_dict(cfg), cfg),
             strict=True,
         )
         toks = torch.randint(0, cfg.channels_out, (3, 5))
@@ -770,7 +765,7 @@ class TestRemap:
         else:
             block.attn = Linear.Config()
         with pytest.raises(ValueError, match=f"Qwen3 has no {native}"):
-            remap_hf_state_dict(hf_sd, cfg)
+            cfg.hf.make().remap(hf_sd, cfg)
 
 
 def moe_hf_config(**overrides: object) -> dict[str, object]:
@@ -831,7 +826,7 @@ class TestMoe:
         cfg = Qwen3.Config.from_hf(moe_hf_config()).finalize()
         hf_sd = synth_hf_state_dict(cfg)
         model = cfg.make()
-        model.load_state_dict(remap_hf_state_dict(hf_sd, cfg), strict=True)
+        model.load_state_dict(cfg.hf.make().remap(hf_sd, cfg), strict=True)
         block = model.blocks[1]
         assert isinstance(block, TransformerBlock)
         assert isinstance(block.ffn, MoE)
@@ -918,7 +913,7 @@ def test_qwen3_moe_matches_hf_from_its_saved_checkpoint(tmp_path: Path) -> None:
             block.attn.split_qkv_projection = True
             block.attn.attn_kernel = SdpaNaive.Config()
         ours = config.make()
-        ours.load_state_dict(remap_hf_state_dict(hf_sd, config), strict=True)
+        ours.load_state_dict(config.hf.make().remap(hf_sd, config), strict=True)
         ours.eval()
         tokens = torch.randint(0, 24, (3, 5))
         with torch.no_grad():
@@ -1091,7 +1086,7 @@ def _qwen3_parity_outputs(tie_embeddings: bool) -> tuple[Tensor, Tensor]:
         block.attn.attn_kernel = SdpaNaive.Config()
     loop_model = config.make()
     loop_model.load_state_dict(
-        remap_hf_state_dict(
+        config.hf.make().remap(
             {key: value.detach().cpu() for key, value in hf_model.state_dict().items()},
             config,
         ),

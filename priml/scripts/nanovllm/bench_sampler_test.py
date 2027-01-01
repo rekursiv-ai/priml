@@ -25,7 +25,6 @@ from priml import hub
 from priml.inference.paged_transformer_sampler import PagedTransformerSampler
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import Sdpa
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.qwen3_test import hf_config, synth_hf_state_dict
 from priml.scripts.nanovllm import bench_sampler
@@ -133,7 +132,7 @@ def test_qwen3_loads_the_checkpoint_with_the_given_kernel(
     assert kernels
     assert all(isinstance(kernel, Sdpa) for kernel in kernels)
     assert not model.training
-    for name, tensor in remap_hf_state_dict(hf_sd, config).items():
+    for name, tensor in config.hf.make().remap(hf_sd, config).items():
         assert torch.equal(model.state_dict()[name], tensor.bfloat16())
     placed = bench_sampler._qwen3("Qwen/x", kernel=Sdpa.Config(), device="meta")
     assert {p.device.type for p in placed.parameters()} == {"meta"}

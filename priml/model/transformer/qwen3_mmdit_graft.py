@@ -19,7 +19,6 @@ from configgle import Makes
 
 from priml import hub
 from priml.model.custom_types import DeepModelConfig
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.mmdit_graft import MMDiTGraft
 from priml.model.transformer.qwen3 import Qwen3
 
@@ -71,7 +70,9 @@ class Qwen3MMDiTGraft(MMDiTGraft):
         # is resolved by ``make`` after the whole tree exists.
         model = graft.make()
         assert isinstance(model, cls)
-        model.load_backbone_state(remap_hf_state_dict(hf_state, graft.backbone))
+        model.load_backbone_state(
+            graft.backbone.hf.make().remap(hf_state, graft.backbone),
+        )
         model = model.to(dtype=dtype or hub.hf_config_dtype(hf_config))
         if device is not None:
             model = model.to(device=device)

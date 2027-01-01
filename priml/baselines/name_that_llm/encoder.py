@@ -23,7 +23,7 @@ from priml.model.attention.rope import RoPE, rotate_activation_dtype
 from priml.model.custom_types import AttentionKernel, stream
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
-from priml.model.state_dict import checkpoint_model, remap_hf_state_dict
+from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3
@@ -224,7 +224,7 @@ class FrozenQwen:
         # RoPE's dtype marker is not in the checkpoint.
         model = checkpoint_model(
             config,
-            remap_hf_state_dict(state, config),
+            config.hf.make().remap(state, config),
             rebuilt=(RoPE,),
         )
         return (

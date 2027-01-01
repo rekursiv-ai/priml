@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
@@ -498,7 +497,7 @@ def _models(
         assert block.ffn.split_gate_projection is split_gate_projection
     native = config.make().to(dtype=dtype)
     assert isinstance(native, Qwen35)
-    native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
+    native.load_state_dict(config.hf.make().remap(reference.state_dict(), config))
     return reference, native
 
 

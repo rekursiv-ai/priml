@@ -12,7 +12,6 @@ from torch import nn
 import pytest
 import torch
 
-from priml.model.state_dict import export_hf_state_dict
 from priml.model.transformer.hf_transformer import HfTransformer
 from priml.model.transformer.muse_glimmer import MuseGlimmer
 from priml.testing.bfb import fill_parameters
@@ -29,7 +28,7 @@ def test_a_checkpoint_directory_loads_in_its_embeddings_dtype(tmp_path: Path) ->
     fill_parameters(native, std=0.5)
     assert isinstance(native.proj_in, nn.Module)
     native.proj_in.to(torch.bfloat16)
-    state = export_hf_state_dict(native.state_dict(), config)
+    state = config.hf.make().export(native.state_dict(), config)
     save_file(
         {**state, "model.vision_projection.weight": torch.zeros(2)},
         tmp_path / "model.safetensors",
@@ -49,7 +48,7 @@ def test_a_checkpoint_directory_loads_in_its_embeddings_dtype(tmp_path: Path) ->
 
 def test_a_checkpoints_vision_is_refused_unless_a_caller_discards_it() -> None:
     config = MuseGlimmer.Config.from_hf(HF_CONFIG)
-    state = export_hf_state_dict(config.make().state_dict(), config)
+    state = config.hf.make().export(config.make().state_dict(), config)
     state["model.vision_projection.weight"] = torch.zeros(2)
     with pytest.raises(ValueError, match="Unexpected checkpoint weights"):
         MuseGlimmer.from_checkpoint(config, state)

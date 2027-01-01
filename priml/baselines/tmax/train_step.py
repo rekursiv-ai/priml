@@ -35,7 +35,6 @@ from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import Sdpa
 from priml.model.linear import Linear
 from priml.model.special import TiedLinear
-from priml.model.state_dict import export_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
@@ -72,6 +71,8 @@ def _hf_projection_order(config: Qwen35.Config) -> Qwen35.Config:
         if not isinstance(block.ffn, SwiGLU.Config):
             raise TypeError("Qwen3.5 requires SwiGLU feed-forward blocks.")
         block.ffn.split_gate_projection = True
+    # The flat text layout, which ``transformers`` and vLLM serve.
+    config.hf.prefix = "model."
     return config
 
 
@@ -447,14 +448,14 @@ class TMaxDPPOTrainStep(TrainStep):
           state: Hugging Face parameter names mapped to full tensors.
 
         """
-        return export_hf_state_dict(
+        model = self.config.model
+        assert isinstance(model, Qwen35.Config)
+        return model.hf.make().export(
             {
                 name: value.full_tensor() if isinstance(value, DTensor) else value
                 for name, value in self.model.state_dict().items()
             },
-            self.config.model,
-            # The flat text layout, which ``transformers`` and vLLM serve.
-            prefix="model.",
+            model,
         )
 
     @property

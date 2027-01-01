@@ -425,6 +425,7 @@ MuseGlimmer.Config(
                     channels_in=16,
                     channels_out=37,
                     cap=2.0,
+                    scale=0.3,
                     inner=Linear.Config(
                         channels_in=16,
                         channels_out=37,
@@ -434,7 +435,7 @@ MuseGlimmer.Config(
                         dtype=None,
                         init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
                         init_bias=torch.nn.init.zeros_,
-                        linear_fn=functools.partial(priml.model.linear.scaled_linear, scale=0.3),
+                        linear_fn=<built-in function linear>,
                         shard=None
                     ),
                     dtype=torch.float32
@@ -442,5 +443,30 @@ MuseGlimmer.Config(
             ],
             repeat=1,
             depth_index=()
+        ),
+        hf=HfCheckpoint.Config(
+            model_types=['muse_glimmer', 'muse_glimmer_text'],
+            weight_names={   'proj_in': 'embed_tokens',
+                'proj_out\\.0': 'norm',
+                'proj_out\\.1\\.inner': 'lm_head',
+                'blocks\\.(\\d+)\\.norm1': 'layers.\\1.input_layernorm',
+                'blocks\\.(\\d+)\\.norm_attn': 'layers.\\1.post_attention_layernorm',
+                'blocks\\.(\\d+)\\.norm2': 'layers.\\1.pre_feedforward_layernorm',
+                'blocks\\.(\\d+)\\.norm_ffn': 'layers.\\1.post_feedforward_layernorm',
+                'blocks\\.(\\d+)\\.attn\\.proj_qkv': [
+                    'layers.\\1.self_attn.q_proj',
+                    'layers.\\1.self_attn.k_proj',
+                    'layers.\\1.self_attn.v_proj'
+                ],
+                'blocks\\.(\\d+)\\.attn\\.proj_out': 'layers.\\1.self_attn.o_proj',
+                'blocks\\.(\\d+)\\.attn\\.proj_(q|k|v|gate)': 'layers.\\1.self_attn.\\2_proj',
+                'blocks\\.(\\d+)\\.ffn\\.up_proj': [
+                    'layers.\\1.mlp.gate_proj',
+                    'layers.\\1.mlp.up_proj'
+                ],
+                'blocks\\.(\\d+)\\.ffn\\.down_proj': 'layers.\\1.mlp.down_proj'},
+            stacked=[],
+            sharded=[],
+            prefix='model.language_model.'
         )
     )

@@ -44,7 +44,6 @@ from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import TiedLinear
-from priml.model.state_dict import export_hf_state_dict
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
@@ -225,6 +224,8 @@ def test_the_smoke_model_is_the_hf_parity_fixture() -> None:
     expected = native_qwen35_config()
     assert isinstance(expected.proj_out, Linear.Config)
     expected.proj_out = ScoringLinear.Config().update(expected.proj_out)
+    # The prefix names an export's weights; it computes nothing.
+    expected.hf.prefix = "model."
     assert tiny_qwen35_config().pformat() == expected.pformat()
 
 
@@ -475,10 +476,11 @@ def _staged_tiny_checkpoint(
     }
     architecture = Qwen35.Config.from_hf(metadata)
     model = architecture.make()
+    architecture.hf.prefix = "model."
     hub.save_hf_checkpoint(
         root,
         metadata,
-        export_hf_state_dict(model.state_dict(), architecture, prefix="model."),
+        architecture.hf.make().export(model.state_dict(), architecture),
     )
     (root / "tokenizer.json").write_text("{}", encoding="utf-8")
     return root

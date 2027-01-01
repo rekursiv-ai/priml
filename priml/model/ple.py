@@ -161,6 +161,7 @@ class HashedNgramEmbedding(nn.Module):
         self.order = config.order
         self.heads_per_order = config.heads_per_order
         self.eos = config.eos
+        self.table_shards = config.table_shards
         sizes = _head_sizes(config, heads=heads)
         self.layer_multipliers = nn.Buffer(_multipliers(config))
         self.head_sizes = nn.Buffer(torch.tensor(sizes))

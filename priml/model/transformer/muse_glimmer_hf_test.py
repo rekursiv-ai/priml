@@ -9,7 +9,6 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.muse_glimmer import MuseGlimmer
 from priml.testing.muse_glimmer import HF_CONFIG, hf_reference
 from priml.testing.qwen3_5 import HfReference, hf_logits
@@ -53,7 +52,8 @@ def test_gradients_match_the_reference_normalizing_by_rsqrt(
         for name, parameter in reference.named_parameters()
         if parameter.grad is not None
     }
-    mapped = remap_hf_state_dict(gradients, MuseGlimmer.Config.from_hf(HF_CONFIG))
+    native_config = MuseGlimmer.Config.from_hf(HF_CONFIG)
+    mapped = native_config.hf.make().remap(gradients, native_config)
     for name, parameter in native.named_parameters():
         assert parameter.grad is not None, name
         assert torch.equal(parameter.grad, mapped[name]), name
