@@ -23,13 +23,11 @@ from priml.model.attention.kvcache import alloc_layer_cache
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
+from priml.model.state_dict import export_hf_plan, remap_hf_state_dict
 from priml.model.transformer.muse_glimmer import (
     MuseGlimmer,
     MuseGlimmerBlock,
     NormedEmbedding,
-    export_hf_plan,
-    remap_hf_state_dict,
-    scaled_linear,
 )
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
 from priml.testing.golden import (
@@ -81,7 +79,7 @@ def test_muse_glimmer_golden(regenerate_b4b: bool) -> None:
         torch.manual_seed(0)
         model = config.make()
         state = model.state_dict()
-        initial = {name: state[source][rows].clone() for name, source, rows in plan}
+        initial = {tensor.name: tensor.read(state).clone() for tensor in plan}
         record = {f"init/{name}": tensor for name, tensor in initial.items()}
         record["init/next_draws"] = rng_fingerprint()
         names = sorted(initial)
@@ -96,10 +94,12 @@ def test_muse_glimmer_golden(regenerate_b4b: bool) -> None:
         logits.square().sum().backward()
     record["logits"] = logits
     parameters = dict(model.named_parameters())
-    for name, source, rows in plan:
-        gradient = parameters[source].grad
-        assert gradient is not None, name
-        record[f"grad/{name}"] = gradient[rows]
+    gradients = {
+        name: parameter.grad
+        for name, parameter in parameters.items()
+        if parameter.grad is not None
+    }
+    record |= {f"grad/{tensor.name}": tensor.read(gradients) for tensor in plan}
     assert_tensor_golden(
         _CWD / "testdata" / "muse_glimmer.pt",
         record,
@@ -127,6 +127,17 @@ def test_packed_rows_score_as_each_row_alone_in_float64() -> None:
         torch.cat([model(row) for row in rows], dim=1),
         rtol=0,
         atol=1e-12,
+    )
+
+
+def test_positions_may_leave_out_the_axis_attention_reads() -> None:
+    model = MuseGlimmer.Config.from_hf(HF_CONFIG).make()
+    fill_parameters(model, std=0.5)
+    tokens = torch.arange(26).reshape(2, 13)
+    positions = torch.arange(3, 16).expand(2, 13)
+    assert torch.equal(
+        model(tokens, positions=positions),
+        model(tokens, positions=positions.unsqueeze(-1)),
     )
 
 
@@ -167,12 +178,6 @@ def test_a_layer_slides_and_rotates_as_the_config_or_the_pattern_says() -> None:
 def test_every_layer_takes_the_configs_dropout() -> None:
     config = MuseGlimmer.Config.from_hf(HF_CONFIG | {"attention_dropout": 0.25})
     assert [attention.dropout for attention in _attentions(config)] == [0.25] * 4
-
-
-def test_scaled_linear_scales_the_whole_output() -> None:
-    x, weight, bias = torch.randn(4, 3), torch.randn(2, 3), torch.randn(2)
-    expected = (x @ weight.T + bias) * 0.5
-    torch.testing.assert_close(scaled_linear(x, weight, bias, scale=0.5), expected)
 
 
 def test_the_embedding_normalizes_what_it_gathers() -> None:
@@ -269,8 +274,8 @@ def test_load_reads_a_checkpoint_directory(tmp_path: Path) -> None:
     fill_parameters(native, std=0.5)
     state = native.state_dict()
     checkpoint = {
-        name: state[source][rows].contiguous()
-        for name, source, rows in export_hf_plan(config)
+        tensor.name: tensor.read(state).contiguous()
+        for tensor in export_hf_plan(config)
     }
     checkpoint["model.vision_projection.weight"] = torch.zeros(2)
     embedding = "model.language_model.embed_tokens.weight"
@@ -299,11 +304,11 @@ def test_the_plan_names_every_text_tensor_of_the_reference() -> None:
     config = MuseGlimmer.Config.from_hf(HF_CONFIG)
     native = remap_hf_state_dict(reference, config, non_text="discard")
     plan = export_hf_plan(config)
-    assert {name for name, _, _ in plan} == {
+    assert {tensor.name for tensor in plan} == {
         name for name in reference if not name.startswith("model.vision_")
     }
-    for name, source, rows in plan:
-        assert torch.equal(native[source][rows], reference[name]), name
+    for tensor in plan:
+        assert torch.equal(tensor.read(native), reference[tensor.name]), tensor.name
 
 
 @pytest.mark.parametrize("prefix", ["model.language_model.", "model."])
@@ -359,7 +364,7 @@ def test_malformed_checkpoints_are_refused() -> None:
 def test_the_plan_refuses_a_parameter_hugging_face_does_not_hold() -> None:
     config = MuseGlimmer.Config.from_hf(HF_CONFIG)
     config.block = [Linear.Config()]
-    with pytest.raises(ValueError, match=r"no tensor for blocks\.0\.weight"):
+    with pytest.raises(ValueError, match=r"MuseGlimmer has no blocks\.0\.weight"):
         export_hf_plan(config)
 
 
@@ -391,7 +396,7 @@ def _native_checkpoint(
     fill_parameters(native, std=0.5)
     state = native.state_dict()
     plan = export_hf_plan(config, prefix=prefix)
-    return config, state, {name: state[source][rows] for name, source, rows in plan}
+    return config, state, {tensor.name: tensor.read(state) for tensor in plan}
 
 
 if __name__ == "__main__":

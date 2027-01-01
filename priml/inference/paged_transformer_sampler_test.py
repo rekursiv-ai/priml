@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Final, cast
@@ -15,6 +15,7 @@ import math
 import re
 
 from torch import Tensor, nn
+from torch._dynamo import config as dynamo_config
 from torch._dynamo.utils import counters
 from torch.fx.experimental import _config as fx_config
 from torch.utils._pytree import tree_leaves
@@ -1453,6 +1454,53 @@ def test_binding_compiles_every_prefill_shape_before_the_first_request() -> None
     torch.compiler.reset()
 
 
+def test_a_compiler_takes_the_blocks_whole_forward_for_every_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A warm-up, a graph's capture and a request's step each run what it returns, at
+    limits no run meets, which leave torch's own alone.
+    """
+    paged, dense = _models()
+    cpu_cuda_graphs(monkeypatch)
+    forward = paged_transformer_sampler._Bound.forward
+    ran: list[_Step] = []
+    compiled: list[_Step] = []
+    limits: list[tuple[int, int, bool]] = []
+
+    def counted(bound: paged_transformer_sampler._Bound, step: _Step) -> Tensor:
+        ran.append(step)
+        return forward(bound, step)
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def called(bound: object, step: _Step) -> object:
+            compiled.append(step)
+            limits.append(_limits())
+            return function(bound, step)
+
+        return cast(FunctionT, called)
+
+    monkeypatch.setattr(paged_transformer_sampler._Bound, "forward", counted)
+    before = _limits()
+    sampler = _sampler(num_pages=32, graph_batch_sizes=[1, 2], compiler=compiler)
+    assert _sample(sampler, paged) == _generate(dense)
+    assert len(ran) > 0
+    assert list(map(id, compiled)) == list(map(id, ran))
+    assert set(limits) == {(256, 4_096, True)}
+    assert _limits() == before
+
+
+@pytest.mark.compute_torch_compile
+def test_a_whole_compiled_forward_samples_what_the_model_does() -> None:
+    torch.compiler.reset()
+    paged, dense = _models()
+    whole = cast(Compiler, partial(torch.compile, backend="eager"))
+    sampler = _sampler(num_pages=32, compiler=whole)
+    assert _sample(sampler, paged) == _generate(dense)
+    assert counters["stats"]["unique_graphs"] > 0
+    assert not counters["graph_break"]
+    torch.compiler.reset()
+
+
 def test_each_step_rotates_once_for_every_layer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2403,6 +2451,15 @@ class _PagedAttention:
         )
 
 
+def _limits() -> tuple[int, int, bool]:
+    """Return this thread's limits on a function's compiled variants."""
+    return (
+        dynamo_config.recompile_limit,
+        dynamo_config.accumulated_recompile_limit,
+        cast(bool, dynamo_config.fail_on_recompile_limit_hit),
+    )
+
+
 def _storage(tensor: Tensor) -> int:
     return tensor.untyped_storage().data_ptr()
 
@@ -2548,6 +2605,7 @@ def _sampler(
     max_num_batched_tokens: int = 16,
     max_model_len: int = 16,
     max_num_seqs: int = 4,
+    compiler: Compiler | None = None,
 ) -> PagedTransformerSampler:
     config = PagedTransformerSampler.Config()
     config.page_size = page_size
@@ -2559,6 +2617,7 @@ def _sampler(
     config.temperature = temperature
     config.eos_tokens = eos_tokens or []
     config.graph_batch_sizes = graph_batch_sizes or []
+    config.compiler = compiler
     return config.make()
 
 

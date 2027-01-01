@@ -14,7 +14,7 @@ from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model import linear
 from priml.model.init import kaiming_uniform
-from priml.model.linear import EnsembleLinear, Linear
+from priml.model.linear import EnsembleLinear, Linear, scaled_linear
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.golden import assert_pprint_golden
 
@@ -291,6 +291,12 @@ def test_ensemble_linear_with_bias():
 def test_a_layers_output_is_one_width_until_its_owner_splits_it() -> None:
     assert Linear.Config(3, 4).make().output_sizes == [4]
     assert EnsembleLinear.Config(3, 4, num_ensemble=5).make().output_sizes == [20]
+
+
+def test_scaled_linear_scales_the_whole_output() -> None:
+    x, weight, bias = torch.randn(4, 3), torch.randn(2, 3), torch.randn(2)
+    expected = (x @ weight.T + bias) * 0.5
+    torch.testing.assert_close(scaled_linear(x, weight, bias, scale=0.5), expected)
 
 
 def test_ensemble_linear_reset():

@@ -13,12 +13,13 @@ from priml import hub
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
+from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.mmdit_graft_test import (
     _assert_transferred,
     _language_only_masks,
 )
-from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
+from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.qwen3_mmdit_graft import Qwen3MMDiTGraft
 from priml.testing.bfb import host_agnostic_numerics
 

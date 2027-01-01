@@ -28,13 +28,12 @@ from priml.model.moe import MoE, SigmoidRouter, SoftmaxRouter
 from priml.model.norm import GroupedCenteredRMSNorm, RMSNormGated
 from priml.model.ple import HashedNgramEmbedding, PerLayerEmbedding
 from priml.model.special import TiedLinear
-from priml.model.transformer.qwen4 import (
-    GatedSharedMoE,
-    Qwen4,
+from priml.model.state_dict import (
     export_hf_plan,
     export_hf_state_dict,
     remap_hf_state_dict,
 )
+from priml.model.transformer.qwen4 import GatedSharedMoE, Qwen4
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
 from priml.testing.golden import (
     assert_pprint_golden,
@@ -692,7 +691,10 @@ def test_export_refuses_a_tensor_it_cannot_name() -> None:
     router.num_experts = moe.router.num_experts
     router.top_k = moe.router.top_k
     moe.router = router
-    with pytest.raises(ValueError, match=r"holds no tensor for ffn\.router\.e_score"):
+    with pytest.raises(
+        ValueError,
+        match=r"Qwen4 has no blocks\.0\.ffn\.router\.e_score",
+    ):
         export_hf_plan(config)
 
 

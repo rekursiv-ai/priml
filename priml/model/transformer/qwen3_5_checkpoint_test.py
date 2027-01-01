@@ -25,14 +25,13 @@ from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.custom_types import has_weight
 from priml.model.linear import Linear
-from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import (
-    Qwen35,
-    _sources,
+from priml.model.state_dict import (
     export_hf_plan,
     export_hf_state_dict,
     remap_hf_state_dict,
 )
+from priml.model.transformer.block import TransformerBlock
+from priml.model.transformer.qwen3_5 import Qwen35
 from priml.optimizers.composite import CompositeOptimizer
 from priml.runtime import SingleProcess
 from priml.testing.qwen3_5 import hf_config
@@ -506,59 +505,14 @@ def test_rejects_zero_or_two_text_embedding_namespaces(mutation: str) -> None:
     assert str(error.value) == "The checkpoint needs exactly one embed_tokens.weight."
 
 
-def test_rejects_a_config_that_builds_no_module() -> None:
-    config = hf_config()
-    state = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config)).state_dict()
-    native_config = Qwen35.Config.from_hf(config)
-    with (
-        patch.object(Qwen35.Config, "make", return_value=object()),
-        pytest.raises(TypeError, match=r"must build an nn\.Module") as error,
-    ):
-        remap_hf_state_dict(state, native_config)
-    assert str(error.value) == "A deep model config must build an nn.Module."
-
-
-def test_export_rejects_a_config_that_builds_no_module() -> None:
-    native_config = Qwen35.Config.from_hf(hf_config())
-    state = native_config.make().state_dict()
-    with (
-        patch.object(Qwen35.Config, "make", return_value=object()),
-        pytest.raises(TypeError, match=r"must build an nn\.Module"),
-    ):
-        export_hf_state_dict(state, native_config)
-
-
 def test_rejects_an_injected_block_that_is_not_a_transformer_block() -> None:
     config = hf_config()
     state = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config)).state_dict()
     native_config = Qwen35.Config.from_hf(config)
     assert isinstance(native_config.block, list)
     native_config.block[0] = _CustomBlock.Config()
-    with pytest.raises(TypeError, match="native TransformerBlock") as error:
+    with pytest.raises(ValueError, match=r"Qwen35 has no blocks\.0\.ffn\.weight"):
         remap_hf_state_dict(state, native_config)
-    assert (
-        str(error.value)
-        == "HF mapping requires native TransformerBlock configurations."
-    )
-
-
-def test_sources_rejects_an_unknown_namespace_even_for_a_known_weight() -> None:
-    native_config = Qwen35.Config.from_hf(hf_config())
-    assert isinstance(native_config.block, list)
-    blocks: list[TransformerBlock.Config] = []
-    for block in native_config.block:
-        assert isinstance(block, TransformerBlock.Config)
-        blocks.append(block)
-
-    with pytest.raises(
-        ValueError,
-        match="Unsupported native checkpoint parameter",
-    ) as error:
-        _sources("other.0.ffn.up_proj.weight", rows=4, prefix="model.", blocks=blocks)
-    assert (
-        str(error.value)
-        == "Unsupported native checkpoint parameter: other.0.ffn.up_proj.weight."
-    )
 
 
 def test_rejects_a_top_level_parameter_without_an_hf_counterpart() -> None:
@@ -568,12 +522,8 @@ def test_rejects_a_top_level_parameter_without_an_hf_counterpart() -> None:
     native_config = Qwen35.Config.from_hf(config)
     assert isinstance(native_config.proj_out, Linear.Config)
     native_config.proj_out.bias = True
-    with pytest.raises(
-        ValueError,
-        match=r"Unsupported native checkpoint parameter: proj_out\.bias",
-    ) as error:
+    with pytest.raises(ValueError, match=r"^Missing checkpoint weight: lm_head\.bias"):
         remap_hf_state_dict(state, native_config)
-    assert str(error.value) == "Unsupported native checkpoint parameter: proj_out.bias."
 
 
 def test_rejects_an_injected_attention_without_an_hf_counterpart() -> None:
@@ -590,13 +540,12 @@ def test_rejects_an_injected_attention_without_an_hf_counterpart() -> None:
     block.attn = attention
     with pytest.raises(
         ValueError,
-        match=r"Unsupported native checkpoint parameter: blocks\.1\.attn",
+        match=r"Qwen35 has no blocks\.1\.attn\.proj_qkv\.weight",
     ):
         remap_hf_state_dict(state, native_config)
 
 
-def test_an_attention_parameter_outside_the_projections_maps_by_name() -> None:
-    """A gated-attention parameter with no projection prefix keeps its own name."""
+def test_rejects_an_attention_parameter_hugging_face_does_not_have() -> None:
     config = hf_config()
     state = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config)).state_dict()
     native_config = Qwen35.Config.from_hf(config)
@@ -607,14 +556,8 @@ def test_an_attention_parameter_outside_the_projections_maps_by_name() -> None:
     extra = _ExtraGatedAttention.Config()
     extra.update(block.attn)
     block.attn = extra
-    with pytest.raises(
-        ValueError,
-        match=r"Missing checkpoint weight: model\.layers\.1\.self_attn\.extra",
-    ):
+    with pytest.raises(ValueError, match=r"Qwen35 has no blocks\.1\.attn\.extra"):
         remap_hf_state_dict(state, native_config)
-    state["model.layers.1.self_attn.extra"] = torch.full((1,), 7.0)
-    mapped = remap_hf_state_dict(state, native_config)
-    assert torch.equal(mapped["blocks.1.attn.extra"], torch.full((1,), 7.0))
 
 
 class _ExtraGatedAttention(GatedAttention):
@@ -692,7 +635,7 @@ def test_export_is_the_inverse_of_remap() -> None:
     """Recover every native weight after exporting and remapping it."""
     native_config = Qwen35.Config.from_hf(hf_config())
     model = native_config.make()
-    exported = export_hf_state_dict(model.state_dict(), native_config)
+    exported = export_hf_state_dict(model.state_dict(), native_config, prefix="model.")
     remapped = remap_hf_state_dict(exported, native_config)
     expected = model.state_dict()
     assert set(remapped) == set(expected)
@@ -705,7 +648,7 @@ def test_export_splits_the_fused_gate_up_projection() -> None:
     native_config = Qwen35.Config.from_hf(hf_config())
     model = native_config.make()
     fused = model.state_dict()["blocks.0.ffn.up_proj.weight"]
-    exported = export_hf_state_dict(model.state_dict(), native_config)
+    exported = export_hf_state_dict(model.state_dict(), native_config, prefix="model.")
     half = fused.shape[0] // 2
     assert torch.equal(exported["model.layers.0.mlp.gate_proj.weight"], fused[:half])
     assert torch.equal(exported["model.layers.0.mlp.up_proj.weight"], fused[half:])
@@ -718,11 +661,11 @@ def test_export_plan_names_each_hf_tensor_by_its_native_rows(prefix: str) -> Non
     state = native_config.make().state_dict()
     exported = export_hf_state_dict(state, native_config, prefix=prefix)
     plan = export_hf_plan(native_config, prefix=prefix)
-    assert [name for name, _, _ in plan] == list(exported)
-    for name, native, rows in plan:
-        assert torch.equal(state[native][rows], exported[name]), name
+    assert [tensor.name for tensor in plan] == list(exported)
+    for tensor in plan:
+        assert torch.equal(tensor.read(state), exported[tensor.name]), tensor.name
     # The fused gate and up projection is the one weight read as two row ranges.
-    split = [(name, rows) for name, _, rows in plan if rows != slice(None)]
+    split = [(t.name, t.rows) for t in plan if t.rows != slice(None)]
     half = state["blocks.0.ffn.up_proj.weight"].shape[0] // 2
     assert split[:2] == [
         (f"{prefix}layers.0.mlp.gate_proj.weight", slice(0, half)),
@@ -756,7 +699,7 @@ def test_fused_projections_load_the_checkpoint_s_and_export_them() -> None:
     names = set(models[1].state_dict())
     assert "blocks.0.attn.proj_qkvz.weight" in names
     assert "blocks.1.attn.proj_qkv.weight" in names
-    exported = export_hf_state_dict(models[1].state_dict(), fused)
+    exported = export_hf_state_dict(models[1].state_dict(), fused, prefix="model.")
     assert exported.keys() == checkpoint.keys()
     for name, tensor in exported.items():
         assert torch.equal(tensor, checkpoint[name]), name
@@ -768,7 +711,7 @@ def test_export_omits_the_tied_head() -> None:
     config["tie_word_embeddings"] = True
     native_config = Qwen35.Config.from_hf(config)
     model = native_config.make()
-    exported = export_hf_state_dict(model.state_dict(), native_config)
+    exported = export_hf_state_dict(model.state_dict(), native_config, prefix="model.")
     assert "lm_head.weight" not in exported
     model.load_state_dict(remap_hf_state_dict(exported, native_config), strict=True)
 

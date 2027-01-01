@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from priml.model.attention.kvcache import alloc_layer_cache
-from priml.model.transformer.qwen3_5 import remap_hf_state_dict
+from priml.model.state_dict import remap_hf_state_dict
 from priml.model.transformer.qwen3_5_test import _prepared_causal_mask
 from priml.testing.bfb import portable_half_precision
 from priml.testing.qwen3_5 import (

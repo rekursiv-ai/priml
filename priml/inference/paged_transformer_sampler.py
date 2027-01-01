@@ -80,6 +80,7 @@ from priml.model.attention.paged_kvcache import (
     alloc_paged_layer_cache,
 )
 from priml.model.custom_types import (
+    Compiler,
     DepthIndex,
     RotaryFactors,
     TensorModule,
@@ -93,6 +94,13 @@ from priml.model.transformer.transformer import rotation
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Iterator
+
+    from torch._dynamo.config import patch as dynamo_patch
+else:
+    from wrapt import lazy_import
+
+    # Importing torch._dynamo takes ~750ms, which a Config reader never needs.
+    dynamo_patch = lazy_import("torch._dynamo.config", "patch")
 
 
 class SampledTransformer(TransformerLike, Protocol):
@@ -176,6 +184,11 @@ class PagedTransformerSampler:
         """Decode batch sizes replayed from a CUDA graph; a step pads up to the
         next one, and a larger one runs without a graph. Empty graphs nothing."""
 
+        compiler: Compiler | None = None
+        """Compiles the blocks' whole forward, one function for prefills and decodes,
+        which the graphs then capture; None runs the model as it is. Not for a model
+        whose parts compile themselves."""
+
         temperature: float = 1.0
         """Softmax temperature; 0 picks the likeliest token."""
 
@@ -229,6 +242,9 @@ class PagedTransformerSampler:
         self._pending: _Pending | None = None
         self._ended: list[Completion] = []
         self._requests = 0
+        self._compiled: Callable[[_Bound, _Step], Tensor] | None = (
+            None if config.compiler is None else config.compiler(_Bound.forward)
+        )
 
     def __call__(
         self,
@@ -524,6 +540,20 @@ class PagedTransformerSampler:
         self._warm(bound)
         return bound
 
+    # Past torch's limit of 8 variants a function runs uncompiled, with only a warning;
+    # a step's has one for each kind of step the run meets. The limit is each thread's
+    # own, and an online caller steps from a thread of its own.
+    def _run(self, bound: _Bound, step: _Step) -> Tensor:
+        """Run the blocks over ``step``, compiled if the config says how."""
+        if self._compiled is None:
+            return bound.forward(step)
+        with dynamo_patch(
+            recompile_limit=256,
+            accumulated_recompile_limit=4_096,
+            fail_on_recompile_limit_hit=True,
+        ):
+            return self._compiled(bound, step)
+
     def _pools(
         self,
         stages: list[_Stage],
@@ -581,7 +611,7 @@ class PagedTransformerSampler:
                 width=self._width,
                 device=bound.device,
             )
-            self.draw(bound.model, bound.forward(step))
+            self.draw(bound.model, self._run(bound, step))
 
     # ``bound`` holds a two-page, one-slot probe pool, which the warmup writes.
     # An eager step holds every intermediate a compiled one may fuse away, so its peak
@@ -609,7 +639,8 @@ class PagedTransformerSampler:
         devices = list(dict.fromkeys([*page_bytes, *state_bytes]))
         for device in devices:
             torch.cuda.reset_peak_memory_stats(device)
-        self.draw(bound.model, bound.forward(_warmup(config, device=bound.device)))
+        warmup = _warmup(config, device=bound.device)
+        self.draw(bound.model, self._run(bound, warmup))
         budgets: dict[torch.device, int] = {}
         for device in devices:
             free, total = torch.cuda.mem_get_info(device)
@@ -898,7 +929,9 @@ class PagedTransformerSampler:
                 else torch.cat((drawn, step.tokens[held:])),
             )
         hidden = (
-            bound.forward(step) if graphs is None else graphs.replay(step, len(batch))
+            self._run(bound, step)
+            if graphs is None
+            else graphs.replay(step, len(batch))
         )
         chunks: list[_Sequence] = []
         for sequence, end in zip(batch, ends, strict=True):
@@ -1006,10 +1039,10 @@ class PagedTransformerSampler:
         pool = torch.cuda.graph_pool_handle()
         for size in sizes:
             step = graphs.buffers.head(size)
-            bound.forward(step)
+            self._run(bound, step)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                hidden = bound.forward(step)
+                hidden = self._run(bound, step)
             graphs.captured[size] = (graph, hidden)
         return graphs
 

@@ -25,7 +25,8 @@ from priml import hub
 from priml.inference.paged_transformer_sampler import PagedTransformerSampler
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import Sdpa
-from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
+from priml.model.state_dict import remap_hf_state_dict
+from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.qwen3_test import hf_config, synth_hf_state_dict
 from priml.scripts.nanovllm import bench_sampler
 
@@ -125,7 +126,9 @@ def test_qwen3_loads_the_checkpoint_with_the_given_kernel(
     load.assert_called_once_with("Qwen/x")
     # One layer: its add-and-norm, attention and feed-forward pieces, their sizes left
     # to torch: dynamic only once a second one arrives.
-    assert [c.kwargs for c in compile_.call_args_list] == [{}] * 3
+    calls = compile_.call_args_list
+    assert len({call.args for call in calls}) == 3
+    assert all(call.kwargs == {} for call in calls)
     kernels = [m.attn_kernel for m in model.modules() if isinstance(m, Attention)]
     assert kernels
     assert all(isinstance(kernel, Sdpa) for kernel in kernels)

@@ -378,6 +378,10 @@ class GatedDeltaNet(nn.Module):
         self.proj_ba: DenseLinearProjection | None = (
             config.proj_ba.make() if config.proj_ba else None
         )
+        if isinstance(self.proj_qkvz, Linear):
+            self.proj_qkvz.output_sizes = [conv_dim, v_dim]
+        if isinstance(self.proj_ba, Linear):
+            self.proj_ba.output_sizes = [config.num_heads_v, config.num_heads_v]
         if self.proj_qkvz is None:
             self.proj_qkv: DenseLinearProjection = (
                 config.proj_qkv or _projection(h, conv_dim, config=config)

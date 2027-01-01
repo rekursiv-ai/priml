@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from configgle import traverse
 from treekle import json_loads
 
 from priml import hub
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import Sdpa
-from priml.model.transformer.qwen3 import Qwen3
-from priml.model.transformer.qwen3_5 import Qwen35
+from priml.model.moe import MoE
+from priml.model.transformer.hf_models import hf_model
 
 
 if TYPE_CHECKING:
@@ -32,7 +33,7 @@ def load_sampled_transformer(
     devices: Sequence[torch.device],
     dtype: torch.dtype | None = None,
 ) -> Transformer | None:
-    """Load a Qwen3 or Qwen3.5 checkpoint for the paged sampler, across ``devices``.
+    """Load a dense checkpoint for the paged sampler, across ``devices``.
 
     Args:
       path_or_repo: Local checkpoint directory, or a HuggingFace repo id.
@@ -42,19 +43,17 @@ def load_sampled_transformer(
 
     Returns:
       model: In eval mode, every attention on ``Sdpa``; ``None`` when priml
-        ports no model of the checkpoint's ``model_type``.
+        ports no dense model of the checkpoint's ``model_type``.
 
     """
     directory = hub.hf_checkpoint_dir(path_or_repo)
     config = json_loads((directory / "config.json").read_text(), dict[str, object])
-    kind = config.get("model_type")
-    # Loaded on the host, then placed: a model split across GPUs fits on none.
-    if kind == "qwen3":
-        model = Qwen3.load(directory, device="cpu", dtype=dtype)
-    elif kind in ("qwen3_5", "qwen3_5_text"):
-        model = Qwen35.load(directory, device="cpu", dtype=dtype, non_text="discard")
-    else:
+    ported = hf_model(config)
+    # A mixture's loop over its experts, sized by the tokens each gets, fits no graph.
+    if ported is None or any(traverse(ported.Config.from_hf(config), MoE.Config)):
         return None
+    # Loaded on the host, then placed: a model split across GPUs fits on none.
+    model = ported.load(directory, device="cpu", dtype=dtype)
     model.eval()
     _place(model, devices)
     # Only Sdpa reads keys from the sampler's pages; GatedAttention's default

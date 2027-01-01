@@ -34,10 +34,11 @@ from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
+from priml.model.state_dict import remap_hf_state_dict
 from priml.model.swiglu import SwiGLU
-from priml.model.transformer import qwen3
+from priml.model.transformer import hf_transformer
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
+from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.transformer import Transformer, head_is_tied
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.golden import assert_pprint_golden
@@ -432,25 +433,6 @@ class TestConfig:
         """Makes[Qwen3] re-narrows .make() to Qwen3, not Transformer."""
         assert type(Qwen3.Config.from_hf(hf_config()).make()) is Qwen3
 
-    def test_attn_of_broadcasts_a_single_block_to_any_layer(self):
-        cfg = Qwen3.Config.from_hf(hf_config())
-        block = cfg.block
-        assert isinstance(block, TransformerBlock.Config)
-        cfg.block = [block]
-
-        assert qwen3._layer_attention(cfg, layer=1) is block.attn
-
-    def test_attn_of_selects_the_requested_layer(self):
-        cfg = Qwen3.Config.from_hf(hf_config()).finalize()
-        assert isinstance(cfg.block, list)
-        second = cfg.block[1]
-        assert isinstance(second, TransformerBlock.Config)
-        assert isinstance(second.attn, Attention.Config)
-        second.attn.channels_head = 12
-
-        assert qwen3._layer_attention(cfg, layer=1) is second.attn
-        assert qwen3._layer_attention(cfg, layer=1).channels_head == 12
-
 
 class TestSlots:
     """The parent holds slots, not copies of its children's vocabulary."""
@@ -588,7 +570,7 @@ class TestLoad:
             Mock(return_value=(config_dict, state_dict)),
         )
         monkeypatch.setattr(
-            qwen3,
+            hf_transformer,
             "remap_hf_state_dict",
             Mock(return_value=loop_state_dict),
         )
@@ -770,20 +752,25 @@ class TestRemap:
         toks = torch.randint(0, cfg.channels_out, (3, 5))
         assert model(toks).shape == (3, 5, cfg.channels_out)
 
-    @pytest.mark.parametrize("bad_part", ["block", "attention"])
-    def test_remap_rejects_incompatible_layer_configs(self, bad_part: str):
+    @pytest.mark.parametrize(
+        ("bad_part", "native"),
+        [("block", r"blocks\.0\.weight"), ("attention", r"blocks\.0\.attn\.weight")],
+    )
+    def test_remap_rejects_a_layer_hugging_face_does_not_have(
+        self,
+        bad_part: str,
+        native: str,
+    ) -> None:
         cfg = Qwen3.Config.from_hf(hf_config(num_hidden_layers=1))
+        hf_sd = synth_hf_state_dict(cfg.copy_tree().finalize())
         block = cfg.block
         assert isinstance(block, TransformerBlock.Config)
         if bad_part == "block":
-            cfg.block = RMSNorm.Config()
-            match = "layer 0 is RMSNorm.Config, not a transformer."
+            cfg.block = Linear.Config()
         else:
-            block.attn = RMSNorm.Config()
-            match = "layer 0 attention is RMSNorm.Config, not self-attention."
-        with pytest.raises(TypeError) as error:
-            qwen3.remap_hf_state_dict({}, cfg)
-        assert str(error.value) == match
+            block.attn = Linear.Config()
+        with pytest.raises(ValueError, match=f"Qwen3 has no {native}"):
+            remap_hf_state_dict(hf_sd, cfg)
 
 
 def moe_hf_config(**overrides: object) -> dict[str, object]:
