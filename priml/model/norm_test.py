@@ -21,7 +21,6 @@ from priml.model.norm import (
     BatchRenorm,
     CenteredRMSNorm,
     CenteredRMSNormGated,
-    CompiledCenteredRMSNorm,
     GroupedCenteredRMSNorm,
     GroupNorm,
     GroupNorm2d,
@@ -867,25 +866,6 @@ def test_grouped_centered_rmsnorm_refuses_a_group_that_does_not_divide(
 ) -> None:
     with pytest.raises(ValueError, match="must be -1 or divide"):
         GroupedCenteredRMSNorm.Config(12, group_size=group_size).make()
-
-
-def test_a_compiled_centered_norm_hands_its_whole_forward_to_the_compiler() -> None:
-    compiled: list[object] = []
-
-    def record[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
-        compiled.append(function)
-        return function
-
-    x = torch.randn(2, 3, 5)
-    plain = CenteredRMSNorm.Config(5, eps=1e-3).make()
-    nn.init.normal_(plain.weight)
-    for compiler in (None, record):
-        config = CompiledCenteredRMSNorm.Config(5, eps=1e-3, compiler=compiler)
-        norm = config.make()
-        # The same parameter name, so a checkpoint loads either.
-        norm.load_state_dict(plain.state_dict())
-        assert torch.equal(norm(x, positions=None), plain(x))
-    assert compiled == [CenteredRMSNorm.forward]
 
 
 if __name__ == "__main__":

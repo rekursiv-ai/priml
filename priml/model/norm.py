@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY
-from typing import TYPE_CHECKING, Self, override
+from typing import Self, override
 
 import math
 
@@ -14,11 +14,7 @@ from torch.nn import functional
 import torch
 
 from priml.math.custom_types import TensorFn
-from priml.model.custom_types import Compiler, PreservesGrid, infer_same_width
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from priml.model.custom_types import PreservesGrid, infer_same_width
 
 
 class RMSNorm(nn.Module):
@@ -198,39 +194,6 @@ class CenteredRMSNorm(nn.Module):
         del kwargs
         normed = functional.rms_norm(input.float(), self.weight.shape, eps=self.eps)
         return ((1.0 + self.weight.float()) * normed).type_as(input)
-
-
-class CompiledCenteredRMSNorm(CenteredRMSNorm):
-    """``CenteredRMSNorm`` compiled into one kernel, for a norm no caller fuses.
-
-    A norm before a sublayer compiles into the residual add it reads
-    (``TransformerBlock.Config.compiler``). One after a sublayer, as Gemma 2 and Muse
-    Glimmer have, would otherwise run an operation at a time.
-    """
-
-    class Config(
-        Makes["CompiledCenteredRMSNorm"],
-        CenteredRMSNorm.Config,
-        kw_only=False,
-    ):
-        _: KW_ONLY
-
-        compiler: Compiler | None = None
-        """Compiles the norm; None runs it eagerly."""
-
-    def __init__(self, config: Config) -> None:
-        super().__init__(config)
-        # Unbound: a compiled bound method would hold the module it is an attribute of.
-        self._normalize: Callable[[CenteredRMSNorm, Tensor], Tensor] = (
-            CenteredRMSNorm.forward
-            if config.compiler is None
-            else config.compiler(CenteredRMSNorm.forward)
-        )
-
-    @override
-    def forward(self, input: Tensor, **kwargs: object) -> Tensor:
-        del kwargs
-        return self._normalize(self, input)
 
 
 class GroupedCenteredRMSNorm(CenteredRMSNorm):

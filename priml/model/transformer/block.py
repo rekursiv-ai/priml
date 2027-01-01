@@ -6,7 +6,7 @@ from dataclasses import KW_ONLY, field
 from functools import partial
 from typing import TYPE_CHECKING, Self, cast, override
 
-from configgle import Fig, Makeable
+from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
@@ -26,7 +26,7 @@ from priml.model.custom_types import (
     infer_same_width,
     propagate_attr,
 )
-from priml.model.norm import RMSNorm
+from priml.model.norm import CenteredRMSNorm, RMSNorm
 from priml.model.passthrough import attribute_target
 from priml.model.swiglu import SwiGLU
 
@@ -219,12 +219,106 @@ class TransformerBlock(nn.Module):
                 else self._join(self.norm1, x, residual, **kwargs)
             )
             attended = self.attn(normed, **attn_kwargs)
-            r, normed = self._join(self.norm2, attended, r, **kwargs)
-            return self.ffn(normed, **kwargs), {"residual": r}
+            r, normed = self._after_attn(attended, r, **kwargs)
+            output = self._after_ffn(self.ffn(normed, **kwargs), **kwargs)
+            return output, {"residual": r}
         r = x if residual is None else x + residual
         _, x = self._join(self.norm1, r, self.attn(r, **attn_kwargs), **kwargs)
         _, x = self._join(self.norm2, x, self.ffn(x, **kwargs), **kwargs)
         return x, {"residual": None}
+
+    def _after_attn(
+        self,
+        attended: Tensor,
+        residual: Tensor,
+        /,
+        **kwargs: object,
+    ) -> tuple[Tensor, Tensor]:
+        """Return the stream with a prenorm block's attention added, and its norm."""
+        return self._join(self.norm2, attended, residual, **kwargs)
+
+    def _after_ffn(self, output: Tensor, /, **kwargs: object) -> Tensor:
+        """Return what a prenorm block hands on of its feed-forward's output."""
+        del kwargs
+        return output
+
+
+class DoubleNormBlock(TransformerBlock):
+    """A prenorm block that also normalizes each sublayer's output, before its add.
+
+    ``x + norm_attn(attn(norm1(x)))``, then the same around the feed-forward: Gemma 2's
+    and Muse Glimmer's layer. The add reads a normalized update, where a postnorm
+    block (``prenorm=False``) normalizes the sum.
+    """
+
+    class Config(Makes["DoubleNormBlock"], TransformerBlock.Config, kw_only=False):
+        _: KW_ONLY
+
+        norm_attn: Makeable[TensorModule] = field(
+            default_factory=CenteredRMSNorm.Config,
+        )
+        """Normalizes the attention's output."""
+
+        norm_ffn: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
+        """Normalizes the feed-forward's output."""
+
+        @override
+        def finalize(self) -> Self:
+            infer_same_width(self)
+            for norm in (self.norm_attn, self.norm_ffn):
+                propagate_attr(
+                    norm,
+                    "channels_in",
+                    self.channels_in,
+                    protocol=ChannelsIn,
+                )
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        """Build the block; it has no postnorm form.
+
+        Raises:
+          ValueError: ``prenorm`` is False.
+
+        """
+        if not config.prenorm:
+            raise ValueError("DoubleNormBlock normalizes before each sublayer too.")
+        super().__init__(config)
+        self.norm_attn = config.norm_attn.make()
+        self.norm_ffn = config.norm_ffn.make()
+        self._normed_join: Callable[..., tuple[Tensor, Tensor]] = (
+            _normed_join if config.compiler is None else config.compiler(_normed_join)
+        )
+        self._norm: Callable[..., Tensor] = (
+            _norm if config.compiler is None else config.compiler(_norm)
+        )
+
+    @override
+    def reset_parameters(self) -> None:
+        """Initialize every parameter in place."""
+        super().reset_parameters()
+        self.norm_attn.reset_parameters()
+        self.norm_ffn.reset_parameters()
+
+    @override
+    def _after_attn(
+        self,
+        attended: Tensor,
+        residual: Tensor,
+        /,
+        **kwargs: object,
+    ) -> tuple[Tensor, Tensor]:
+        return self._normed_join(
+            self.norm_attn,
+            self.norm2,
+            attended,
+            residual,
+            **kwargs,
+        )
+
+    @override
+    def _after_ffn(self, output: Tensor, /, **kwargs: object) -> Tensor:
+        return self._norm(self.norm_ffn, output, **kwargs)
 
 
 def _join(
@@ -236,3 +330,19 @@ def _join(
     """Return ``x + residual`` and its norm."""
     total = x + residual
     return total, cast(TensorModule, norm)(total, **kwargs)
+
+
+def _normed_join(
+    norm_update: nn.Module,
+    norm: nn.Module,
+    x: Tensor,
+    residual: Tensor,
+    **kwargs: object,
+) -> tuple[Tensor, Tensor]:
+    """Return ``norm_update(x) + residual`` and its norm."""
+    return _join(norm, _norm(norm_update, x, **kwargs), residual, **kwargs)
+
+
+def _norm(norm: nn.Module, x: Tensor, **kwargs: object) -> Tensor:
+    """Run ``norm``: a function a compiler takes, one compile for every layer."""
+    return cast(TensorModule, norm)(x, **kwargs)
