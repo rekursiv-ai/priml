@@ -31,11 +31,16 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.custom_types import stream
 from priml.model.linear import Linear
-from priml.model.norm import RMSNorm
+from priml.model.norm import CenteredRMSNorm, RMSNorm
 from priml.model.special import Skip
 from priml.model.swiglu import SwiGLU
-from priml.model.transformer.block import TransformerBlock
-from priml.testing.bfb import assert_bfb_against_golden, bfb_devices, move_to_device
+from priml.model.transformer.block import DoubleNormBlock, TransformerBlock
+from priml.testing.bfb import (
+    assert_bfb_against_golden,
+    bfb_devices,
+    fill_parameters,
+    move_to_device,
+)
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -556,6 +561,82 @@ def test_block_checkpoint_wraps_under_grad():
         out = _stream(m, x)
         out.sum().backward()
     assert spy.call_count > 0
+
+
+def test_a_double_norm_block_normalizes_each_update_before_its_add() -> None:
+    config = DoubleNormBlock.Config(6, attn=Attention.Config(num_heads=2))
+    config.norm_attn = CenteredRMSNorm.Config(eps=1e-3)
+    config.norm_ffn = CenteredRMSNorm.Config(eps=1e-2)
+    block = config.make()
+    fill_parameters(block, std=0.5)
+    x, r = torch.randn(2, 3, 6), torch.randn(2, 3, 6)
+    y = x + r
+    y = y + block.norm_attn(block.attn(block.norm1(y)))
+    y = y + block.norm_ffn(block.ffn(block.norm2(y)))
+    assert torch.equal(_stream(block, x, residual=r), y)
+    # Checkpointed, it recomputes the same stream and the same gradients.
+    config.checkpoint = True
+    recomputed = config.make()
+    recomputed.load_state_dict(block.state_dict())
+    for each in (block, recomputed):
+        _stream(each, x, residual=r).square().sum().backward()
+    for name, parameter in recomputed.named_parameters():
+        expected = block.get_parameter(name).grad
+        assert parameter.grad is not None, name
+        assert expected is not None, name
+        assert torch.equal(parameter.grad, expected), name
+
+
+def test_a_double_norm_blocks_compiler_takes_every_norm() -> None:
+    calls: list[int] = []
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def counted(*args: object, **kwargs: object) -> object:
+            calls.append(len(args))
+            return function(*args, **kwargs)
+
+        return cast(FunctionT, counted)
+
+    plain = DoubleNormBlock.Config(6, attn=Attention.Config(num_heads=2))
+    reference = plain.make()
+    plain.compiler = compiler
+    block = plain.make()
+    block.load_state_dict(reference.state_dict())
+    x, r = torch.randn(2, 3, 6), torch.randn(2, 3, 6)
+    assert torch.equal(_stream(block, x, residual=r), _stream(reference, x, residual=r))
+    # An add and its norm; the attention's own norm with the next; the last alone.
+    assert calls == [3, 4, 2]
+
+
+def test_a_double_norm_block_forwards_messages_to_every_part() -> None:
+    block = DoubleNormBlock.Config(4, attn=Attention.Config(num_heads=2)).make()
+    # Each refuses a call without its marker.
+    block.attn, block.ffn = _MarkerModule(2), _MarkerModule(3)
+    block.norm1, block.norm2 = _MarkerModule(5), _MarkerModule(7)
+    block.norm_attn, block.norm_ffn = _MarkerModule(11), _MarkerModule(13)
+    x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    y = x + (x + 5 + 2 + 11)
+    y = y + (y + 7 + 3 + 13)
+    assert torch.equal(_stream(block, x, marker="forwarded"), y)
+
+
+def test_a_double_norm_block_resets_every_norm() -> None:
+    block = DoubleNormBlock.Config(6, attn=Attention.Config(num_heads=2)).make()
+    fill_parameters(block, std=0.5)
+    block.reset_parameters()
+    for norm in (block.norm_attn, block.norm_ffn):
+        assert isinstance(norm, CenteredRMSNorm)
+        assert not norm.weight.any()
+
+
+def test_a_double_norm_block_has_no_postnorm_form() -> None:
+    config = DoubleNormBlock.Config(6, attn=Attention.Config(num_heads=2))
+    config.prenorm = False
+    with pytest.raises(
+        ValueError,
+        match=r"^DoubleNormBlock normalizes before each sublayer too\.$",
+    ):
+        config.make()
 
 
 # The harness stores the randomized state_dict, so the golden's size is the parameter

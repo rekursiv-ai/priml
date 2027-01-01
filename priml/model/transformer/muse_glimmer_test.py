@@ -23,10 +23,9 @@ from priml.model.attention.kvcache import alloc_layer_cache
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
-from priml.model.sequential import Sequential
-from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.muse_glimmer import (
     MuseGlimmer,
+    MuseGlimmerBlock,
     NormedEmbedding,
     export_hf_plan,
     remap_hf_state_dict,
@@ -324,7 +323,7 @@ def test_fused_attention_inputs_load_from_the_same_checkpoint() -> None:
         attention.proj_qkv = Linear.Config()
     mapped = remap_hf_state_dict(checkpoint, config)
     for layer in range(4):
-        base = f"blocks.{layer}.attn.0.proj_"
+        base = f"blocks.{layer}.attn.proj_"
         expected = torch.cat([state[f"{base}{name}.weight"] for name in "qkv"])
         assert torch.equal(mapped[f"{base}qkv.weight"], expected)
     fused, apart = config.make(), _native_checkpoint()[0].make()
@@ -377,12 +376,9 @@ def _attentions(config: MuseGlimmer.Config) -> list[GatedAttention.Config]:
     assert isinstance(config.block, list)
     attentions: list[GatedAttention.Config] = []
     for block in config.block:
-        assert isinstance(block, TransformerBlock.Config)
-        assert isinstance(block.attn, Sequential.Config)
-        assert isinstance(block.attn.elements, list)
-        attention = block.attn.elements[0]
-        assert isinstance(attention, GatedAttention.Config)
-        attentions.append(attention)
+        assert isinstance(block, MuseGlimmerBlock.Config)
+        assert isinstance(block.attn, GatedAttention.Config)
+        attentions.append(block.attn)
     return attentions
 
 

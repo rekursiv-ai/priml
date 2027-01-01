@@ -22,7 +22,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Self, override
 
-from configgle import Makeable, Makes
+from configgle import Makeable, Makes, Makes2
 from torch import Tensor, nn
 from torch.nn import functional
 from treekle import from_plain, json_loads
@@ -51,7 +51,7 @@ from priml.model.state_dict import (
     text_prefix,
 )
 from priml.model.swiglu import SwiGLU
-from priml.model.transformer.block import TransformerBlock
+from priml.model.transformer.block import DoubleNormBlock
 from priml.model.transformer.qwen3_5 import (
     hf_text_config,
     positive_field,
@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from priml.model.custom_types import DeepModelConfig
-    from priml.model.init import InitFn
 
 
 class NormedEmbedding(Embedding):
@@ -96,61 +95,134 @@ class NormedEmbedding(Embedding):
         return self.norm(super().forward(input))
 
 
-def _default_embedding() -> NormedEmbedding.Config:
-    embedding = NormedEmbedding.Config()
-    embedding.init_weight = partial(nn.init.normal_, std=0.02)
-    embedding.norm = RMSNorm.Config(eps=1e-5)
-    return embedding
+class MuseGlimmerBlock(DoubleNormBlock):
+    """One Muse Glimmer layer: gated attention and a SwiGLU, normed on both sides."""
 
+    class Config(Makes2["MuseGlimmerBlock"], DoubleNormBlock.Config, kw_only=False):
+        """Muse Glimmer 1.5 30B's windowed layer; widths come from the stack."""
 
-def _default_head() -> Sequential.Config:
-    projection = Linear.Config()
-    projection.init_weight = partial(nn.init.normal_, std=0.02)
-    projection.linear_fn = partial(scaled_linear, scale=0.19611613513818404)
-    norm = RMSNorm.Config(eps=1e-5, elementwise_affine=True)
-    return Sequential.Config(
-        elements=[norm, SoftCap.Config(cap=20.0, inner=projection)],
-    )
+        _: KW_ONLY
 
+        attn: Makeable[TensorModule] = field(
+            default_factory=lambda: GatedAttention.Config(
+                num_heads=32,
+                num_heads_kv=2,
+                channels_head=128,
+                norm_qk=RMSNorm.Config(eps=1e-5),
+                scale_q=3.87,
+                proj_gate=Linear.Config(init_weight=partial(nn.init.normal_, std=0.02)),
+                # Hugging Face's window of 2048 counts the query's own token.
+                window=2047,
+                rope=RoPE.Config(
+                    channels_head=128,
+                    frequencies=HuggingFaceFrequencies.Config(base=5e5),
+                ),
+                init_weight=partial(nn.init.normal_, std=0.02),
+            ),
+        )
+        """Attention, its queries scaled and its gate a projection of its own."""
 
-def _default_block(*, window: int, theta: float) -> TransformerBlock.Config:
-    """Return a Muse Glimmer 1.5 30B layer, without positions where ``theta`` is 0."""
-    init = partial(nn.init.normal_, std=0.02)
-    attention = GatedAttention.Config()
-    attention.num_heads = 32
-    attention.num_heads_kv = 2
-    attention.channels_head = 128
-    attention.norm_qk = RMSNorm.Config(eps=1e-5)
-    attention.scale_q = 3.87
-    attention.init_weight = init
-    attention.proj_gate = Linear.Config(init_weight=init)
-    attention.window = window
-    if theta:
-        rope = attention.rope = RoPE.Config()
-        rope.channels_head = 128
-        rope.frequencies = HuggingFaceFrequencies.Config(base=theta)
-    ffn = SwiGLU.Config()
-    ffn.channels_hidden = 19_968
-    ffn.split_gate_projection = True
-    ffn.init_weight = ffn.init_weight_out = init
-    block = TransformerBlock.Config()
-    block.norm1 = CenteredRMSNorm.Config(eps=1e-5)
-    block.attn = Sequential.Config(
-        elements=[attention, CenteredRMSNorm.Config(eps=1e-8)],
-    )
-    block.norm2 = CenteredRMSNorm.Config(eps=1e-5)
-    block.ffn = Sequential.Config(elements=[ffn, CenteredRMSNorm.Config(eps=1e-8)])
-    return block
+        ffn: Makeable[TensorModule] = field(
+            default_factory=lambda: SwiGLU.Config(
+                channels_hidden=19_968,
+                split_gate_projection=True,
+                init_weight=partial(nn.init.normal_, std=0.02),
+                init_weight_out=partial(nn.init.normal_, std=0.02),
+            ),
+        )
+        """Feed-forward."""
 
+        norm1: Makeable[TensorModule] = field(
+            default_factory=lambda: CenteredRMSNorm.Config(eps=1e-5),
+        )
+        """Normalizes the attention's input."""
 
-def _default_blocks() -> list[ChannelsInOutConfig]:
-    # Hugging Face's window of 2048 counts the query's own token.
-    return [
-        _default_block(window=-1, theta=0.0)
-        if index % 4 == 3
-        else _default_block(window=2047, theta=5e5)
-        for index in range(52)
-    ]
+        norm2: Makeable[TensorModule] = field(
+            default_factory=lambda: CenteredRMSNorm.Config(eps=1e-5),
+        )
+        """Normalizes the feed-forward's input."""
+
+        norm_attn: Makeable[TensorModule] = field(
+            default_factory=lambda: CenteredRMSNorm.Config(eps=1e-8),
+        )
+        """Normalizes the attention's output."""
+
+        norm_ffn: Makeable[TensorModule] = field(
+            default_factory=lambda: CenteredRMSNorm.Config(eps=1e-8),
+        )
+        """Normalizes the feed-forward's output."""
+
+        @classmethod
+        def from_hf(
+            cls,
+            config: Mapping[str, object],
+            *,
+            windowed: bool,
+            theta: float,
+        ) -> Self:
+            """Parse a Hugging Face text configuration's layer.
+
+            Args:
+              config: A ``muse_glimmer_text`` config.
+              windowed: Whether the layer attends its window alone.
+              theta: The layer's rotary base; 0 for no positions.
+
+            Returns:
+              result: The layer.
+
+            Raises:
+              ValueError: A field is invalid.
+
+            """
+            init = partial(
+                nn.init.normal_,
+                std=positive_float_field(
+                    config,
+                    name="initializer_range",
+                    default=0.02,
+                ),
+            )
+            eps = positive_float_field(config, name="rms_norm_eps", default=1e-5)
+            post = positive_float_field(config, name="post_norm_eps", default=1e-8)
+            result = cls()
+            result.norm1 = CenteredRMSNorm.Config(eps=eps)
+            result.norm2 = CenteredRMSNorm.Config(eps=eps)
+            result.norm_attn = CenteredRMSNorm.Config(eps=post)
+            result.norm_ffn = CenteredRMSNorm.Config(eps=post)
+            attn, ffn = result.attn, result.ffn
+            assert isinstance(attn, GatedAttention.Config)
+            assert isinstance(ffn, SwiGLU.Config)
+            ffn.channels_hidden = positive_field(config, name="intermediate_size")
+            ffn.init_weight = ffn.init_weight_out = init
+            attn.num_heads = positive_field(config, name="num_attention_heads")
+            attn.num_heads_kv = positive_field(config, name="num_key_value_heads")
+            attn.channels_head = positive_field(config, name="head_dim")
+            attn.dropout = float(
+                from_plain(config.get("attention_dropout"), float, default=0.0),
+            )
+            attn.norm_qk = RMSNorm.Config(eps=eps)
+            attn.scale_q = positive_float_field(
+                config,
+                name="qk_scale_factor",
+                default=3.87,
+            )
+            attn.init_weight = init
+            attn.proj_gate = Linear.Config(init_weight=init)
+            # Hugging Face counts the query's own token in the window.
+            window = positive_field(config, name="sliding_window") - 1
+            attn.window = window if windowed else -1
+            attn.rope = None
+            if theta:
+                rope = attn.rope = RoPE.Config(channels_head=attn.channels_head)
+                rope.frequencies = HuggingFaceFrequencies.Config(base=theta)
+            return result
+
+        def without_positions(self) -> Self:
+            """Return this layer attending every earlier token, with no positions."""
+            assert isinstance(self.attn, GatedAttention.Config)
+            self.attn.window = -1
+            self.attn.rope = None
+            return self
 
 
 class MuseGlimmer(Transformer):
@@ -164,15 +236,36 @@ class MuseGlimmer(Transformer):
         """
 
         proj_in: Makeable[TensorModule] | None = field(
-            default_factory=_default_embedding,
+            default_factory=lambda: NormedEmbedding.Config(
+                init_weight=partial(nn.init.normal_, std=0.02),
+                norm=RMSNorm.Config(eps=1e-5),
+            ),
         )
         """Token embedding over the vocabulary, each row normalized."""
 
-        proj_out: Makeable[TensorModule] | None = field(default_factory=_default_head)
+        proj_out: Makeable[TensorModule] | None = field(
+            default_factory=lambda: Sequential.Config(
+                elements=[
+                    RMSNorm.Config(eps=1e-5, elementwise_affine=True),
+                    SoftCap.Config(
+                        cap=20.0,
+                        inner=Linear.Config(
+                            init_weight=partial(nn.init.normal_, std=0.02),
+                            linear_fn=partial(scaled_linear, scale=0.19611613513818404),
+                        ),
+                    ),
+                ],
+            ),
+        )
         """The final norm, then the untied head, its logits scaled and capped."""
 
         block: ChannelsInOutConfig | list[ChannelsInOutConfig] = field(
-            default_factory=_default_blocks,
+            default_factory=lambda: [
+                MuseGlimmerBlock.Config().without_positions()
+                if index % 4 == 3
+                else MuseGlimmerBlock.Config()
+                for index in range(52)
+            ],
         )
         """Fifty-two layers: three windowed and rotary, then a global one without
         positions, thirteen times."""
@@ -197,7 +290,14 @@ class MuseGlimmer(Transformer):
                 model_type="muse_glimmer",
                 family="Muse Glimmer",
             )
-            _refuse_unsupported(config)
+            if config.get("hidden_activation", "silu") != "silu":
+                raise ValueError("Only the SwiGLU/silu architecture is supported.")
+            if config.get("attention_bias"):
+                raise ValueError("Attention projection biases are unsupported.")
+            if config.get("tie_word_embeddings"):
+                raise ValueError("Tied embeddings are unsupported.")
+            if YarnScaling.Config.from_hf(config) is not None:
+                raise ValueError("Only default rotary frequencies are supported.")
             result = cls()
             result.channels_in = positive_field(config, name="hidden_size")
             result.channels_out = positive_field(config, name="vocab_size")
@@ -210,8 +310,7 @@ class MuseGlimmer(Transformer):
                     default=0.02,
                 ),
             )
-            embedding = result.proj_in = _default_embedding()
-            embedding.init_weight = init
+            embedding = result.proj_in = NormedEmbedding.Config(init_weight=init)
             embedding.norm = RMSNorm.Config(eps=eps)
             projection = Linear.Config(init_weight=init)
             projection.linear_fn = partial(
@@ -233,9 +332,48 @@ class MuseGlimmer(Transformer):
                     SoftCap.Config(cap=cap, inner=projection),
                 ],
             )
+            # Where the config states neither, every fourth layer back from the last is
+            # global and without positions, as Hugging Face fills them.
+            count = positive_field(config, name="num_hidden_layers")
+            slides = [(count - 1 - index) % 4 != 0 for index in range(count)]
+            types = from_plain(
+                config.get("layer_types"),
+                list[str],
+                default=[
+                    "sliding_attention" if slide else "full_attention"
+                    for slide in slides
+                ],
+            )
+            if len(types) != count or (
+                set(types) - {"sliding_attention", "full_attention"}
+            ):
+                raise ValueError(
+                    "layer_types must name one supported attention type per layer.",
+                )
+            rope = from_plain(
+                config.get("rope_parameters"),
+                dict[str, object],
+                default=dict[str, object](),
+            )
+            base = positive_float_field(rope, name="rope_theta", default=10_000.0)
+            thetas = from_plain(
+                config.get("layer_rope_theta"),
+                list[float],
+                default=[base if slide else 0.0 for slide in slides],
+            )
+            # Hugging Face reads a layer's theta only as a switch, and rotates by the
+            # model's.
+            if len(thetas) != count or set(thetas) - {0.0, base}:
+                raise ValueError(
+                    "layer_rope_theta must be 0 or rope_theta for every layer.",
+                )
             result.block = [
-                _parsed_block(config, window=window, theta=theta, init=init, eps=eps)
-                for window, theta in _layers(config)
+                MuseGlimmerBlock.Config.from_hf(
+                    config,
+                    windowed=kind == "sliding_attention",
+                    theta=float(theta),
+                )
+                for kind, theta in zip(types, thetas, strict=True)
             ]
             return result
 
@@ -389,101 +527,6 @@ def scaled_linear(
     return functional.linear(input, weight, bias) * scale
 
 
-def _refuse_unsupported(config: Mapping[str, object]) -> None:
-    """Raise on a field this loader would otherwise silently drop."""
-    if config.get("hidden_activation", "silu") != "silu":
-        raise ValueError("Only the SwiGLU/silu architecture is supported.")
-    if config.get("attention_bias"):
-        raise ValueError("Attention projection biases are unsupported.")
-    if config.get("tie_word_embeddings"):
-        raise ValueError("Tied embeddings are unsupported.")
-    if YarnScaling.Config.from_hf(config) is not None:
-        raise ValueError("Only default rotary frequencies are supported.")
-
-
-# Where the config states neither, every fourth layer back from the last is global and
-# without positions, as Hugging Face fills them.
-def _layers(config: Mapping[str, object]) -> list[tuple[int, float]]:
-    """Return each layer's window, -1 for none, and its rotary base, 0 for none."""
-    count = positive_field(config, name="num_hidden_layers")
-    slides = [(count - 1 - index) % 4 != 0 for index in range(count)]
-    base = positive_float_field(
-        from_plain(
-            config.get("rope_parameters"),
-            dict[str, object],
-            default=dict[str, object](),
-        ),
-        name="rope_theta",
-        default=10_000.0,
-    )
-    types = from_plain(
-        config.get("layer_types"),
-        list[str],
-        default=["sliding_attention" if s else "full_attention" for s in slides],
-    )
-    thetas = from_plain(
-        config.get("layer_rope_theta"),
-        list[float],
-        default=[base if s else 0.0 for s in slides],
-    )
-    if len(types) != count or set(types) - {"sliding_attention", "full_attention"}:
-        raise ValueError(
-            "layer_types must name one supported attention type per layer.",
-        )
-    # Hugging Face reads a layer's theta only as a switch, and rotates by the model's.
-    if len(thetas) != count or set(thetas) - {0.0, base}:
-        raise ValueError("layer_rope_theta must be 0 or rope_theta for every layer.")
-    # Hugging Face counts the query's own token in the window.
-    window = positive_field(config, name="sliding_window") - 1
-    return [
-        (window if types[index] == "sliding_attention" else -1, float(thetas[index]))
-        for index in range(count)
-    ]
-
-
-def _parsed_block(
-    config: Mapping[str, object],
-    *,
-    window: int,
-    theta: float,
-    init: InitFn,
-    eps: float,
-) -> TransformerBlock.Config:
-    """Return one layer as the config describes it."""
-    block = _default_block(window=window, theta=theta)
-    assert isinstance(block.attn, Sequential.Config)
-    assert isinstance(block.attn.elements, list)
-    assert isinstance(block.ffn, Sequential.Config)
-    assert isinstance(block.ffn.elements, list)
-    attention, ffn = block.attn.elements[0], block.ffn.elements[0]
-    assert isinstance(attention, GatedAttention.Config)
-    assert isinstance(ffn, SwiGLU.Config)
-    attention.num_heads = positive_field(config, name="num_attention_heads")
-    attention.num_heads_kv = positive_field(config, name="num_key_value_heads")
-    attention.channels_head = positive_field(config, name="head_dim")
-    attention.dropout = float(
-        from_plain(config.get("attention_dropout"), float, default=0.0),
-    )
-    if isinstance(attention.rope, RoPE.Config):
-        attention.rope.channels_head = attention.channels_head
-    attention.norm_qk = RMSNorm.Config(eps=eps)
-    attention.scale_q = positive_float_field(
-        config,
-        name="qk_scale_factor",
-        default=3.87,
-    )
-    attention.init_weight = init
-    attention.proj_gate = Linear.Config(init_weight=init)
-    ffn.channels_hidden = positive_field(config, name="intermediate_size")
-    ffn.init_weight = ffn.init_weight_out = init
-    block.norm1 = CenteredRMSNorm.Config(eps=eps)
-    block.norm2 = CenteredRMSNorm.Config(eps=eps)
-    post = positive_float_field(config, name="post_norm_eps", default=1e-8)
-    block.attn.elements[1] = CenteredRMSNorm.Config(eps=post)
-    block.ffn.elements[1] = CenteredRMSNorm.Config(eps=post)
-    return block
-
-
 def _plan(expected: dict[str, Tensor], *, prefix: str) -> list[tuple[str, str, slice]]:
     plan: list[tuple[str, str, slice]] = []
     for target, template in expected.items():
@@ -492,16 +535,16 @@ def _plan(expected: dict[str, Tensor], *, prefix: str) -> list[tuple[str, str, s
             continue
         layer, _, tail = target.removeprefix("blocks.").partition(".")
         base = f"{prefix}layers.{layer}."
-        if tail == "ffn.0.up_proj.weight":
+        if tail == "ffn.up_proj.weight":
             # The fused rows are gate, then up.
             half = template.shape[0] // 2
             plan += [
                 (f"{base}mlp.gate_proj.weight", target, slice(half)),
                 (f"{base}mlp.up_proj.weight", target, slice(half, None)),
             ]
-        elif tail == "attn.0.proj_qkv.weight":
+        elif tail == "attn.proj_qkv.weight":
             # The fused rows are q, whose width the output projection reads, then k, v.
-            q = expected[f"blocks.{layer}.attn.0.proj_out.weight"].shape[1]
+            q = expected[f"blocks.{layer}.attn.proj_out.weight"].shape[1]
             k = q + (template.shape[0] - q) // 2
             plan += [
                 (f"{base}self_attn.q_proj.weight", target, slice(q)),
@@ -524,14 +567,14 @@ _MODEL: Final = {
 
 _LAYER: Final = {
     "norm1.weight": "input_layernorm.weight",
-    "attn.0.proj_q.weight": "self_attn.q_proj.weight",
-    "attn.0.proj_k.weight": "self_attn.k_proj.weight",
-    "attn.0.proj_v.weight": "self_attn.v_proj.weight",
-    "attn.0.proj_gate.weight": "self_attn.gate_proj.weight",
-    "attn.0.proj_out.weight": "self_attn.o_proj.weight",
-    "attn.1.weight": "post_attention_layernorm.weight",
+    "attn.proj_q.weight": "self_attn.q_proj.weight",
+    "attn.proj_k.weight": "self_attn.k_proj.weight",
+    "attn.proj_v.weight": "self_attn.v_proj.weight",
+    "attn.proj_gate.weight": "self_attn.gate_proj.weight",
+    "attn.proj_out.weight": "self_attn.o_proj.weight",
+    "norm_attn.weight": "post_attention_layernorm.weight",
     "norm2.weight": "pre_feedforward_layernorm.weight",
-    "ffn.0.down_proj.weight": "mlp.down_proj.weight",
-    "ffn.1.weight": "post_feedforward_layernorm.weight",
+    "ffn.down_proj.weight": "mlp.down_proj.weight",
+    "norm_ffn.weight": "post_feedforward_layernorm.weight",
 }
 """A layer's native names and their checkpoint names below ``layers.N.``."""
