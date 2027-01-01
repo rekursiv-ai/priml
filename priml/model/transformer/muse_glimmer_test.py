@@ -109,11 +109,7 @@ def test_muse_glimmer_golden(regenerate_b4b: bool) -> None:
 
 def test_packed_rows_score_as_each_row_alone_in_float64() -> None:
     # Rows longer than the window of five, whose positions each restart.
-    config = MuseGlimmer.Config.from_hf(HF_CONFIG)
-    for attention in _attentions(config):
-        attention.attn_kernel = Sdpa.Config()
-    model = config.make().to(torch.float64)
-    fill_parameters(model, std=0.5)
+    model = _float64_model()
     rows = [torch.arange(9)[None], torch.arange(12, 19)[None]]
     positions = [torch.arange(row.shape[1])[None, :, None] for row in rows]
     packed = model(
@@ -142,8 +138,7 @@ def test_positions_may_leave_out_the_axis_attention_reads() -> None:
 
 
 def test_a_cached_continuation_scores_as_the_whole_row() -> None:
-    model = MuseGlimmer.Config.from_hf(HF_CONFIG).make().to(torch.float64).eval()
-    fill_parameters(model, std=0.5)
+    model = _float64_model().eval()
     tokens = torch.arange(26).reshape(2, 13)
     cache = alloc_layer_cache(model, batch=2, max_seq=13)
     with torch.no_grad():
@@ -374,6 +369,18 @@ def _kinds(config: dict[str, object]) -> list[tuple[int, bool]]:
         (attention.window, attention.rope is not None)
         for attention in _attentions(MuseGlimmer.Config.from_hf(config))
     ]
+
+
+def _float64_model() -> MuseGlimmer:
+    """Return the filled model in float64 throughout."""
+    config = MuseGlimmer.Config.from_hf(HF_CONFIG)
+    # The default kernel takes its softmax in float32, whose rounding can turn a matmul's
+    # 1e-16 into 1e-7: whether it does depends on the CPU (AVX2 does, AVX-512 does not).
+    for attention in _attentions(config):
+        attention.attn_kernel = Sdpa.Config()
+    model = config.make().to(torch.float64)
+    fill_parameters(model, std=0.5)
+    return model
 
 
 def _attentions(config: MuseGlimmer.Config) -> list[GatedAttention.Config]:
